@@ -1,0 +1,40 @@
+[package]
+name = "bitlearn"
+version = "0.1.0"
+edition = "2021"
+description = "Evolutionary discovery of bit programs for language compression under compute budget"
+license = "MIT"
+default-run = "bitlearn"
+build = "build.rs"
+
+[features]
+default = ["cuda"]
+cuda = ["dep:cudarc"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+rayon = "1.10"
+rand = "0.8"
+rand_chacha = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+cudarc = { version = "0.13", optional = true, default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "cuda-12040",
+] }
+
+[dev-dependencies]
+approx = "0.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+
+[[bench]]
+name = "eval_throughput"
+harness = false
