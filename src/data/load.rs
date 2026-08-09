@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use thiserror::Error;
 
-use super::codepoints::{CpSlice, CpStream};
+use super::bitstream::{BitSlice, ByteStream};
 
 #[derive(Debug, Error)]
 pub enum DataError {
@@ -28,17 +28,17 @@ struct JsonlRecord {
     text: String,
 }
 
-/// Loaded corpus: raw bytes + codepoint stream (soft-bit packed).
+/// Loaded corpus: raw bytes plus the codepoint index windows snap to.
 #[derive(Debug, Clone)]
 pub struct Corpus {
     pub bytes: Vec<u8>,
-    pub stream: CpStream,
+    pub stream: ByteStream,
     pub source: PathBuf,
 }
 
 impl Corpus {
     pub fn from_bytes(bytes: Vec<u8>, source: PathBuf) -> Self {
-        let stream = CpStream::from_utf8_bytes(&bytes);
+        let stream = ByteStream::from_utf8_bytes(&bytes);
         Self {
             bytes,
             stream,
@@ -58,12 +58,12 @@ impl Corpus {
         self.stream.n_bits()
     }
 
-    /// Train/val split by consecutive UTF-8 bytes → codepoint windows.
+    /// Train/val split by consecutive UTF-8 bytes → character-aligned windows.
     pub fn train_val(
         &self,
         train_bytes: usize,
         val_bytes: usize,
-    ) -> Result<(CpSlice<'_>, CpSlice<'_>), DataError> {
+    ) -> Result<(BitSlice<'_>, BitSlice<'_>), DataError> {
         let need = train_bytes.saturating_add(val_bytes);
         if self.stream.n_bytes() < need {
             return Err(DataError::Msg(format!(
@@ -74,25 +74,43 @@ impl Corpus {
                 val_bytes
             )));
         }
-        let train = self.stream.slice_bytes_from(0, train_bytes);
-        let val = self.stream.slice_bytes_from(train.n_cp, val_bytes);
+        let n_cp = self.stream.n_cp();
+        let train = self.stream.slice_bytes_in_range(0, n_cp, train_bytes);
+        // `slice_bytes_in_range` returns bytes, and windows start on a
+        // character; recover where train ended by counting the characters it
+        // covered rather than assuming one byte each.
+        let train_end_cp = self.cp_after(0, train.n_bytes());
+        let val = self
+            .stream
+            .slice_bytes_in_range(train_end_cp, n_cp, val_bytes);
         if train.is_empty() || val.is_empty() {
-            return Err(DataError::Msg(
-                "empty train or val after codepoint split".into(),
-            ));
+            return Err(DataError::Msg("empty train or val after split".into()));
         }
         Ok((train, val))
     }
 
+    /// First codepoint index at or past `start_cp` whose byte offset is
+    /// `len_bytes` beyond `start_cp`'s.
+    fn cp_after(&self, start_cp: usize, len_bytes: usize) -> usize {
+        let base = self
+            .stream
+            .cp_starts
+            .get(start_cp)
+            .copied()
+            .unwrap_or(self.bytes.len());
+        match self.stream.cp_starts.binary_search(&(base + len_bytes)) {
+            Ok(i) => i,
+            Err(i) => i.min(self.stream.n_cp()),
+        }
+    }
+
     /// Large train pool + fixed val: pool is everything before the last `val_bytes`.
     /// Evolve samples rotating windows of `train_bytes` from the pool each gen.
-    ///
-    /// Returns (pool_start_cp=0, pool_n_cp, val_slice).
     pub fn train_pool_and_val(
         &self,
         train_bytes: usize,
         val_bytes: usize,
-    ) -> Result<(CpSlice<'_>, CpSlice<'_>), DataError> {
+    ) -> Result<(BitSlice<'_>, BitSlice<'_>), DataError> {
         let need = train_bytes.saturating_add(val_bytes);
         if self.stream.n_bytes() < need {
             return Err(DataError::Msg(format!(
@@ -109,12 +127,10 @@ impl Corpus {
         }
         let pool = self.stream.slice(0, val_start);
         let val = self.stream.slice(val_start, self.stream.n_cp() - val_start);
-        // Ensure pool can host a train window.
-        let probe = self.stream.slice_bytes_from(0, train_bytes);
-        if probe.n_cp == 0 || probe.n_cp > pool.n_cp {
+        if pool.n_bytes() < train_bytes {
             return Err(DataError::Msg(format!(
-                "train pool {} cps too small for train window ~{} cps",
-                pool.n_cp, probe.n_cp
+                "train pool {} bytes too small for a {train_bytes}-byte train window",
+                pool.n_bytes()
             )));
         }
         Ok((pool, val))
@@ -287,6 +303,6 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         assert!(c.n_bytes() >= 6);
         assert!(c.n_cp() >= 5);
-        assert_eq!(c.n_bits(), c.n_cp() * crate::config::CP_BITS);
+        assert_eq!(c.n_bits(), c.n_bytes() * 8);
     }
 }

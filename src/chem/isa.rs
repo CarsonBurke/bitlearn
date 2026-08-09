@@ -148,11 +148,11 @@ pub enum Opcode {
     /// is more than the first rung of the learning ladder is worth (0.049) — a
     /// bribe to be inert, sitting exactly where length pressure pushes.
     ///
-    /// Under auto-split (`ops_per_bit = 0`) unspent share stays in `ops_left`
-    /// and the next share is `ceil(ops_left / remaining_steps)`, so halting is
-    /// also *saving*: an organism can idle for many steps and spend the pooled
-    /// budget in one. That is deliberate — it is resource management, and the
-    /// hard budget still caps the life total.
+    /// Halting is *not* saving. The allowance is a fixed per-step quantity
+    /// ([`crate::chem::ops_per_step`]), so a step that ends early forfeits the
+    /// rest of its share rather than pooling it for later — an organism cannot
+    /// idle to bank compute. What halting buys is control over *behaviour*: the
+    /// body runs once instead of `S/B` times.
     ///
     /// Not bin 8: that is where blank `0.5` lands, and a tape that halts on its
     /// first unstructured cell executes ~3 instructions per step.
@@ -404,7 +404,9 @@ pub fn rel_index(mag: usize) -> Option<usize> {
 /// ```text
 /// u = floor(c · 2048)                       (clamped to 2047)
 /// u <  1024  ->  absolute:  addr = u
-/// u >= 1024  ->  relative:  addr = ip + (u − 1024) − 512      offset ∈ [−512, 511]
+/// u >= 1024  ->  relative:  t = (u − 1024) − 512             index t ∈ [−512, 511]
+///                           addr = ip + sign(t) · rel_offset(|t|)
+///                           |t| <  384 -> |t| cells; beyond -> quadratic, to ±16768
 /// live iff 0 <= addr < n, else None
 /// ```
 ///

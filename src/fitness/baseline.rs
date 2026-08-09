@@ -1,53 +1,64 @@
-//! Harness baselines (not organisms): constant, unigram, bit Markov on codepoint soft-bits.
+//! Harness baselines (not organisms) on the raw bit stream.
 //!
-//! **Position-wise bit marginals** (`pos_bit_marginal_*`) are the free static
-//! prior, and the attractor evolution falls into. It is **reported, never
-//! ranked** — see `fitness::score`, which explains why subtracting a per-window
-//! constant cannot change a within-generation ranking.
+//! Two of these matter and the rest are scale marks.
 //!
-//! [`categorical_bpb`] adds the two lines that sit *below* the whole system: a
-//! categorical model over whole codepoints, which the bit-factorised head cannot
-//! express at any price.
+//! * [`byte_pos_marginals`] is the **do-nothing line**: a byte-aligned constant
+//!   emitter, eight cells and no program. It is what a tape converges to when it
+//!   computes nothing, so "did this organism find any structure" means "did it
+//!   beat this". Reported, never ranked — see `fitness::score` for why
+//!   subtracting a per-window constant cannot change a within-generation
+//!   ranking.
+//! * [`categorical_bpb`] gives order-0 and order-1 over **bytes**. Under the old
+//!   codepoint-bit head these were unreachable at any price, because a product
+//!   of independent Bernoullis over a symbol's bit expansion cannot be a
+//!   categorical. On the raw bit stream they are **reachable**: emitting one bit
+//!   at a time makes the product `p(b_0)·p(b_1|b_0)···` the chain rule, an
+//!   identity, and the order-0 byte model is exactly the within-byte chain. They
+//!   have gone from a ceiling the substrate could not touch to a rung on the
+//!   ladder it climbs.
+//!
+//! Measured on the tokenizer corpus at a 65 536-byte window: constant 8.0000,
+//! byte-aligned marginal 6.0846, order-0 bytes 5.0433, order-1 bytes 3.8795.
 
 use super::bpb::bits_per_byte;
 use crate::chem::binary_nll_bits;
-use crate::config::CP_BITS;
-use crate::data::CpSlice;
+use crate::data::BitSlice;
 
 #[derive(Debug, Clone, Default)]
 pub struct BaselineReport {
+    /// Constant `p = 0.5` on every stream bit. Exactly 8.0 bpb by construction —
+    /// the price of not predicting at all.
     pub constant_bpb: f64,
-    /// Global P(bit=1) over flattened soft-bits (weak baseline).
+    /// Global `P(bit = 1)` over the stream, as an iid predictor. Weak: raw bits
+    /// are near-balanced, so this barely improves on the constant.
     pub unigram_bpb: f64,
+    /// `p(bit | previous bit)`. Also weak, and for the same reason — one bit of
+    /// context says almost nothing about the next.
     pub markov1_bpb: f64,
     pub unigram_p1: f64,
-    /// Position-wise static bit prior (21 lanes); free lunch for e-mode motors.
+    /// The do-nothing line: byte-aligned constant emitter. See
+    /// [`byte_pos_marginals`].
     pub pos_marginal_bpb: f64,
-    /// Categorical unigram over **whole codepoints**, Laplace over the observed
-    /// alphabet. See [`categorical_bpb`] — this is the head's ceiling, not an
-    /// organism's.
+    /// Order-0 over bytes — equivalently, the within-byte chain rule.
     pub cat_unigram_bpb: f64,
-    /// Order-1 categorical over whole codepoints, backing off to the uniform
-    /// alphabet prior. The nearest thing to what a *real* compressor of this
-    /// stream would do at order 1.
+    /// Order-1 over bytes: the within-byte chain conditioned on the previous
+    /// byte.
     pub cat_markov1_bpb: f64,
 }
 
-/// Baselines under the **same protocol as a windowed organism score**: fitted and
-/// evaluated per window, then byte-weighted.
+/// Baselines under the **same protocol as a windowed organism score**: fitted
+/// and evaluated per window, then byte-weighted.
 ///
-/// These are in-sample oracles (`pos_marginal` fits the very lanes it scores), so
-/// fitting once over a whole 4-window val slice and comparing that against an
-/// organism scored per window is a protocol mismatch — the same class of error
-/// that made val a different machine from train. `gap_vs_unigram` and the
-/// `baseline/*_val_bpb` scalars are read as "did the champion beat the free
-/// prior", which is only meaningful if both sides saw the same windows.
-pub fn report_windowed(stream: &CpSlice<'_>, window_bytes: usize, eps: f64) -> BaselineReport {
+/// These are in-sample oracles, so fitting once over a whole multi-window val
+/// slice and comparing that against an organism scored per window is a protocol
+/// mismatch — the same class of error that once made val a different machine
+/// from train.
+pub fn report_windowed(w: &BitSlice<'_>, window_bytes: usize, eps: f64) -> BaselineReport {
     let mut acc = BaselineReport::default();
     let mut total = 0usize;
-    for w in stream.byte_windows(window_bytes) {
-        let b = report(&w, eps);
-        let n = w.n_bytes() as f64;
+    for win in w.byte_windows(window_bytes) {
+        let b = report(&win, eps);
+        let n = win.n_bytes() as f64;
         acc.constant_bpb += b.constant_bpb * n;
         acc.unigram_bpb += b.unigram_bpb * n;
         acc.markov1_bpb += b.markov1_bpb * n;
@@ -55,10 +66,10 @@ pub fn report_windowed(stream: &CpSlice<'_>, window_bytes: usize, eps: f64) -> B
         acc.pos_marginal_bpb += b.pos_marginal_bpb * n;
         acc.cat_unigram_bpb += b.cat_unigram_bpb * n;
         acc.cat_markov1_bpb += b.cat_markov1_bpb * n;
-        total += w.n_bytes();
+        total += win.n_bytes();
     }
     if total == 0 {
-        return report(stream, eps);
+        return report(w, eps);
     }
     let n = total as f64;
     BaselineReport {
@@ -72,148 +83,132 @@ pub fn report_windowed(stream: &CpSlice<'_>, window_bytes: usize, eps: f64) -> B
     }
 }
 
-/// Constant p=0.5 predictor on all soft-bits of the codepoint stream.
-pub fn constant_bpb(stream: &CpSlice<'_>, eps: f64) -> f64 {
-    report(stream, eps).constant_bpb
-}
-
-/// Empirical P(bit=1) on the soft-bit stream, used as iid predictor.
-pub fn unigram_bpb(stream: &CpSlice<'_>, eps: f64) -> f64 {
-    report(stream, eps).unigram_bpb
-}
-
-/// Order-1 Markov on soft-bits: p(x_t | x_{t-1}).
-pub fn markov_bpb(stream: &CpSlice<'_>, eps: f64) -> f64 {
-    report(stream, eps).markov1_bpb
-}
-
-/// Laplace-smoothed position-wise P(bit=1) for each of [`CP_BITS`] lanes, plus bpb.
+/// The do-nothing line: `p[j] = P(stream bit at index ≡ j mod 8 is 1)`,
+/// Laplace-smoothed.
 ///
-/// For codepoint bit index `b`, `p[b] = (count_1[b] + 1) / (n_cp + 2)`.
-/// Optimal static motor: always emit `p[b]` in lane `b`. This is the free lunch
-/// that absolute BNLL pays for e-mode / ASCII high-bit-zero priors.
-pub fn pos_bit_marginals(stream: &CpSlice<'_>, eps: f64) -> ([f64; CP_BITS], f64) {
-    let n_bytes = stream.n_bytes();
-    if stream.n_cp == 0 || n_bytes == 0 || stream.bits.len() < stream.n_cp * CP_BITS {
-        return ([0.5; CP_BITS], f64::INFINITY);
+/// This is what a tape with no program converges to — eight cells, no
+/// computation, no context — and it is the number every organism has to beat.
+/// **6.0846 bpb** on the tokenizer corpus at a 65 536-byte window.
+///
+/// Fixed at eight bits deliberately, even though an organism chooses its own
+/// emission length. The reference line has to be one protocol or it is not a
+/// line — and eight is where a constant emitter does *best*, so this is the
+/// strongest do-nothing organism rather than a convenient weak one. An unaligned
+/// constant emitter scores ~7.88 on the same window; see
+/// `examples/bit_ladder.rs`, which checks a hand-built organism at `m = 8`
+/// against this function and gets the same four decimals.
+pub fn byte_pos_marginals(w: &BitSlice<'_>, eps: f64) -> ([f64; 8], f64) {
+    let n_bits = w.n_bits();
+    if n_bits == 0 {
+        return ([0.5; 8], f64::INFINITY);
     }
-    let mut ones = [0u64; CP_BITS];
-    for t in 0..stream.n_cp {
-        let base = t * CP_BITS;
-        for b in 0..CP_BITS {
-            if stream.bits[base + b] != 0 {
-                ones[b] += 1;
-            }
-        }
+    let mut ones = [0u64; 8];
+    for i in 0..n_bits {
+        ones[i & 7] += u64::from(w.bit(i));
     }
-    let n = stream.n_cp as f64;
-    let mut p = [0.5f64; CP_BITS];
-    for b in 0..CP_BITS {
-        // Laplace (add-one) smoothing, then eps clamp for BNLL.
-        p[b] = ((ones[b] as f64 + 1.0) / (n + 2.0)).clamp(eps, 1.0 - eps);
+    let per = (n_bits / 8) as f64;
+    let mut p = [0.5f64; 8];
+    for (j, pj) in p.iter_mut().enumerate() {
+        *pj = ((ones[j] as f64 + 1.0) / (per + 2.0)).clamp(eps, 1.0 - eps);
     }
     let mut nll = 0.0;
-    for t in 0..stream.n_cp {
-        let base = t * CP_BITS;
-        for b in 0..CP_BITS {
-            nll += binary_nll_bits(stream.bits[base + b], p[b]);
-        }
+    for i in 0..n_bits {
+        nll += binary_nll_bits(w.bit(i), p[i & 7]);
     }
-    (p, bits_per_byte(nll, n_bytes))
+    (p, bits_per_byte(nll, w.n_bytes()))
 }
 
-/// Bits-per-byte of the position-wise static bit prior on this stream.
-#[inline]
-pub fn pos_bit_marginal_bpb(stream: &CpSlice<'_>, eps: f64) -> f64 {
-    pos_bit_marginals(stream, eps).1
+/// Bits-per-byte of the byte-aligned constant emitter — the do-nothing line.
+pub fn byte_pos_marginal_bpb(w: &BitSlice<'_>, eps: f64) -> f64 {
+    byte_pos_marginals(w, eps).1
 }
 
-/// Categorical unigram and order-1 bpb over whole codepoints.
+/// Constant `p = 0.5` on every stream bit.
+pub fn constant_bpb(w: &BitSlice<'_>, eps: f64) -> f64 {
+    report(w, eps).constant_bpb
+}
+
+/// Global `P(bit = 1)` as an iid predictor.
+pub fn unigram_bpb(w: &BitSlice<'_>, eps: f64) -> f64 {
+    report(w, eps).unigram_bpb
+}
+
+/// `p(bit | previous bit)`.
+pub fn markov_bpb(w: &BitSlice<'_>, eps: f64) -> f64 {
+    report(w, eps).markov1_bpb
+}
+
+/// Order-0 and order-1 categorical over **bytes**, Laplace over the observed
+/// alphabet.
 ///
-/// **Neither is reachable by any organism under the shipped head, and that is
-/// why they are logged.** Every other line in this module — and every organism —
-/// is a product of independent Bernoullis over a codepoint's 21-bit expansion,
-/// because that is the shape of the motor patch. Such a product cannot
-/// represent a categorical distribution: it has no way to say "either `a`
-/// (0x61) or `b` (0x62)" without also putting mass on 0x60 and 0x63. The bits of
-/// a scalar value are an arbitrary positional code, not independent features,
-/// and the mutual information between lanes is discarded by construction.
+/// Both are *reachable* on this substrate, which is the whole reason the I/O
+/// contract was changed. Order-0 is the within-byte chain rule — emit one bit at
+/// a time and let each bit's probability depend on the bits of the same byte
+/// already revealed, which the sensor supplies for free because they are simply
+/// the most recent stream bits. Order-1 additionally conditions on the previous
+/// byte, which is eight more bits of the same sensor window.
 ///
-/// Measured on the tokenizer corpus (`bitlearn baseline`, in-sample per window
-/// like every other baseline here):
+/// Under codepoint-bit I/O neither was reachable at any price: the motor patch
+/// committed all 21 bits of a symbol before any was revealed, so every organism
+/// was a product of independent Bernoullis and the mutual information between
+/// lanes was discarded by construction. That gap was 0.71–0.90 bpb against a
+/// total expressible prize of 0.11 — six to eight times the whole ladder.
 ///
-/// | | `pos_marginal` | `cat_unigram` | `cat_markov1` |
-/// |---|---|---|---|
-/// | train | 5.8741 | **4.9378** | **3.8760** |
-/// | val   | 5.7885 | **4.7230** | **3.7709** |
-///
-/// The gap is not an artifact of leaving the categorical model's own
-/// description unpaid. Charged in full — the alphabet at 21 bits per symbol
-/// plus one fitted magnitude per symbol, which is far more than a real coder
-/// would spend on sorted ASCII — the unigram still clears the best organism this
-/// substrate can express by 0.71 bpb at a 4096-byte window and 0.90 at 65536
-/// (`examples/description_length.rs`, which charges both sides and averages 64
-/// windows per row).
-///
-/// The consequence that matters: the **entire learnable prize inside this head
-/// is ~0.11 bpb**, from the static marginal (5.867) to the best expressible
-/// lag-1 organism (5.747), and it is near-flat in window size. That is a 2%
-/// improvement costing ~90
-/// correctly-addressed cells to assemble, so the degenerate constant emitter
-/// sits within 2% of the frontier and there is almost nothing for selection to
-/// climb. Changing this is a design-lock decision (`codepoint I/O`), not a bug
-/// fix; until it is made, these two columns say how much of the problem the head
-/// is hiding.
-///
-/// Caveats, so these are not over-read. Both are fitted in-sample on the window
-/// they score, matching every other baseline here, but `cat_markov1` is the
-/// optimistic one: with `V^2` possible bigrams on a `V ~ 82`-symbol alphabet and
-/// only a few thousand codepoints, its held-out value is materially worse (not
-/// measured here). Neither reserves escape mass for unseen symbols, so neither
-/// is a valid code out of sample. Read `cat_unigram` as the solid line and
-/// `cat_markov1` as an in-sample bound.
-pub fn categorical_bpb(stream: &CpSlice<'_>, _eps: f64) -> (f64, f64) {
-    use std::collections::HashMap;
-    let (n, n_bytes) = (stream.n_cp, stream.n_bytes());
-    if n == 0 || n_bytes == 0 {
+/// Caveat, so these are not over-read: both are fitted in-sample on the window
+/// they score, matching every other baseline here, and neither reserves escape
+/// mass for unseen symbols, so neither is a valid code out of sample.
+/// `cat_markov1` is the optimistic one — 65 536 possible byte bigrams against a
+/// few thousand samples.
+pub fn categorical_bpb(w: &BitSlice<'_>, _eps: f64) -> (f64, f64) {
+    let bytes = w.bytes;
+    let n = bytes.len();
+    if n == 0 {
         return (f64::INFINITY, f64::INFINITY);
     }
-    let cps: Vec<u32> = (0..n).map(|i| stream.cp(i)).collect();
-    let mut uni: HashMap<u32, f64> = HashMap::new();
-    for &c in &cps {
-        *uni.entry(c).or_insert(0.0) += 1.0;
+    let mut uni = [0f64; 256];
+    for &b in bytes {
+        uni[b as usize] += 1.0;
     }
-    let v = uni.len() as f64;
+    let v = uni.iter().filter(|&&c| c > 0.0).count() as f64;
     // Laplace over the observed alphabet: the same add-one estimator the bit
     // baselines use, lifted from 2 symbols to `V`.
     let nll_u: f64 = uni
-        .values()
+        .iter()
+        .filter(|&&c| c > 0.0)
         .map(|&c| c * -((c + 1.0) / (n as f64 + v)).log2())
         .sum();
 
-    let mut bi: HashMap<(u32, u32), f64> = HashMap::new();
-    let mut ctx: HashMap<u32, f64> = HashMap::new();
-    for w in cps.windows(2) {
-        *bi.entry((w[0], w[1])).or_insert(0.0) += 1.0;
-        *ctx.entry(w[0]).or_insert(0.0) += 1.0;
+    let mut bi = vec![0f64; 256 * 256];
+    let mut ctx = [0f64; 256];
+    for pair in bytes.windows(2) {
+        bi[pair[0] as usize * 256 + pair[1] as usize] += 1.0;
+        ctx[pair[0] as usize] += 1.0;
     }
-    // The first codepoint has no context, so it is charged at the uniform
-    // alphabet prior rather than smuggled in free.
-    let nll_m: f64 = v.log2()
-        + bi.iter()
-            .map(|(&(a, _), &c)| c * -((c + 1.0) / (ctx[&a] + v)).log2())
-            .sum::<f64>();
-    (bits_per_byte(nll_u, n_bytes), bits_per_byte(nll_m, n_bytes))
+    // The first byte has no context, so it is charged at the uniform alphabet
+    // prior rather than smuggled in free.
+    let mut nll_m = v.log2();
+    for a in 0..256usize {
+        if ctx[a] == 0.0 {
+            continue;
+        }
+        for b in 0..256usize {
+            let c = bi[a * 256 + b];
+            if c > 0.0 {
+                nll_m += c * -((c + 1.0) / (ctx[a] + v)).log2();
+            }
+        }
+    }
+    (bits_per_byte(nll_u, n), bits_per_byte(nll_m, n))
 }
 
-/// Single-pass baselines: ones count + Markov transition counts + NLL walks fused
-/// where possible (two linear passes over bits total, not three separate full reports).
-pub fn report(stream: &CpSlice<'_>, eps: f64) -> BaselineReport {
-    let bits = stream.bits;
-    let n_bytes = stream.n_bytes();
-    let pos_marginal_bpb = pos_bit_marginal_bpb(stream, eps);
-    let (cat_unigram_bpb, cat_markov1_bpb) = categorical_bpb(stream, eps);
-    if bits.is_empty() || n_bytes == 0 {
+/// Single-pass bit baselines fused where possible, plus the two categorical
+/// lines and the do-nothing line.
+pub fn report(w: &BitSlice<'_>, eps: f64) -> BaselineReport {
+    let n_bits = w.n_bits();
+    let n_bytes = w.n_bytes();
+    let pos_marginal_bpb = byte_pos_marginal_bpb(w, eps);
+    let (cat_unigram_bpb, cat_markov1_bpb) = categorical_bpb(w, eps);
+    if n_bits == 0 || n_bytes == 0 {
         return BaselineReport {
             constant_bpb: f64::INFINITY,
             unigram_bpb: f64::INFINITY,
@@ -225,17 +220,15 @@ pub fn report(stream: &CpSlice<'_>, eps: f64) -> BaselineReport {
         };
     }
 
-    // Pass 1: ones + Markov transition counts.
-    let mut ones = 0usize;
+    // Pass 1: ones + order-1 transition counts.
+    let mut ones = u64::from(w.bit(0));
     let mut cnt = [[0u64; 2]; 2];
-    ones += (bits[0] != 0) as usize;
-    for t in 0..bits.len().saturating_sub(1) {
-        let a = bits[t] as usize;
-        let b = bits[t + 1] as usize;
+    for t in 0..n_bits - 1 {
+        let (a, b) = (w.bit(t) as usize, w.bit(t + 1) as usize);
         cnt[a][b] += 1;
-        ones += (bits[t + 1] != 0) as usize;
+        ones += b as u64;
     }
-    let p1 = (ones as f64 / bits.len() as f64).clamp(eps, 1.0 - eps);
+    let p1 = (ones as f64 / n_bits as f64).clamp(eps, 1.0 - eps);
     let p_const = 0.5_f64.clamp(eps, 1.0 - eps);
 
     let mut p_table = [[0.5f64; 2]; 2];
@@ -248,15 +241,13 @@ pub fn report(stream: &CpSlice<'_>, eps: f64) -> BaselineReport {
     }
 
     // Pass 2: all three NLLs in one walk.
-    let mut nll_c = 0.0;
-    let mut nll_u = 0.0;
-    let mut nll_m = 0.0;
-    nll_c += binary_nll_bits(bits[0], p_const);
-    nll_u += binary_nll_bits(bits[0], p1);
-    nll_m += binary_nll_bits(bits[0], p_const);
-    for t in 0..bits.len() - 1 {
-        let x = bits[t + 1];
-        let prev = bits[t] as usize;
+    let (mut nll_c, mut nll_u, mut nll_m) = (0.0, 0.0, 0.0);
+    nll_c += binary_nll_bits(w.bit(0), p_const);
+    nll_u += binary_nll_bits(w.bit(0), p1);
+    nll_m += binary_nll_bits(w.bit(0), p_const);
+    for t in 0..n_bits - 1 {
+        let x = w.bit(t + 1);
+        let prev = w.bit(t) as usize;
         nll_c += binary_nll_bits(x, p_const);
         nll_u += binary_nll_bits(x, p1);
         nll_m += binary_nll_bits(x, p_table[prev][1]);
@@ -276,26 +267,41 @@ pub fn report(stream: &CpSlice<'_>, eps: f64) -> BaselineReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::CpStream;
+    use crate::data::ByteStream;
 
-    /// The design error, as an executable claim. A product of independent
-    /// Bernoullis over a codepoint's bit expansion cannot reach the joint
-    /// distribution, and the gap is the multi-information between bit lanes.
-    /// If this ever stops holding, the head has been fixed and
-    /// `fitness::score::description_rent` should be revisited — see its docs.
-    #[test]
-    fn the_bit_factorised_head_cannot_reach_the_categorical_line() {
-        // Skewed, structured ASCII, long enough that the alphabet's smoothing
-        // cost is amortised the way it is on a real train window.
+    fn structured() -> ByteStream {
         let words = ["the ", "quick ", "brown ", "fox ", "the ", "lazy ", "the "];
-        let text: String = (0..800).map(|i| words[i % words.len()]).collect();
-        let s = CpStream::from_str(&text);
-        let sl = s.slice(0, s.n_cp());
-        let r = report(&sl, 1e-6);
+        ByteStream::from_str(&(0..800).map(|i| words[i % words.len()]).collect::<String>())
+    }
 
+    /// Not predicting costs exactly 8 bits per byte, and the do-nothing organism
+    /// beats it. These two pin the ends of the scale everything else is read on.
+    #[test]
+    fn the_constant_line_is_exactly_eight_and_the_do_nothing_organism_beats_it() {
+        let s = structured();
+        let r = report(&s.slice(0, s.n_cp()), 1e-9);
+        assert!(
+            (r.constant_bpb - 8.0).abs() < 1e-9,
+            "constant {}",
+            r.constant_bpb
+        );
+        assert!(r.pos_marginal_bpb < r.constant_bpb - 1.0);
+    }
+
+    /// The ladder the substrate exists to make climbable: the byte-aligned
+    /// constant emitter is beaten by the within-byte chain rule, which is beaten
+    /// by conditioning on the previous byte.
+    ///
+    /// Under codepoint-bit I/O the first of these gaps was unreachable at any
+    /// price. If this ordering ever inverts, either the corpus has no byte
+    /// structure or the categorical estimator is broken.
+    #[test]
+    fn the_chain_rule_rungs_are_ordered_and_all_beat_doing_nothing() {
+        let s = structured();
+        let r = report(&s.slice(0, s.n_cp()), 1e-9);
         assert!(
             r.cat_unigram_bpb < r.pos_marginal_bpb,
-            "categorical unigram {} should beat the bit-factorised oracle {}",
+            "order-0 bytes {} should beat the do-nothing line {}",
             r.cat_unigram_bpb,
             r.pos_marginal_bpb
         );
@@ -305,60 +311,33 @@ mod tests {
             r.cat_markov1_bpb,
             r.cat_unigram_bpb
         );
-        // The bit-level `markov1` conditions each lane on the *previous lane of
-        // the same codepoint*, not on the previous codepoint, so it is not a
-        // sequence model at all and must not be read as one.
+        // The bit-level `markov1` conditions on one raw bit of context, which is
+        // nearly nothing — it must not be mistaken for a sequence model.
+        assert!(r.cat_markov1_bpb < r.markov1_bpb);
         assert!(
-            r.cat_markov1_bpb < r.markov1_bpb,
-            "cat {} vs bit {}",
-            r.cat_markov1_bpb,
-            r.markov1_bpb
+            r.markov1_bpb > r.pos_marginal_bpb,
+            "one bit of context is worth less than byte alignment"
         );
     }
 
-    /// `cp` must invert the bit expansion exactly, or every categorical line
-    /// above is measured on the wrong symbols.
+    /// Windowed and whole-slice reports must agree closely on a homogeneous
+    /// stream, or the protocol correction is doing something other than
+    /// correcting the protocol.
     #[test]
-    fn codepoints_round_trip_through_their_bit_plane() {
-        let text = "abcABC \u{e9}\u{4e2d}\u{1f600}~\u{7f}";
-        let s = CpStream::from_str(text);
-        let sl = s.slice(0, s.n_cp());
-        let got: String = (0..sl.n_cp)
-            .map(|i| char::from_u32(sl.cp(i)).expect("valid scalar"))
-            .collect();
-        assert_eq!(got, text);
+    fn windowed_baselines_track_the_whole_slice_report() {
+        let s = structured();
+        let w = s.slice(0, s.n_cp());
+        let whole = report(&w, 1e-9);
+        let win = report_windowed(&w, 512, 1e-9);
+        assert!((whole.constant_bpb - win.constant_bpb).abs() < 1e-9);
+        // Refitting per window costs a little on the fitted lines, never much.
+        assert!((whole.pos_marginal_bpb - win.pos_marginal_bpb).abs() < 0.05);
+        assert!(win.cat_unigram_bpb > whole.cat_unigram_bpb - 1e-9);
     }
 
     #[test]
-    fn pos_marginal_beats_constant_on_ascii() {
-        let s = CpStream::from_str("the eeeee space space hello world english text");
-        let sl = s.slice(0, s.n_cp());
-        let r = report(&sl, 1e-6);
-        assert!(r.pos_marginal_bpb.is_finite());
-        assert!(
-            r.pos_marginal_bpb < r.constant_bpb - 1.0,
-            "pos_marg={} const={}",
-            r.pos_marginal_bpb,
-            r.constant_bpb
-        );
-        // Position marginals should beat weak global bit-rate unigram on ASCII.
-        assert!(
-            r.pos_marginal_bpb < r.unigram_bpb,
-            "pos_marg={} global_u={}",
-            r.pos_marginal_bpb,
-            r.unigram_bpb
-        );
-    }
-
-    #[test]
-    fn pos_marginal_all_zero_bits_near_zero_nll() {
-        // All-zero codepoints (U+0000) → every lane p≈0 after Laplace still low NLL for x=0.
-        let n = 32;
-        let cps = vec![0u32; n];
-        let bl = vec![1u8; n];
-        let s = CpStream::from_cps(cps, bl);
-        let sl = s.slice(0, s.n_cp());
-        let bpb = pos_bit_marginal_bpb(&sl, 1e-6);
-        assert!(bpb < 2.0, "bpb={bpb}");
+    fn an_empty_window_is_infinite_rather_than_a_panic() {
+        let r = report(&BitSlice { bytes: &[] }, 1e-9);
+        assert!(r.constant_bpb.is_infinite() && r.cat_unigram_bpb.is_infinite());
     }
 }

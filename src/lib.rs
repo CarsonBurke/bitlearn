@@ -1,10 +1,15 @@
 //! bitlearn: evolve von Neumann soft-bit programs that compress language under
 //! a compute budget (fitness ≈ accuracy/compute, reported as bpb).
 //!
-//! I/O is **codepoint-aligned**: soft `K_IN` / `K_OUT` select patch sizes in
-//! `1..=K_MAX` codepoints; each codepoint is a `CP_BITS`-wide soft-bit scalar
-//! plane. Mid-character splits never occur. Metric is still **bits-per-byte**
-//! over the underlying UTF-8 bytes.
+//! I/O is the **raw UTF-8 bit stream**, MSB-first. Soft `K_IN` / `K_OUT` select
+//! a sensor reach and an emission length in `1..=SENSOR_BITS_MAX` /
+//! `1..=MOTOR_BITS_MAX` **bits**, both re-read every step, so how far ahead the
+//! organism commits is its own decision *at each point* rather than a constant
+//! of the harness. Nothing marks a character boundary: the already-revealed
+//! prefix of the current byte is simply the most recent sensor bits, which is
+//! what makes the chain rule available without a special slot for it. Metric is
+//! **bits-per-byte**, and `n_bits = 8 * n_bytes` exactly, so the denominator
+//! needs no separate accounting.
 //!
 //! See `PLAN.md` for the design lock.
 

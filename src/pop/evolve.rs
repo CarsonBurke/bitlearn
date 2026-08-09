@@ -1,4 +1,4 @@
-//! Evolutionary loop: score (efficiency) → rank → V-MPO parent sample → birth.
+//! Evolutionary loop: score (efficiency) → rank → parent sample → birth.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -13,9 +13,9 @@ use crate::checkpoint::{
     build_val_preview, ChemSnapshot, RunCheckpoints, ValSnapshot, VAL_PREVIEW_CPS,
 };
 use crate::chem::profile_dynamic;
-use crate::config::Config;
-use crate::data::{CpSlice, CpStream};
-use crate::eval::evaluate_pop;
+use crate::config::{Config, Selection};
+use crate::data::{BitSlice, ByteStream};
+use crate::eval::{evaluate_pop, evaluate_pop_cases};
 use crate::fitness::{
     baseline_report, baseline_report_windowed, score_genome_windowed_full, AgentScore,
     BaselineReport,
@@ -25,7 +25,8 @@ use crate::rng::stream_rng;
 use crate::tb::TbLogger;
 
 use super::analytics::{aggregate_births, birth_delta, probe_population};
-use super::select::{rank_indices, select_parents, RankExpSampler};
+use super::lexicase::LexicaseSampler;
+use super::select::{rank_indices, realized_effective_n, ParentSampler, RankSampler};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GenMetrics {
@@ -93,14 +94,27 @@ pub struct GenMetrics {
     /// reports identically. A rising number means replicators are reaching for
     /// tile ops they cannot pay for.
     pub birth_frac_chem_exhausted: f64,
-    /// Train window start codepoint offset (rotating).
-    pub train_offset_bits: usize,
-    /// Softmax τ inside the V-MPO gate (score units) this gen.
-    pub select_temperature: f64,
-    /// Hard gate size (top-k).
+    /// Train window start, as a **codepoint** index into the rotating pool.
+    /// Windows snap to codepoint starts so `BitSlice::as_str` stays valid for the
+    /// categorical baselines; the organism still reads only bits.
+    pub train_offset_cp: usize,
+    /// Rank scheme: reproductive-weight decay length **in ranks**. Lexicase:
+    /// number of cases. Constant by construction in both — if this moves, the
+    /// config changed, not the population.
+    pub select_rank_tau: f64,
+    /// Genomes with nonzero reproductive weight (the gate, or all of them under
+    /// lexicase).
     pub select_pool: usize,
-    /// Effective parent count exp(H) under gated softmax weights.
+    /// Design-time effective parent count (rank) / distinct behaviour count
+    /// (lexicase). See [`select_effective_n_realized`] for the comparable number.
     pub select_effective_n: f64,
+    /// `exp(H)` over the generation's *actual* parent draws. `None` on the
+    /// generation a run stops on, which never reaches birth.
+    ///
+    /// The one selection statistic worth watching. Its collapse to ~2 under the
+    /// old score softmax is what this run's selection scheme exists to prevent,
+    /// and it is measured the same way whichever scheme is running.
+    pub select_effective_n_realized: Option<f64>,
     pub prog_mean_eff_len: Option<f64>,
     /// Mean cells read before ever written — the parameter-count complexity
     /// readout. See [`crate::pop::analytics::ProgramStats::mean_params`].
@@ -110,6 +124,16 @@ pub struct GenMetrics {
     /// Executed ops with at least one dangling operand — the measured price of
     /// position-independent addressing.
     pub prog_mean_dangling_frac: Option<f64>,
+    /// Mean emission length in stream bits — the one decision the compute rent
+    /// prices directly, and the readout for whether the population found byte
+    /// alignment. See [`crate::pop::analytics::ProgramStats::mean_emit_bits`].
+    pub prog_mean_emit_bits: Option<f64>,
+    /// Mean sensor reach in stream bits.
+    pub prog_mean_sensor_bits: Option<f64>,
+    /// Gen-best emission length in stream bits.
+    pub prog_best_emit_bits: Option<f64>,
+    /// Fraction of the sample emitting a whole number of bytes per step.
+    pub prog_frac_byte_aligned_emit: Option<f64>,
     pub prog_best_motor: Option<f64>,
     pub prog_frac_copy_at_predict: Option<f64>,
     pub prog_frac_sensor_to_motor_lerp: Option<f64>,
@@ -184,9 +208,9 @@ fn append_metrics(path: &Path, m: &GenMetrics) -> anyhow::Result<()> {
 /// `val`: fixed held-out validation slice (usually the tail of `stream`).
 pub fn evolve(
     cfg: &Config,
-    stream: &CpStream,
+    stream: &ByteStream,
     pool_n_cp: usize,
-    val: CpSlice<'_>,
+    val: BitSlice<'_>,
 ) -> anyhow::Result<EvolutionResult> {
     cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
 
@@ -196,7 +220,7 @@ pub fn evolve(
     }
     let max_start = stream.max_window_start(pool_n_cp, cfg.train_bytes);
     let first_window = stream.slice_bytes_in_range(0, pool_n_cp, cfg.train_bytes);
-    if first_window.n_cp < 1 {
+    if first_window.is_empty() {
         anyhow::bail!(
             "could not form a train window of ~{} bytes",
             cfg.train_bytes
@@ -257,7 +281,7 @@ pub fn evolve(
     let gate_n = cfg.parent_pool_size();
 
     eprintln!(
-        "bitlearn evolve: pop={} n_init={}..{} hard_ops={} mem_c={} device={:?} birth_threads={} pool_cps={} (codepoint patches K_MAX={})",
+        "bitlearn evolve: pop={} n_init={}..{} hard_ops={} mem_c={} device={:?} birth_threads={} pool_cps={} (raw bit stream, ports 1..={})",
         cfg.pop,
         cfg.n_min,
         cfg.n_max,
@@ -266,15 +290,27 @@ pub fn evolve(
         cfg.device,
         cfg.birth_threads,
         pool_n_cp,
-        crate::config::K_MAX,
+        crate::config::MOTOR_BITS_MAX,
     );
-    eprintln!(
-        "selection: V-MPO-style  gate=top {:.0}% ({} agents)  softmax_temp_frac={}  elite_clones={} (0=off)",
-        100.0 * cfg.select_frac,
-        gate_n,
-        cfg.select_temp,
-        elite_n,
-    );
+    match cfg.selection {
+        Selection::Rank => eprintln!(
+            "selection: rank  gate=top {:.0}% ({} agents)  rank_temp={} (τ_r={:.1} ranks, effective parents ≈ {:.0})  elite_clones={} (0=off)",
+            100.0 * cfg.select_frac,
+            gate_n,
+            cfg.select_rank_temp,
+            cfg.select_rank_temp * gate_n as f64,
+            (std::f64::consts::E * cfg.select_rank_temp * gate_n as f64).min(gate_n as f64),
+            elite_n,
+        ),
+        Selection::Lexicase => eprintln!(
+            "selection: ε-lexicase  cases={} × {:?} ({} bits each)  eps=MAD×{}  no gate  elite_clones={} (0=off)",
+            cfg.lexicase_cases,
+            cfg.lexicase_case_mode,
+            cfg.train_bits() / cfg.lexicase_cases.max(1),
+            cfg.lexicase_eps_scale,
+            elite_n,
+        ),
+    }
     eprintln!(
         "selection: rank by bpb + {:.3}·ln(1 + compute/budget); pos_bit_marginal is a reported reference line, not part of the score",
         cfg.efficiency_kappa
@@ -287,13 +323,16 @@ pub fn evolve(
         baselines_val.pos_marginal_bpb,
         cfg.train_bytes
     );
-    // The two lines above the head's ceiling. `pos_marg` is the best a product
-    // of independent Bernoullis over a codepoint's bit expansion can do; these
-    // treat a codepoint as an atom. No organism can reach them under the shipped
-    // head, and the gap is the size of that design choice — see
-    // `fitness::baseline::categorical_bpb`.
+    // The two rungs above the byte-aligned emitter. `pos_marg` is where a
+    // constant emitter lands once it is byte-aligned; these treat a byte as an
+    // atom. On the raw bit substrate they are **reachable** — at an emission
+    // width of one bit the sensor holds the true prefix, so the product over
+    // steps telescopes into the exact joint and `cat_unigram` is just a
+    // prefix→probability map. The gap is therefore a climb, not a ceiling; it
+    // was a ceiling under the retired codepoint head. See
+    // `fitness::baseline::categorical_bpb` and PLAN.md → *The ladder*.
     eprintln!(
-        "head ceiling val: cat_unigram={:.4} cat_markov1={:.4} (in-sample, unreachable under bit-factorised I/O; pos_marg - cat_unigram = {:.4} bpb discarded. cat_markov1 is an optimistic bound: no escape mass, V^2 bigrams)",
+        "ladder val: cat_unigram={:.4} cat_markov1={:.4} (in-sample; reachable at emit=1b via the chain rule — pos_marg - cat_unigram = {:.4} bpb still on the table. cat_markov1 is an optimistic bound: no escape mass, V^2 bigrams)",
         baselines_val.cat_unigram_bpb,
         baselines_val.cat_markov1_bpb,
         baselines_val.pos_marginal_bpb - baselines_val.cat_unigram_bpb,
@@ -371,7 +410,14 @@ pub fn evolve(
         baselines_train = baseline_report(&train, cfg.eps);
 
         let t0 = Instant::now();
-        let agent_scores: Vec<AgentScore> = evaluate_pop(&genomes, &train, cfg)?;
+        // Cases are only produced when something will consume them; the rank
+        // scheme pays nothing for lexicase being available.
+        let n_cases = match cfg.selection {
+            Selection::Rank => 0,
+            Selection::Lexicase => cfg.lexicase_cases,
+        };
+        let eval = evaluate_pop_cases(&genomes, &train, cfg, n_cases, cfg.lexicase_case_mode)?;
+        let agent_scores: Vec<AgentScore> = eval.scores;
         let eval_ms = t0.elapsed().as_millis();
 
         let scores: Vec<f64> = agent_scores.iter().map(|a| a.score).collect();
@@ -382,8 +428,18 @@ pub fn evolve(
         let best_score = scores[best_i];
         let best_bpb = bpbs[best_i];
         let best_gap_marg = gaps[best_i];
-        // V-MPO: hard top gate + score softmax inside. Once per gen for metrics + birth.
-        let sampler = RankExpSampler::vmpo(&scores, &ranked, cfg.select_frac, cfg.select_temp);
+        // Once per gen, for metrics and for birth.
+        let sampler = match cfg.selection {
+            Selection::Rank => ParentSampler::Rank(RankSampler::new(
+                &scores,
+                &ranked,
+                cfg.select_frac,
+                cfg.select_rank_temp,
+            )),
+            Selection::Lexicase => {
+                ParentSampler::Lexicase(LexicaseSampler::new(&eval.cases, cfg.lexicase_eps_scale))
+            }
+        };
 
         let mut sorted_bpb = bpbs.clone();
         let mut sorted_score = scores.clone();
@@ -412,7 +468,7 @@ pub fn evolve(
                 &genomes[best_i],
                 &val,
                 cfg.train_bytes,
-                cfg.ops_per_bit,
+                cfg.ops_per_step,
                 cfg.eps,
                 cfg.hard_ops_budget,
                 cfg.mem_coeff,
@@ -429,7 +485,7 @@ pub fn evolve(
             Some(probe_population(
                 &genomes,
                 &train,
-                cfg.ops_per_bit,
+                cfg.ops_per_step,
                 cfg.hard_ops_budget,
                 best_i,
                 cfg.analytics_sample.min(cfg.pop),
@@ -510,7 +566,7 @@ pub fn evolve(
                     &genomes[best_i],
                     &val,
                     cfg.train_bytes,
-                    cfg.ops_per_bit,
+                    cfg.ops_per_step,
                     cfg.eps,
                     cfg.hard_ops_budget,
                     VAL_PREVIEW_CPS,
@@ -605,14 +661,20 @@ pub fn evolve(
             birth_frac_length_step: last_frac_length_step,
             birth_chem_insn_frac: last_chem_insn_frac,
             birth_frac_chem_exhausted: last_frac_chem_exhausted,
-            train_offset_bits: off,
-            select_temperature: sampler.temperature,
-            select_pool: sampler.pool,
-            select_effective_n: sampler.effective_n,
+            train_offset_cp: off,
+            select_rank_tau: sampler.intensity_readout(),
+            select_pool: sampler.pool(),
+            select_effective_n: sampler.effective_n(),
+            // Patched in after birth, where the draws actually happen.
+            select_effective_n_realized: None,
             prog_mean_eff_len: prog.as_ref().map(|p| p.mean_eff_prog_len),
             prog_mean_params: prog.as_ref().map(|p| p.mean_params),
             prog_mean_null_frac: prog.as_ref().map(|p| p.mean_null_frac),
             prog_mean_dangling_frac: prog.as_ref().map(|p| p.mean_dangling_frac),
+            prog_mean_emit_bits: prog.as_ref().map(|p| p.mean_emit_bits),
+            prog_mean_sensor_bits: prog.as_ref().map(|p| p.mean_sensor_bits),
+            prog_best_emit_bits: prog.as_ref().map(|p| p.best_emit_bits),
+            prog_frac_byte_aligned_emit: prog.as_ref().map(|p| p.frac_byte_aligned_emit),
             prog_best_motor: prog.as_ref().map(|p| p.best_motor),
             prog_frac_copy_at_predict: prog.as_ref().map(|p| p.frac_copy_at_predict),
             prog_frac_sensor_to_motor_lerp: prog.as_ref().map(|p| p.frac_sensor_to_motor_lerp),
@@ -658,12 +720,22 @@ pub fn evolve(
                 p.mean_jmp_frac,
                 p.frac_sensor_to_motor_lerp,
             );
+            // Emission length is what the compute rent charges for and what
+            // byte alignment lives in, so it belongs on the same line as the
+            // structure readouts rather than in TensorBoard alone.
+            eprintln!(
+                "  port: emit={:.2}b (best {:.0}b, {:.1}% byte-aligned) sensor={:.2}b",
+                p.mean_emit_bits,
+                p.best_emit_bits,
+                100.0 * p.frac_byte_aligned_emit,
+                p.mean_sensor_bits,
+            );
         }
 
-        if let Some(path) = &metrics_path {
-            append_metrics(path, &metrics)?;
-        }
-        // TB gen scalars deferred until after birth so we flush once per gen.
+        // Both the JSONL row and the TB scalars are deferred until after birth,
+        // so each generation is written exactly once with its birth-side fields
+        // filled in. The two paths that break out of the loop before birth write
+        // theirs on the way out.
         history.push(metrics);
 
         if cfg.early_stop_patience > 0
@@ -679,6 +751,9 @@ pub fn evolve(
                 global_best_train_bpb
             );
             stopped_early = true;
+            if let (Some(path), Some(last)) = (&metrics_path, history.last()) {
+                append_metrics(path, last)?;
+            }
             if let (Some(tb), Some(last)) = (tb.as_mut(), history.last()) {
                 log_gen_tb(tb, generation as i64, last);
                 let _ = tb.flush();
@@ -687,7 +762,10 @@ pub fn evolve(
         }
 
         if generation + 1 == cfg.gens {
-            // Final gen: no birth — flush TB gen metrics now.
+            // Final gen: no birth — flush gen metrics now.
+            if let (Some(path), Some(last)) = (&metrics_path, history.last()) {
+                append_metrics(path, last)?;
+            }
             if let (Some(tb), Some(last)) = (tb.as_mut(), history.last()) {
                 log_gen_tb(tb, generation as i64, last);
                 let _ = tb.flush();
@@ -698,10 +776,8 @@ pub fn evolve(
         // --- Birth ---
         let t_birth = Instant::now();
         let n_children = cfg.pop - elite_n;
-        let mut parent_pairs: Vec<(usize, usize)> = Vec::with_capacity(n_children);
-        for _ in 0..n_children {
-            parent_pairs.push(select_parents(&mut rng, &ranked, &sampler));
-        }
+        let parent_pairs = sampler.sample_pairs(&mut rng, &ranked, n_children);
+        let eff_n_realized = realized_effective_n(&parent_pairs, cfg.pop);
 
         let seed = cfg.seed;
         let gen_u = generation as u64;
@@ -834,6 +910,7 @@ pub fn evolve(
             last.birth_frac_length_step = last_frac_length_step;
             last.birth_chem_insn_frac = last_chem_insn_frac;
             last.birth_frac_chem_exhausted = last_frac_chem_exhausted;
+            last.select_effective_n_realized = Some(eff_n_realized);
         }
         if let Some(path) = &metrics_path {
             if let Some(last) = history.last() {
@@ -916,7 +993,7 @@ pub fn evolve(
             );
             let _ = tb.add_scalar(
                 "data/train_offset_cp",
-                last.train_offset_bits as f64,
+                last.train_offset_cp as f64,
                 generation as i64,
             );
             let _ = tb.flush();
@@ -929,7 +1006,7 @@ pub fn evolve(
         &global_best_g,
         &val,
         cfg.train_bytes,
-        cfg.ops_per_bit,
+        cfg.ops_per_step,
         cfg.eps,
         cfg.hard_ops_budget,
         cfg.mem_coeff,
@@ -1029,12 +1106,15 @@ fn log_gen_tb(tb: &mut TbLogger, step: i64, m: &GenMetrics) {
         ("baseline/markov1_train_bpb", m.markov1_train_bpb),
         ("baseline/pos_marginal_train_bpb", m.pos_marginal_train_bpb),
         ("baseline/pos_marginal_val_bpb", m.pos_marginal_val_bpb),
-        ("select/temperature", m.select_temperature),
+        ("select/rank_tau", m.select_rank_tau),
         ("select/pool", m.select_pool as f64),
         ("select/effective_n", m.select_effective_n),
     ];
     for (tag, v) in pairs {
         let _ = tb.add_scalar(tag, v, step);
+    }
+    if let Some(v) = m.select_effective_n_realized {
+        let _ = tb.add_scalar("select/effective_n_realized", v, step);
     }
     if let Some(v) = m.best_val_bpb {
         let _ = tb.add_scalar("fitness/best_val_bpb", v, step);
@@ -1050,6 +1130,13 @@ fn log_gen_tb(tb: &mut TbLogger, step: i64, m: &GenMetrics) {
         ("program/mean_params", m.prog_mean_params),
         ("program/mean_null_frac", m.prog_mean_null_frac),
         ("program/mean_dangling_frac", m.prog_mean_dangling_frac),
+        ("program/mean_emit_bits", m.prog_mean_emit_bits),
+        ("program/mean_sensor_bits", m.prog_mean_sensor_bits),
+        ("program/best_emit_bits", m.prog_best_emit_bits),
+        (
+            "program/frac_byte_aligned_emit",
+            m.prog_frac_byte_aligned_emit,
+        ),
         ("program/best_motor", m.prog_best_motor),
         ("program/frac_copy_at_predict", m.prog_frac_copy_at_predict),
         (
@@ -1065,7 +1152,11 @@ fn log_gen_tb(tb: &mut TbLogger, step: i64, m: &GenMetrics) {
 }
 
 /// Kept for tests that only need bpb vectors.
-pub fn evaluate_pop_bpb_only(genomes: &[Vec<f32>], stream: &CpSlice<'_>, cfg: &Config) -> Vec<f64> {
+pub fn evaluate_pop_bpb_only(
+    genomes: &[Vec<f32>],
+    stream: &BitSlice<'_>,
+    cfg: &Config,
+) -> Vec<f64> {
     evaluate_pop(genomes, stream, cfg)
         .unwrap_or_default()
         .into_iter()

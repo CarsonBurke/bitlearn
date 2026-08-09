@@ -1,8 +1,8 @@
 //! Integration: evolution with seeded replicators + efficiency score
 //! under codepoint-aligned patches.
 
-use bitlearn::config::{Config, BULK_START};
-use bitlearn::data::CpStream;
+use bitlearn::config::{Config, Selection, BULK_START};
+use bitlearn::data::ByteStream;
 use bitlearn::fitness::baseline_report;
 use bitlearn::fitness::score_genome_bpb;
 use bitlearn::genome::init_population;
@@ -10,8 +10,8 @@ use bitlearn::genome::{replicate, seeds};
 use bitlearn::pop::{evaluate_pop_bpb_only, evolve};
 use bitlearn::rng::stream_rng;
 
-fn ascii_stream(s: &str) -> CpStream {
-    CpStream::from_str(s)
+fn ascii_stream(s: &str) -> ByteStream {
+    ByteStream::from_str(s)
 }
 
 fn small_cfg() -> Config {
@@ -20,7 +20,7 @@ fn small_cfg() -> Config {
         n_min: 1024,
         n_max: 2048,
         hard_ops_budget: 1_000_000,
-        ops_per_bit: 0,
+        ops_per_step: 0,
         analytics_every: 0,
         birth_mutation_cells: 2.0,
         early_stop_patience: 0,
@@ -61,7 +61,7 @@ fn evolution_improves_best_train() {
     let mut cfg = small_cfg();
     cfg.pop = 64;
     cfg.gens = 15;
-    cfg.ops_per_bit = 0;
+    cfg.ops_per_step = 0;
     cfg.replication_ops = 64;
     cfg.seed_frac = 0.6;
     cfg.seed = 42;
@@ -102,10 +102,18 @@ fn evolution_improves_best_train() {
     // 38.3 while the global best stayed at or below gen 0 in every one. The old
     // assertion (`last <= first + 0.5`) was testing a monotonicity the design
     // deliberately does not provide, and failed on seed noise.
+    // `result.best_train_bpb` is a running best-so-far seeded from gen 0, so
+    // comparing it to gen 0 holds by construction. Ask instead whether a later
+    // generation's own best beat gen 0's — the thing "evolution found something"
+    // actually means.
+    let best_after = result.history[1..]
+        .iter()
+        .map(|h| h.best_train_bpb)
+        .fold(f64::INFINITY, f64::min);
     assert!(
-        result.best_train_bpb <= first,
-        "evolution should find something better than gen 0's best: \
-         first={first} global_best={} (last gen best={last})",
+        best_after < first,
+        "no generation after gen 0 beat it: first={first} best_after={best_after} \
+         (global_best={} last gen best={last})",
         result.best_train_bpb
     );
     // p=0.5 on 21-bit codepoints / 1 ASCII byte → bpb≈21; seeds should beat that.
@@ -131,7 +139,7 @@ fn parent_offspring_via_replicate_correlate() {
     let stream = ascii_stream(&"xy".repeat(64));
     let sl = stream.slice(0, stream.n_cp());
     let mut cfg = small_cfg();
-    cfg.ops_per_bit = 0;
+    cfg.ops_per_step = 0;
     cfg.replication_ops = 32;
     cfg.hard_ops_budget = 200_000;
 
@@ -154,13 +162,13 @@ fn parent_offspring_via_replicate_correlate() {
         let parents = init_population(&mut rng, 48, cfg.n_init, 0.7, 4);
         let ps: Vec<f64> = parents
             .iter()
-            .map(|g| score_genome_bpb(g, &sl, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget))
+            .map(|g| score_genome_bpb(g, &sl, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget))
             .collect();
         let cs: Vec<f64> = parents
             .iter()
             .map(|p| {
                 let child = replicate(&mut rng, p, &cfg);
-                score_genome_bpb(&child, &sl, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget)
+                score_genome_bpb(&child, &sl, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget)
             })
             .collect();
         corrs.push(pearson(&ps, &cs));
@@ -281,5 +289,102 @@ fn early_stop_keys_on_held_out_val_not_the_rotating_window() {
         "early-stop smoke: with_val ran {} gens, val_off ran {} gens",
         with_val.history.len(),
         no_val.history.len()
+    );
+}
+
+/// ε-lexicase must survive a real loop end to end: per-case errors flow out of
+/// the eval backend, through the sampler, into birth, and the run improves.
+#[test]
+fn lexicase_selection_runs_end_to_end() {
+    let mut cfg = small_cfg();
+    cfg.selection = Selection::Lexicase;
+    cfg.lexicase_cases = 8;
+    cfg.pop = 64;
+    cfg.gens = 10;
+    cfg.seed = 42;
+    cfg.seed_frac = 0.6;
+    cfg.val_every = 5;
+    cfg.train_bytes = 64;
+    cfg.val_bytes = 128;
+    cfg.hard_ops_budget = 500_000;
+    cfg.validate().unwrap();
+
+    let stream = ascii_stream(&"abababab".repeat(200));
+    let pool_n = stream.n_cp() * 3 / 4;
+    let val = stream.slice(pool_n, stream.n_cp() - pool_n);
+
+    let result = evolve(&cfg, &stream, pool_n, val).expect("evolve");
+    let first = result.history.first().unwrap().best_train_bpb;
+    // Not `result.best_train_bpb <= first`: that field is a running best-so-far
+    // seeded from gen 0, so the comparison holds by construction and would pass
+    // on a lexicase that never selected anything. The claim worth testing is
+    // that a *later generation's own* best beat gen 0's.
+    let best_after = result.history[1..]
+        .iter()
+        .map(|h| h.best_train_bpb)
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        best_after < first,
+        "no generation after gen 0 beat it: first={first} best_after={best_after}"
+    );
+    // Cases are only produced when lexicase asks for them, so a nonzero
+    // distinct-behaviour count is also proof the plumbing carried real data.
+    let groups = result.history[0].select_effective_n;
+    assert!(groups > 1.0, "expected distinct behaviours, got {groups}");
+    assert_eq!(
+        result.history[0].select_pool, cfg.pop,
+        "lexicase has no gate"
+    );
+}
+
+/// The regression that motivated the rank scheme, at loop level: as a
+/// population converges its score *range* collapses, and the old sampler's
+/// temperature collapsed with it. Realized effective-N must stay near its
+/// design value instead — here `e · 0.1 · 16 ≈ 4.3` parents out of a 16-agent
+/// gate, every generation.
+#[test]
+fn realized_effective_n_does_not_decay_as_the_population_converges() {
+    let mut cfg = small_cfg();
+    cfg.pop = 64;
+    cfg.gens = 25;
+    cfg.seed = 7;
+    cfg.seed_frac = 0.9;
+    cfg.val_every = 0;
+    cfg.train_bytes = 64;
+    cfg.val_bytes = 128;
+    cfg.hard_ops_budget = 500_000;
+    cfg.select_frac = 0.25;
+    cfg.select_rank_temp = 0.1;
+    cfg.validate().unwrap();
+
+    let stream = ascii_stream(&"abababab".repeat(200));
+    let pool_n = stream.n_cp() * 3 / 4;
+    let val = stream.slice(pool_n, stream.n_cp() - pool_n);
+    let result = evolve(&cfg, &stream, pool_n, val).expect("evolve");
+
+    let eff: Vec<f64> = result
+        .history
+        .iter()
+        .filter_map(|m| m.select_effective_n_realized)
+        .collect();
+    assert!(
+        eff.len() >= 20,
+        "expected per-gen readouts, got {}",
+        eff.len()
+    );
+    let worst = eff.iter().cloned().fold(f64::INFINITY, f64::min);
+    eprintln!(
+        "realized effective_n: first={:.2} last={:.2} min={worst:.2}",
+        eff[0],
+        eff[eff.len() - 1]
+    );
+    // The measured failure was 507 -> 2.9 on a gate of 512. Scaled to this
+    // fixture's gate of 16 that is ~0.09 of the gate; the design value is
+    // e * 0.1 = 0.27 of it. Anything at or above half the design value is
+    // categorically the healthy regime, and the point of the test is that the
+    // floor does not drift down over generations.
+    assert!(
+        worst > 2.0,
+        "effective parent count collapsed to {worst}: {eff:?}"
     );
 }

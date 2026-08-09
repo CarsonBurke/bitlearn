@@ -1,4 +1,4 @@
-//! Soft-bit bulk machine: persistent soma, codepoint-aligned I/O patches.
+//! Soft-bit bulk machine: persistent soma, raw-bit-stream I/O patches.
 //! Supports a hard remaining-ops budget (stops updating when exhausted).
 
 use super::gemm::exec_block_mac;
@@ -7,10 +7,10 @@ use super::isa::{
     INSN_STRIDE, NULL_READ,
 };
 use crate::config::{
-    decode_k, CP_BITS, IP_IDX, K_IN_IDX, K_MAX, K_OUT_IDX, K_TILE, MOTOR_BASE, MOTOR_CELLS,
-    NUM_OPCODES, SENSOR_BASE, SENSOR_CELLS, SENSOR_IDX,
+    decode_width, IP_IDX, K_IN_IDX, K_OUT_IDX, K_TILE, MOTOR_BASE, MOTOR_BITS_MAX, NUM_OPCODES,
+    SENSOR_BASE, SENSOR_BITS_MAX, SENSOR_CELLS, SENSOR_IDX,
 };
-use crate::data::CpSlice;
+use crate::data::BitSlice;
 
 /// Working soma configuration.
 #[derive(Clone, Debug)]
@@ -25,8 +25,8 @@ pub struct Machine {
     /// did).
     ///
     /// The readout this addressing scheme makes necessary. A body of dangling
-    /// words loops forever, burns the entire auto-split share, and reports
-    /// `ops_done = hard_ops_budget` — it looks maximally busy while doing
+    /// words loops forever, burns every step's whole share, and reports
+    /// `ops_done` at the granted maximum — it looks maximally busy while doing
     /// nothing, so `gen/mean_ops` reads the *opposite* of the truth for it.
     /// `ops_done - null_ops` is the honest denominator.
     ///
@@ -104,7 +104,9 @@ pub enum CellRole {
     /// The cell itself is read against `ABSOLUTE_N_MAX`, a finer grid, but only
     /// the position it lands on can change what the life does.
     Ip,
-    /// Decoded by `decode_k`: `log2(K_MAX)` bins.
+    /// Decoded by [`decode_width`] to a port width in `1..=168`, so
+    /// `log2(168)`. Both ports share the same decoder and the same range, so
+    /// one role covers them.
     PortWidth,
     /// Consumed as a magnitude in `[0, 1]` by the arithmetic, or emitted as a
     /// probability. No decoder bounds it, so its resolution is statistical: any
@@ -113,8 +115,8 @@ pub enum CellRole {
     /// is the precision worth sending. This is the standard MDL rate for a
     /// continuous parameter, and it applies whether or not the value was
     /// arrived at by counting. The relevant `m` is the number of prediction
-    /// **steps**, not the number of scored soft-bits: a motor lane sees one
-    /// observation per step, not 21.
+    /// **steps**, not the number of scored soft-bits: a motor cell is scored
+    /// against one stream bit per step, however many bits the emission covers.
     Value,
 }
 
@@ -133,7 +135,7 @@ impl CellRole {
             CellRole::Opcode => (NUM_OPCODES as f64).log2(),
             CellRole::Address => (ADDR_UNITS as f64).log2(),
             CellRole::Ip => (n.max(2) as f64).log2(),
-            CellRole::PortWidth => (K_MAX as f64).log2(),
+            CellRole::PortWidth => (MOTOR_BITS_MAX as f64).log2(),
             CellRole::Value => 0.5 * (n_steps.max(2) as f64).log2(),
         }
     }
@@ -293,58 +295,6 @@ impl Machine {
         }
     }
 
-    /// Inject `k_in` codepoints of context into the sensor patch.
-    ///
-    /// Context is the last `k_in` codepoints before `pos` (prediction index).
-    /// Positions before stream start pad with 0 bits.
-    pub fn inject_sensor_patch(&mut self, stream: &CpSlice<'_>, pos: usize, k_in: usize) {
-        let n = self.n();
-        if n < SENSOR_BASE + SENSOR_CELLS {
-            return;
-        }
-        let k_in = k_in.clamp(1, K_MAX);
-        // Clear full sensor patch first (unused lanes stay 0).
-        for i in 0..SENSOR_CELLS {
-            self.c[SENSOR_BASE + i] = 0.0;
-            // The harness supplies these, so a program reading one is reading
-            // data, not a parameter. Marking them written keeps them out of the
-            // description-length count. See [`CellTrace`].
-            self.note_write(SENSOR_BASE + i);
-        }
-        for slot in 0..k_in {
-            // slot 0 = oldest of the k_in window; slot k_in-1 = most recent.
-            let cp_i = pos as isize - k_in as isize + slot as isize;
-            if cp_i < 0 || cp_i as usize >= stream.n_cp {
-                continue;
-            }
-            let bits = stream.cp_bits(cp_i as usize);
-            let base = SENSOR_BASE + slot * CP_BITS;
-            for b in 0..CP_BITS {
-                self.c[base + b] = if bits[b] != 0 { 1.0 } else { 0.0 };
-            }
-        }
-    }
-
-    /// Soft k_in from bulk.
-    #[inline]
-    pub fn k_in(&self) -> usize {
-        if self.n() > K_IN_IDX {
-            decode_k(self.c[K_IN_IDX])
-        } else {
-            1
-        }
-    }
-
-    /// Soft k_out from bulk.
-    #[inline]
-    pub fn k_out(&self) -> usize {
-        if self.n() > K_OUT_IDX {
-            decode_k(self.c[K_OUT_IDX])
-        } else {
-            1
-        }
-    }
-
     /// Read one motor soft-bit probability at patch offset `bit_idx` (0..MOTOR_CELLS).
     #[inline]
     pub fn motor_bit_p(&self, bit_idx: usize, eps: f64) -> f64 {
@@ -383,56 +333,129 @@ impl Machine {
         }
     }
 
-    /// Charge the description for the motor cells an emission reads.
+    /// Soft sensor reach, in bits of raw stream.
+    #[inline]
+    pub fn sensor_bits(&self) -> usize {
+        if self.n() > K_IN_IDX {
+            decode_width(self.c[K_IN_IDX], SENSOR_BITS_MAX)
+        } else {
+            1
+        }
+    }
+
+    /// Soft emission length, in bits. Read every step, so it is a decision the
+    /// program makes *at each point* rather than a constant of the organism —
+    /// and because it is read from a cell, an organism that never writes it pays
+    /// description length for it while one that computes it does not.
+    #[inline]
+    pub fn emit_bits(&self) -> usize {
+        if self.n() > K_OUT_IDX {
+            decode_width(self.c[K_OUT_IDX], MOTOR_BITS_MAX)
+        } else {
+            1
+        }
+    }
+
+    /// Inject the `s_bits` stream bits immediately before `pos` into the sensor
+    /// patch, most recent last.
     ///
-    /// [`Machine::score_motor_patch`] takes `&self`, and the emission is a read
-    /// like any other: a static emitter never writes these cells, so the receiver
-    /// has to be told all `k_out * CP_BITS` of them. Call this alongside scoring
-    /// when a trace is active. Cheap enough to be unconditional, but kept
-    /// explicit so the scoring path itself stays `&self`.
-    pub fn note_motor_emission(&mut self, k_out: usize) {
-        if self.trace.is_none() {
+    /// Bits before the window start are **absent, not zero**: they are left at
+    /// the blank-tape neutral 0.5, which no real bit can take, so "I have no
+    /// history here" is distinguishable from "the history was a zero". The same
+    /// goes for the unused tail of the patch when `s_bits < SENSOR_BITS_MAX`.
+    ///
+    /// Nothing here marks a symbol boundary. The current byte's already-revealed
+    /// prefix is simply the most recent bits — which is what makes the chain
+    /// rule available without any special slot for it.
+    pub fn inject_sensor_bits(&mut self, w: &BitSlice<'_>, pos: usize, s_bits: usize) {
+        let n = self.n();
+        if n < SENSOR_BASE + SENSOR_CELLS {
             return;
         }
-        let n = self.n();
-        for b in 0..k_out.clamp(1, K_MAX) * CP_BITS {
-            let idx = MOTOR_BASE + b;
-            if idx < n {
-                self.note_read(idx, CellRole::Value);
+        let s_bits = s_bits.clamp(1, SENSOR_BITS_MAX);
+        for i in 0..SENSOR_CELLS {
+            self.c[SENSOR_BASE + i] = 0.5;
+            // The harness supplies these, so a program reading one is reading
+            // data, not a parameter. See [`CellTrace`].
+            self.note_write(SENSOR_BASE + i);
+        }
+        for slot in 0..s_bits {
+            // slot s_bits-1 is the bit immediately before `pos`.
+            let i = pos as isize - s_bits as isize + slot as isize;
+            if let Some(bit) = w.bit_opt(i) {
+                self.c[SENSOR_BASE + slot] = if bit != 0 { 1.0 } else { 0.0 };
             }
         }
     }
 
-    /// Score motor patch against true next `k_out` codepoints starting at `pos`.
-    /// Returns (nll_bits, n_scored_bits, n_utf8_bytes).
-    pub fn score_motor_patch(
+    /// Score the next `m_bits` stream bits from `pos` against the motor patch.
+    ///
+    /// Returns `(nll_bits, n_scored)`. `n_scored` is short only at the window's
+    /// end; every bit of the window is charged exactly once across the run, so
+    /// bpb needs no separate byte accounting — `n_bits / 8` is the denominator.
+    pub fn score_motor_bits(
         &self,
-        stream: &CpSlice<'_>,
+        w: &BitSlice<'_>,
         pos: usize,
-        k_out: usize,
+        m_bits: usize,
         eps: f64,
-    ) -> (f64, usize, usize) {
-        let k_out = k_out.clamp(1, K_MAX);
-        let available = stream.n_cp.saturating_sub(pos);
-        let take = k_out.min(available);
-        if take == 0 {
-            return (0.0, 0, 0);
-        }
+    ) -> (f64, usize) {
+        self.score_motor_bits_cases(
+            w,
+            pos,
+            m_bits,
+            eps,
+            &mut [],
+            crate::fitness::CasePartition::default(),
+        )
+    }
+
+    /// [`Machine::score_motor_bits`], additionally adding each bit's code length
+    /// into its lexicase chunk. An empty `case_nll` makes this exactly
+    /// [`Machine::score_motor_bits`], so there is one scoring loop and the two
+    /// paths cannot drift.
+    pub fn score_motor_bits_cases(
+        &self,
+        w: &BitSlice<'_>,
+        pos: usize,
+        m_bits: usize,
+        eps: f64,
+        case_nll: &mut [f64],
+        mode: crate::fitness::CasePartition,
+    ) -> (f64, usize) {
+        let m_bits = m_bits.clamp(1, MOTOR_BITS_MAX);
+        let n_bits = w.n_bits();
+        let take = m_bits.min(n_bits.saturating_sub(pos));
+        let n_cases = case_nll.len();
         let mut nll = 0.0;
-        let mut n_bits = 0usize;
-        let mut n_bytes = 0usize;
-        for slot in 0..take {
-            let bits = stream.cp_bits(pos + slot);
-            let base = slot * CP_BITS;
-            for b in 0..CP_BITS {
-                let p = self.motor_bit_p(base + b, eps);
-                nll += binary_nll_bits(bits[b], p);
-                n_bits += 1;
+        for j in 0..take {
+            let bits = binary_nll_bits(w.bit(pos + j), self.motor_bit_p(j, eps));
+            nll += bits;
+            if n_cases > 0 {
+                case_nll[crate::fitness::case_of_bit(pos + j, n_cases, n_bits, mode)] += bits;
             }
-            n_bytes += stream.byte_lens[pos + slot] as usize;
         }
-        let _ = MOTOR_CELLS; // layout guard
-        (nll, n_bits, n_bytes)
+        (nll, take)
+    }
+
+    /// Charge the description for the motor cells one emission reads.
+    ///
+    /// [`Machine::score_motor_bits`] takes `&self`, and the emission is a read
+    /// like any other: a static emitter never writes these cells, so the
+    /// receiver has to be told every one it emits. Call this alongside scoring
+    /// when a trace is active — kept explicit so the scoring path itself stays
+    /// `&self`.
+    pub fn note_motor_emission(&mut self, m_bits: usize) {
+        if self.trace.is_none() {
+            return;
+        }
+        let n = self.n();
+        for j in 0..m_bits.clamp(1, MOTOR_BITS_MAX) {
+            let idx = MOTOR_BASE + j;
+            if idx < n {
+                self.note_read(idx, CellRole::Value);
+            }
+        }
     }
 
     /// Budget units the instruction under the IP would be charged, without
@@ -479,11 +502,21 @@ impl Machine {
     /// not executed (no write) and the loop stops with IP unchanged so a later
     /// step can retry.
     ///
-    /// That retry only actually happens under **auto-split** (`ops_per_step == 0`),
-    /// where the share grows as `remaining_steps` shrinks. With a fixed
-    /// `ops_per_bit > 0` the share is constant, so an IP parked on a BLOCK_MAC
-    /// costing more than the share freezes the organism for its whole life —
-    /// zero ops, constant motor. Auto-split is the default for this reason.
+    /// That retry helps only if a *later* step is richer, and under the per-step
+    /// allowance no step ever is: the share is the same every step of the life
+    /// ([`ops_per_step`]). So an IP parked on an instruction costing more than
+    /// the share freezes the organism for its whole life — zero ops, and the
+    /// birth motor patch emitted forever.
+    ///
+    /// That is a real lethality, and it is the intended one. At the shipping
+    /// config the share is 128 units, which affords an optimally aligned
+    /// `BlockMac` (64, [`super::gemm::block_mac_cost_optimal`]) but not a badly
+    /// misaligned one (up to 2160, [`super::gemm::block_mac_cost_max`]) — so
+    /// tile ops have to be *placed* affordably rather than merely reached, and
+    /// an organism that cannot pay for its own body dies of it. Under the old
+    /// per-life split the same organism idled and then spent a pooled budget
+    /// late in its life, which made the same genome mean different things
+    /// depending on where in the window it stalled.
     pub fn run_ops(&mut self, ops: usize) -> usize {
         let n = self.n();
         if n < INSN_STRIDE || ops == 0 || self.ops_left == 0 {
@@ -677,13 +710,21 @@ impl Machine {
 #[derive(Debug, Clone, Default)]
 pub struct EvalStats {
     pub nll_bits: f64,
-    /// Number of soft-bits scored (for mem rent / n_pred).
+    /// Number of stream bits scored (for mem rent / n_pred).
     pub n_bits: usize,
-    /// UTF-8 bytes covered by scored codepoints (bpb denominator).
+    /// UTF-8 bytes covered by scored bits — exactly `n_bits / 8` (bpb
+    /// denominator).
     pub n_bytes: usize,
     pub ops_executed: usize,
+    /// Work units the life was **granted**: the per-step allowance times the
+    /// steps taken, capped at the hard budget. This — not `ops_executed` — is
+    /// what compute rent is charged on, and it is the term through which
+    /// emission length has a price. See [`ops_per_step`] and
+    /// [`crate::fitness::score`].
+    pub ops_granted: usize,
     pub genome_len: usize,
-    /// Number of prediction steps (patches) completed.
+    /// Number of prediction steps (emissions) completed. Not `n_bits`: an
+    /// emission covers as many bits as the program asked for.
     pub n_steps: usize,
 }
 
@@ -706,40 +747,105 @@ pub fn binary_nll_bits(x: u8, p: f64) -> f64 {
     }
 }
 
-/// Ops to run before one prediction step.
+/// The compute allowance for **one emission**, in ISA op units.
 ///
-/// - `ops_per_step > 0`: fixed request (still capped by `ops_left`).
-/// - `ops_per_step == 0`: **auto** — ceil-split remaining budget over remaining steps.
+/// - `configured > 0`: fixed request from the config.
+/// - `configured == 0`: **auto** — `hard_ops_budget / n_bits`, the allowance at
+///   which an organism emitting one bit per step exactly exhausts the budget
+///   over the window.
+///
+/// # Why a per-step allowance and not a per-life split
+///
+/// It used to ceil-split the remaining budget over the remaining steps, so
+/// every organism retired the same total ops however long its emissions were.
+/// Emission length was then **free**: committing 168 bits at once ran 1/168 as
+/// many steps and each got 168x the ops, for identical compute. Nothing in the
+/// objective could see the difference, and `K_OUT` drifted.
+///
+/// A step is one execution episode — read the sensor, run the body, emit —
+/// so charging per step is what makes the count of them matter. Every organism
+/// gets the same allowance per step, so committing `m` bits at once costs
+/// `1/m` of the compute over the same window. The counter-pressure is `bpb`:
+/// an `m`-bit emission asserts those bits are independent given the context
+/// that ended `m` bits ago, which is worth ~1 bpb at `m = 8`
+/// (`examples/representation_tax.rs`) against ~0.06 bpb of rent. So short
+/// emissions win wherever the organism can actually use the extra context, and
+/// the way to have both is to make `m` a function of position — which it can
+/// be, because [`Machine::emit_bits`] re-reads it every step.
+///
+/// The allowance is derived from the window so that scaling `train_bytes` and
+/// `hard_ops_budget` together leaves both the per-step compute and the rent
+/// untouched; see `fitness::score`.
 #[inline]
-pub fn ops_this_step(ops_per_step: usize, ops_left: usize, remaining_preds: usize) -> usize {
-    if remaining_preds == 0 || ops_left == 0 {
-        return 0;
+pub fn ops_per_step(configured: usize, hard_ops_budget: usize, n_bits: usize) -> usize {
+    if configured > 0 {
+        return configured;
     }
-    if ops_per_step > 0 {
-        return ops_per_step.min(ops_left);
-    }
-    // ceil(ops_left / remaining_preds)
-    (ops_left + remaining_preds - 1) / remaining_preds
+    (hard_ops_budget / n_bits.max(1)).max(1)
 }
 
-/// Teacher-forced codepoint-patch eval under a hard total ops budget.
+/// Work units an organism is **granted** over a life of `n_steps` emissions,
+/// capped by the hard per-life budget. See [`ops_per_step`].
+#[inline]
+pub fn ops_granted(share: usize, n_steps: usize, hard_ops_budget: usize) -> usize {
+    share.saturating_mul(n_steps).min(hard_ops_budget)
+}
+
+/// Teacher-forced eval over the raw bit stream, under a hard total ops budget.
 ///
 /// Each step:
-/// 1. Read soft `K_IN` / `K_OUT` → k_in, k_out ∈ 1..=K_MAX
-/// 2. Inject last k_in codepoints into sensor patch
-/// 3. Run ops share
-/// 4. Score motor patch vs next k_out codepoints (partial last patch OK)
-/// 5. Advance by k_out
+/// 1. Read soft sensor reach and emission length → `s`, `m` bits
+/// 2. Inject the `s` stream bits before `pos` into the sensor patch
+/// 3. Run the ops share
+/// 4. Score the next `m` bits against the motor patch
+/// 5. Advance by `m`
 ///
-/// bpb = nll_bits / utf8_bytes of scored codepoints.
+/// The only thing fixed here is "assign a probability to the next bit", which is
+/// what a code *is*. Everything above it — where symbols start, how much context
+/// to look at, how much to commit to at once — is the program's to decide, and
+/// every choice of `m` yields a valid code, so organisms that chunk differently
+/// stay directly comparable.
+///
+/// `m = 1` makes the product over steps the chain rule, an identity, so any
+/// distribution over the stream is expressible. Larger `m` asserts independence
+/// inside the chunk and buys back steps. That trade is the point.
 pub fn eval_genome(
     genome: &[f32],
-    stream: &CpSlice<'_>,
-    ops_per_step: usize,
+    w: &BitSlice<'_>,
+    ops_per_step_cfg: usize,
     eps: f64,
     hard_ops_budget: usize,
 ) -> EvalStats {
-    if stream.n_cp < 1 {
+    eval_genome_cases(
+        genome,
+        w,
+        ops_per_step_cfg,
+        eps,
+        hard_ops_budget,
+        &mut [],
+        crate::fitness::CasePartition::default(),
+    )
+}
+
+/// [`eval_genome`], additionally splitting the life's NLL across
+/// `case_nll.len()` contiguous chunks of the window for lexicase selection.
+///
+/// The case of a bit is [`crate::fitness::case_of_bit`] under `mode`; the
+/// per-case totals are a free by-product of a sum the loop already computes.
+/// Cases with no scored bits are left at zero; scoring runs strictly forward
+/// from bit 0, so `EvalStats::n_bits` says exactly which those are.
+pub fn eval_genome_cases(
+    genome: &[f32],
+    w: &BitSlice<'_>,
+    ops_per_step_cfg: usize,
+    eps: f64,
+    hard_ops_budget: usize,
+    case_nll: &mut [f64],
+    mode: crate::fitness::CasePartition,
+) -> EvalStats {
+    case_nll.fill(0.0);
+    let n_bits = w.n_bits();
+    if n_bits == 0 {
         return EvalStats {
             genome_len: genome.len(),
             ..Default::default()
@@ -751,76 +857,73 @@ pub fn eval_genome(
         ..Default::default()
     };
 
-    // Start predicting from codepoint 0 (left-pad context with zeros).
+    let share = ops_per_step(ops_per_step_cfg, hard_ops_budget, n_bits);
     let mut pos = 0usize;
-    while pos < stream.n_cp {
-        let k_in = m.k_in();
-        let k_out = m.k_out();
-        let remaining_cps = stream.n_cp - pos;
-        // Estimate remaining steps with current k_out (at least 1).
-        let remaining_steps = (remaining_cps + k_out - 1) / k_out;
+    while pos < n_bits {
+        let s_bits = m.sensor_bits();
+        let m_bits = m.emit_bits();
 
-        m.inject_sensor_patch(stream, pos, k_in);
-        let share = ops_this_step(ops_per_step, m.ops_left, remaining_steps);
-        let _ = m.run_ops(share);
+        m.inject_sensor_bits(w, pos, s_bits);
+        let _ = m.run_ops(share.min(m.ops_left));
 
-        let (nll, n_bits, n_bytes) = m.score_motor_patch(stream, pos, k_out, eps);
-        if n_bits == 0 {
+        let (nll, scored) = m.score_motor_bits_cases(w, pos, m_bits, eps, case_nll, mode);
+        if scored == 0 {
             break;
         }
         stats.nll_bits += nll;
-        stats.n_bits += n_bits;
-        stats.n_bytes += n_bytes;
+        stats.n_bits += scored;
         stats.n_steps += 1;
-
-        let take = k_out.min(remaining_cps);
-        pos += take;
+        pos += scored;
     }
+    // Every stream bit is charged exactly once, so the denominator is exact.
+    stats.n_bytes = stats.n_bits / 8;
     stats.ops_executed = m.ops_done;
+    stats.ops_granted = ops_granted(share, stats.n_steps, hard_ops_budget);
     stats
 }
 
 pub fn eval_genome_nll_bits(
     genome: &[f32],
-    stream: &CpSlice<'_>,
-    ops_per_step: usize,
+    w: &BitSlice<'_>,
+    ops_per_step_cfg: usize,
     eps: f64,
     hard_ops_budget: usize,
 ) -> f64 {
-    eval_genome(genome, stream, ops_per_step, eps, hard_ops_budget).nll_bits
+    eval_genome(genome, w, ops_per_step_cfg, eps, hard_ops_budget).nll_bits
 }
 
-/// Per-codepoint prediction trace (teacher-forced), for visualization.
+/// One emitted-bit record from a teacher-forced run, for visualization and the
+/// motor diagnostics.
+///
+/// Per *bit* rather than per step, because a step's length is now the
+/// program's own decision and varies within a life: a fixed-width per-step
+/// record would either truncate long emissions or carry 168 mostly-unused
+/// lanes for every one-bit step.
 #[derive(Debug, Clone)]
-pub struct CpPrediction {
-    /// Stream index of the true codepoint being predicted.
+pub struct BitPrediction {
+    /// Stream index of the bit being predicted.
     pub pos: usize,
-    /// True Unicode scalar.
-    pub true_cp: u32,
-    /// UTF-8 byte length of true codepoint.
-    pub true_bytes: u8,
-    /// NLL (bits) for this codepoint's soft-bit plane.
+    /// The true bit.
+    pub true_bit: u8,
+    /// Emitted probability that it is 1, after the eps clamp.
+    pub p: f64,
+    /// NLL (bits) charged for this bit.
     pub nll_bits: f64,
-    /// MAP decode of motor soft-bits for this codepoint (threshold 0.5).
-    pub pred_cp: u32,
-    /// Mean motor p over the 21 bits (after eps clamp).
-    pub mean_p: f64,
-    /// The emitted per-lane probabilities, kept so [`context_sensitivity`] can
-    /// tell a context-conditional organism from a static one.
-    pub p_lanes: [f32; CP_BITS],
-    /// Which slot of the motor patch produced `p_lanes`, i.e. these are motor
-    /// cells `slot·CP_BITS .. (slot+1)·CP_BITS`. Records from different slots
-    /// read **different physical cells**, so any across-record statistic must
-    /// group by slot or it will read a non-uniform motor patch as movement.
+    /// Offset within the emission, i.e. this probability came from motor cell
+    /// `MOTOR_BASE + slot`. Records from different slots read **different
+    /// physical cells**, so any across-record statistic must group by slot or a
+    /// merely non-uniform motor patch reads as movement.
     pub slot: usize,
-    pub k_in: usize,
-    pub k_out: usize,
+    /// Sensor reach the step ran with, in stream bits.
+    pub s_bits: usize,
+    /// Emission length the step ran with, in stream bits.
+    pub m_bits: usize,
 }
 
 /// Below this, a variance is numerical dust rather than real motor movement.
 pub const STATIC_MOTOR_EPS: f64 = 1e-12;
 
-/// Mean over the [`CP_BITS`] lanes of the variance of emitted `p` across positions.
+/// Mean over motor slots of the variance of emitted `p` across the life.
 ///
 /// **Exactly 0 ⟺ the motor is a constant vector**, i.e. the organism emits one
 /// fixed prediction forever. That is the degenerate attractor `runs/full_cp5`
@@ -831,7 +934,7 @@ pub const STATIC_MOTOR_EPS: f64 = 1e-12;
 /// motor on a fixed period scores high here while ignoring its sensor entirely.
 /// Pair it with [`context_dependence`], which is the one that actually shows
 /// input reaching the output.
-pub fn context_sensitivity(trace: &[CpPrediction]) -> f64 {
+pub fn context_sensitivity(trace: &[BitPrediction]) -> f64 {
     if trace.len() < 2 {
         return 0.0;
     }
@@ -839,33 +942,31 @@ pub fn context_sensitivity(trace: &[CpPrediction]) -> f64 {
     let mut total = 0.0;
     let mut counted = 0usize;
     for slot in 0..=max_slot {
-        // Only records that read the *same* motor cells are comparable.
+        // Only records that read the *same* motor cell are comparable.
         let n = trace.iter().filter(|r| r.slot == slot).count();
         if n < 2 {
             continue;
         }
         let inv_n = 1.0 / n as f64;
-        for b in 0..CP_BITS {
-            // Two-pass: the naive E[x²]−E[x]² form returns spurious ~1e-16 on
-            // an exactly-constant motor, which would misreport CONSTANT as CLOCK.
-            let mean: f64 = trace
-                .iter()
-                .filter(|r| r.slot == slot)
-                .map(|r| r.p_lanes[b] as f64)
-                .sum::<f64>()
-                * inv_n;
-            let var: f64 = trace
-                .iter()
-                .filter(|r| r.slot == slot)
-                .map(|r| {
-                    let d = r.p_lanes[b] as f64 - mean;
-                    d * d
-                })
-                .sum::<f64>()
-                * inv_n;
-            total += var;
-            counted += 1;
-        }
+        // Two-pass: the naive E[x²]−E[x]² form returns spurious ~1e-16 on an
+        // exactly-constant motor, which would misreport CONSTANT as CLOCK.
+        let mean: f64 = trace
+            .iter()
+            .filter(|r| r.slot == slot)
+            .map(|r| r.p)
+            .sum::<f64>()
+            * inv_n;
+        let var: f64 = trace
+            .iter()
+            .filter(|r| r.slot == slot)
+            .map(|r| {
+                let d = r.p - mean;
+                d * d
+            })
+            .sum::<f64>()
+            * inv_n;
+        total += var;
+        counted += 1;
     }
     if counted == 0 {
         return 0.0;
@@ -879,7 +980,7 @@ pub fn context_sensitivity(trace: &[CpPrediction]) -> f64 {
 }
 
 /// Mean absolute difference between the motor probabilities this genome emits on
-/// two *different* passages, compared position-by-position.
+/// two *different* passages, compared record-by-record.
 ///
 /// **Exactly 0 ⟺ the output is a function of time alone, not of the input.**
 /// This is the honest test for "is the organism reading its sensor", and it
@@ -892,11 +993,14 @@ pub fn context_sensitivity(trace: &[CpPrediction]) -> f64 {
 /// | > 0         | > 0        | actually conditioning on context|
 ///
 /// Both passages are run from a fresh soma, so any difference is caused by the
-/// sensor stream and nothing else.
+/// sensor stream and nothing else. Give them equal length: the comparison
+/// truncates to the shorter trace, and a program may emit at different lengths
+/// on different inputs, which is itself a form of context dependence this
+/// statistic cannot see.
 pub fn context_dependence(
     genome: &[f32],
-    a: &CpSlice<'_>,
-    b: &CpSlice<'_>,
+    a: &BitSlice<'_>,
+    b: &BitSlice<'_>,
     ops_per_step: usize,
     eps: f64,
     hard_ops_budget: usize,
@@ -907,13 +1011,13 @@ pub fn context_dependence(
     if n == 0 {
         return 0.0;
     }
-    let mut total = 0.0;
-    for (ra, rb) in ta.iter().zip(tb.iter()).take(n) {
-        for lane in 0..CP_BITS {
-            total += (ra.p_lanes[lane] as f64 - rb.p_lanes[lane] as f64).abs();
-        }
-    }
-    let d = total / (n * CP_BITS) as f64;
+    let total: f64 = ta
+        .iter()
+        .zip(tb.iter())
+        .take(n)
+        .map(|(ra, rb)| (ra.p - rb.p).abs())
+        .sum();
+    let d = total / n as f64;
     if d < STATIC_MOTOR_EPS {
         0.0
     } else {
@@ -929,8 +1033,8 @@ pub fn context_dependence(
 /// are charged explicitly, because they happen outside `run_ops`.
 pub fn eval_genome_traced(
     genome: &[f32],
-    stream: &CpSlice<'_>,
-    ops_per_step: usize,
+    w: &BitSlice<'_>,
+    ops_per_step_cfg: usize,
     eps: f64,
     hard_ops_budget: usize,
 ) -> (EvalStats, CellTrace) {
@@ -939,113 +1043,95 @@ pub fn eval_genome_traced(
         genome_len: genome.len(),
         ..Default::default()
     };
-    if stream.n_cp < 1 {
+    let n_bits = w.n_bits();
+    if n_bits == 0 {
         return (stats, m.trace.take().unwrap_or_default());
     }
 
+    let share = ops_per_step(ops_per_step_cfg, hard_ops_budget, n_bits);
     let mut pos = 0usize;
-    while pos < stream.n_cp {
+    while pos < n_bits {
         m.note_harness_reads();
-        let k_in = m.k_in();
-        let k_out = m.k_out();
-        let remaining_cps = stream.n_cp - pos;
-        let remaining_steps = (remaining_cps + k_out - 1) / k_out;
+        let s_bits = m.sensor_bits();
+        let m_bits = m.emit_bits();
 
-        m.inject_sensor_patch(stream, pos, k_in);
-        let share = ops_this_step(ops_per_step, m.ops_left, remaining_steps);
-        let _ = m.run_ops(share);
+        m.inject_sensor_bits(w, pos, s_bits);
+        let _ = m.run_ops(share.min(m.ops_left));
 
-        m.note_motor_emission(k_out);
-        let (nll, n_bits, n_bytes) = m.score_motor_patch(stream, pos, k_out, eps);
-        if n_bits == 0 {
+        let (nll, scored) = m.score_motor_bits(w, pos, m_bits, eps);
+        if scored == 0 {
             break;
         }
+        // `scored`, not `m_bits`: the last emission of a stream `m_bits` does
+        // not divide is truncated, and the motor cells past the truncation are
+        // never read. Charging them would put description-length bits on cells
+        // the likelihood cannot see — exactly the unidentifiable-parameter
+        // error `CellRole::Value` exists to avoid.
+        m.note_motor_emission(scored);
         stats.nll_bits += nll;
-        stats.n_bits += n_bits;
-        stats.n_bytes += n_bytes;
+        stats.n_bits += scored;
         stats.n_steps += 1;
-        pos += k_out.min(remaining_cps);
+        pos += scored;
     }
+    stats.n_bytes = stats.n_bits / 8;
     stats.ops_executed = m.ops_done;
+    stats.ops_granted = ops_granted(share, stats.n_steps, hard_ops_budget);
     (stats, m.trace.take().unwrap_or_default())
 }
 
-/// Teacher-forced eval with per-codepoint records (same physics as [`eval_genome`]).
+/// Teacher-forced eval with per-bit records (same physics as [`eval_genome`]).
 pub fn eval_genome_trace(
     genome: &[f32],
-    stream: &CpSlice<'_>,
-    ops_per_step: usize,
+    w: &BitSlice<'_>,
+    ops_per_step_cfg: usize,
     eps: f64,
     hard_ops_budget: usize,
-) -> (EvalStats, Vec<CpPrediction>) {
+) -> (EvalStats, Vec<BitPrediction>) {
     let mut stats = EvalStats {
         genome_len: genome.len(),
         ..Default::default()
     };
     let mut out = Vec::new();
-    if stream.n_cp < 1 {
+    let n_bits = w.n_bits();
+    if n_bits == 0 {
         return (stats, out);
     }
     let mut m = Machine::from_genome(genome, hard_ops_budget);
+    let share = ops_per_step(ops_per_step_cfg, hard_ops_budget, n_bits);
     let mut pos = 0usize;
-    while pos < stream.n_cp {
-        let k_in = m.k_in();
-        let k_out = m.k_out();
-        let remaining_cps = stream.n_cp - pos;
-        let remaining_steps = (remaining_cps + k_out - 1) / k_out;
-        m.inject_sensor_patch(stream, pos, k_in);
-        let share = ops_this_step(ops_per_step, m.ops_left, remaining_steps);
-        let _ = m.run_ops(share);
+    while pos < n_bits {
+        let s_bits = m.sensor_bits();
+        let m_bits = m.emit_bits();
 
-        let take = k_out.min(remaining_cps);
+        m.inject_sensor_bits(w, pos, s_bits);
+        let _ = m.run_ops(share.min(m.ops_left));
+
+        let take = m_bits.min(n_bits - pos);
         if take == 0 {
             break;
         }
         for slot in 0..take {
-            let bits = stream.cp_bits(pos + slot);
-            let base = slot * CP_BITS;
-            let mut nll = 0.0;
-            let mut mean_p = 0.0;
-            let mut pred: u32 = 0;
-            let mut p_lanes = [0.0f32; CP_BITS];
-            for b in 0..CP_BITS {
-                let p = m.motor_bit_p(base + b, eps);
-                nll += binary_nll_bits(bits[b], p);
-                mean_p += p;
-                p_lanes[b] = p as f32;
-                if p >= 0.5 {
-                    pred |= 1u32 << (CP_BITS - 1 - b);
-                }
-            }
-            mean_p /= CP_BITS as f64;
-            let bl = stream.byte_lens[pos + slot];
-            // Recover true scalar from bits if we don't store cps on the slice.
-            let mut true_cp: u32 = 0;
-            for b in 0..CP_BITS {
-                if bits[b] != 0 {
-                    true_cp |= 1u32 << (CP_BITS - 1 - b);
-                }
-            }
+            let p = m.motor_bit_p(slot, eps);
+            let true_bit = w.bit(pos + slot);
+            let nll = binary_nll_bits(true_bit, p);
             stats.nll_bits += nll;
-            stats.n_bits += CP_BITS;
-            stats.n_bytes += bl as usize;
-            out.push(CpPrediction {
+            stats.n_bits += 1;
+            out.push(BitPrediction {
                 pos: pos + slot,
-                true_cp,
-                true_bytes: bl,
+                true_bit,
+                p,
                 nll_bits: nll,
-                pred_cp: pred & 0x001F_FFFF,
-                mean_p,
-                p_lanes,
                 slot,
-                k_in,
-                k_out,
+                s_bits,
+                m_bits,
             });
         }
         stats.n_steps += 1;
         pos += take;
     }
+    stats.n_bytes = stats.n_bits / 8;
     stats.ops_executed = m.ops_done;
+    stats.ops_granted = ops_granted(share, stats.n_steps, hard_ops_budget);
     (stats, out)
 }
 
@@ -1056,22 +1142,157 @@ mod tests {
         encode_addr_at, encode_ip, encode_opcode, Opcode, ADDR_FINE_REACH, BLOCK_K,
     };
     use super::*;
-    use crate::config::{encode_k, BULK_START, MOTOR_IDX};
-    use crate::data::CpStream;
+    use crate::config::{encode_width, BULK_START, MOTOR_IDX};
+    use crate::data::ByteStream;
 
+    /// Blank tape with both ports set to one bit — the smallest well-defined
+    /// organism, and the one whose emissions are unambiguous to reason about.
     fn blank(n: usize) -> Vec<f32> {
         let mut g = vec![0.5f32; n];
         if n > K_IN_IDX {
-            g[K_IN_IDX] = encode_k(1);
+            g[K_IN_IDX] = encode_width(1, SENSOR_BITS_MAX);
         }
         if n > K_OUT_IDX {
-            g[K_OUT_IDX] = encode_k(1);
+            g[K_OUT_IDX] = encode_width(1, MOTOR_BITS_MAX);
         }
         g
     }
 
-    fn ascii_stream(s: &str) -> CpStream {
-        CpStream::from_str(s)
+    fn ascii_stream(s: &str) -> ByteStream {
+        ByteStream::from_str(s)
+    }
+
+    /// A tape that emits nothing but the blank 0.5 must score **exactly** 8 bpb.
+    ///
+    /// That is the whole substrate in one number: the stream is 8 bits per byte,
+    /// each charged `-log2(0.5) = 1` bit, and no organism can do worse without
+    /// being actively wrong. It also pins the two things a refactor breaks
+    /// silently — the bpb denominator and the MSB-first bit order — because
+    /// either error moves this off 8.0 while leaving everything finite.
+    ///
+    /// Budget 0 so no program runs: this is the harness's contract, not an
+    /// organism's behaviour. Left to execute, a blank tape's IP walks into the
+    /// injected sensor patch, where a true 1 bit decodes as `BlockMac` and
+    /// scribbles over the ports — real behaviour, but not what is under test.
+    /// The running case is `examples/bit_ladder.rs`.
+    #[test]
+    fn a_blank_tape_scores_exactly_eight_bits_per_byte() {
+        let s = crate::data::ByteStream::from_str("The quick brown fox — jumps over ünïcödé");
+        let w = s.slice(0, s.n_cp());
+        let r = eval_genome(&blank(1024), &w, 0, 0.0, 0);
+        assert!(
+            (r.bpb() - 8.0).abs() < 1e-12,
+            "blank tape scored {:.12}, want 8.0",
+            r.bpb()
+        );
+    }
+
+    /// Emission length changes how many steps a life takes and nothing else
+    /// about what it is charged for.
+    ///
+    /// Every choice of `m` has to be a valid code over the same stream, or the
+    /// scores of organisms that chunk differently are not comparable and the
+    /// whole trade `m` is supposed to express is rigged. So: every stream bit
+    /// scored exactly once at every `m`, aligned or not, and the step count is
+    /// `ceil(n_bits / m)`.
+    ///
+    /// Budget 0, for the reason given above: with a program running, `K_OUT` is
+    /// a cell like any other and the emission length is free to change mid-life,
+    /// which is the whole point of it but makes a step count unpredictable.
+    #[test]
+    fn every_emission_length_charges_every_stream_bit_exactly_once() {
+        let s = crate::data::ByteStream::from_str(&"héllo wörld ".repeat(37));
+        let w = s.slice(0, s.n_cp());
+        for m in [1usize, 2, 3, 7, 8, 9, 16, 85, MOTOR_BITS_MAX] {
+            let mut g = blank(1024);
+            g[K_OUT_IDX] = crate::config::encode_width(m, MOTOR_BITS_MAX);
+            let r = eval_genome(&g, &w, 0, 0.0, 0);
+            assert_eq!(r.n_bits, w.n_bits(), "m = {m} did not score every bit");
+            assert_eq!(r.n_bytes, w.n_bytes(), "m = {m} denominator");
+            assert_eq!(r.n_steps, w.n_bits().div_ceil(m), "m = {m} step count");
+            assert!((r.bpb() - 8.0).abs() < 1e-12, "m = {m} bpb {:.12}", r.bpb());
+        }
+    }
+
+    /// **No organism can be charged for fewer bits than the window holds.**
+    ///
+    /// This is the load-bearing safety property of the whole substrate. bpb is
+    /// `nll / n_bytes`, so a program that could shorten its own denominator —
+    /// by driving the emission length somewhere degenerate, by overrunning the
+    /// window end, by exiting the loop early — would beat every honest organism
+    /// simply by declining to predict. Emission length is a *cell*, rewritable
+    /// mid-life by the program itself, which is what makes this reachable rather
+    /// than theoretical.
+    ///
+    /// So: real budgets, real programs, adversarially random tapes, and a window
+    /// whose bit count is not a convenient multiple of anything. Every one must
+    /// score every bit.
+    #[test]
+    fn no_program_can_shrink_the_number_of_bits_it_is_charged_for() {
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+
+        // 507 bytes = 4056 bits, with a deliberately awkward tail: the widest
+        // emission (168) does not divide it, so the ragged final chunk is
+        // exercised rather than falling out evenly.
+        let s = crate::data::ByteStream::from_str(&("héllo wörld ✓ ".repeat(28) + "xyz"));
+        let w = s.slice(0, s.n_cp());
+        assert_eq!(w.n_bytes(), 507);
+        assert_ne!(w.n_bits() % MOTOR_BITS_MAX, 0);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB17_5EED);
+        for trial in 0..64 {
+            let mut g: Vec<f32> = (0..1024).map(|_| rng.gen::<f32>()).collect();
+            // Half the trials start at an extreme emission length, so the ragged
+            // final chunk and the one-bit-at-a-time path are both exercised.
+            if trial % 2 == 0 {
+                g[K_OUT_IDX] = if trial % 4 == 0 { 0.0 } else { 1.0 };
+            }
+            let r = eval_genome(&g, &w, 0, 1e-6, 1 << 16);
+            assert_eq!(
+                r.n_bits,
+                w.n_bits(),
+                "trial {trial} scored {} bits",
+                r.n_bits
+            );
+            assert_eq!(r.n_bytes, w.n_bytes(), "trial {trial} denominator");
+            assert!(r.bpb().is_finite(), "trial {trial} bpb {}", r.bpb());
+        }
+    }
+
+    /// The sensor must hand the program the *true* bits immediately before the
+    /// prediction point, with the most recent one last, and must mark anything
+    /// off the front of the window as absent rather than as a zero bit.
+    ///
+    /// This is the whole mechanism behind the chain rule being available: with
+    /// `m = 1` those bits include the current byte's already-revealed prefix, so
+    /// `p(b_i | b_<i)` is expressible without any slot that says "symbol starts
+    /// here". If the window were injected oldest-last, or padded with real
+    /// zeros, a program could not tell history from data.
+    #[test]
+    fn the_sensor_shows_true_recent_bits_and_marks_the_pad_absent() {
+        let s = crate::data::ByteStream::from_str("Az");
+        let w = s.slice(0, s.n_cp());
+        let mut m = Machine::from_genome(&blank(1024), 1 << 20);
+
+        // Predicting bit 10 with a reach of 4: bits 6,7,8,9 land in slots 0..3.
+        m.inject_sensor_bits(&w, 10, 4);
+        for slot in 0..4 {
+            let want = w.bit(6 + slot) as f32;
+            assert_eq!(m.c[SENSOR_BASE + slot], want, "slot {slot}");
+        }
+        assert_eq!(
+            m.c[SENSOR_BASE + 4],
+            0.5,
+            "unused patch tail must be absent"
+        );
+
+        // At the very front, only the last two of four requested bits exist.
+        m.inject_sensor_bits(&w, 2, 4);
+        assert_eq!(m.c[SENSOR_BASE], 0.5, "pad before the window is absent");
+        assert_eq!(m.c[SENSOR_BASE + 1], 0.5);
+        assert_eq!(m.c[SENSOR_BASE + 2], w.bit(0) as f32);
+        assert_eq!(m.c[SENSOR_BASE + 3], w.bit(1) as f32);
     }
 
     #[test]
@@ -1093,20 +1314,55 @@ mod tests {
         assert!(s.bpb().is_finite());
     }
 
+    /// Emission length is the only thing that moves the compute an organism is
+    /// granted, and the narrowest emitter is the one that can spend the whole
+    /// budget. Widening the emission divides the life's compute by the same
+    /// factor — that price is the entire reason `K_OUT` is not free
+    /// (see [`crate::fitness::score`]).
     #[test]
-    fn auto_split_uses_full_budget() {
+    fn a_wider_emission_is_granted_proportionally_less_compute() {
         // Soft 0.5 decodes as BLOCK_MAC (efficiency cost, opt. 64). Fill the
         // tape with NOPs so IP wrap never hits an unaffordable op under a small budget.
         let n = BULK_START + 64;
         let mut g = vec![encode_opcode(Opcode::Nop); n];
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
+        g[K_IN_IDX] = encode_width(1, SENSOR_BITS_MAX);
+        g[K_OUT_IDX] = encode_width(1, MOTOR_BITS_MAX);
         g[IP_IDX] = encode_ip(BULK_START);
-        let stream = ascii_stream("abcdefgh"); // 8 cps → 8 steps at k_out=1
+        let stream = ascii_stream("abcdefgh"); // 8 bytes = 64 bits
         let sl = stream.slice(0, stream.n_cp());
-        let budget = 320;
-        let s = eval_genome(&g, &sl, 0, 1e-6, budget);
-        assert_eq!(s.ops_executed, budget);
+        let budget = 320; // 64 bits → an allowance of 5 units a step
+
+        let narrow = eval_genome(&g, &sl, 0, 1e-6, budget);
+        assert_eq!(narrow.n_steps, 64);
+        assert_eq!(narrow.ops_granted, budget);
+        assert!(narrow.ops_executed <= budget);
+
+        g[K_OUT_IDX] = encode_width(8, MOTOR_BITS_MAX);
+        let wide = eval_genome(&g, &sl, 0, 1e-6, budget);
+        assert_eq!(wide.n_steps, 8);
+        assert_eq!(wide.ops_granted, budget / 8);
+        assert!(wide.ops_executed <= budget / 8);
+    }
+
+    /// The allowance does not carry forward. A step that cannot afford the next
+    /// instruction forfeits the rest of its share rather than handing it to a
+    /// later step — otherwise a life that stalls early would quietly recover the
+    /// compute, and `ops_granted` would stop being an upper bound on anything.
+    #[test]
+    fn an_unspent_share_is_forfeited_not_carried() {
+        let n = BULK_START + 64;
+        let mut g = vec![encode_opcode(Opcode::Nop); n];
+        g[K_IN_IDX] = encode_width(1, SENSOR_BITS_MAX);
+        g[K_OUT_IDX] = encode_width(1, MOTOR_BITS_MAX);
+        g[IP_IDX] = encode_ip(BULK_START);
+        // One BLOCK_MAC in the path: at 5 units a step it never fits, so the
+        // step it lands on spends nothing and the machine parks there.
+        g[BULK_START] = encode_opcode(Opcode::BlockMac);
+        let stream = ascii_stream("abcdefgh");
+        let sl = stream.slice(0, stream.n_cp());
+        let s = eval_genome(&g, &sl, 0, 1e-6, 320);
+        assert_eq!(s.ops_granted, 320);
+        assert_eq!(s.ops_executed, 0, "an unaffordable op must not accumulate");
     }
 
     #[test]
@@ -1227,10 +1483,10 @@ mod tests {
         let (_, trace) = eval_genome_trace(&g, &sl, 0, 1e-6, 0);
         assert!(trace.len() > 8);
         assert_eq!(context_sensitivity(&trace), 0.0);
-        // And the tell-tale signature: NLL is a pure function of the target char.
+        // And the tell-tale signature: NLL is a pure function of the target bit.
         for a in &trace {
             for b in &trace {
-                if a.true_cp == b.true_cp {
+                if a.true_bit == b.true_bit {
                     assert!((a.nll_bits - b.nll_bits).abs() < 1e-12);
                 }
             }
@@ -1243,15 +1499,15 @@ mod tests {
         use super::super::isa::encode_addr_at;
         let n = BULK_START + 64;
         let mut g = vec![encode_opcode(Opcode::Nop); n];
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
-        // Lane 18 is a low ASCII bit, so it actually varies across characters
-        // (lanes 0..13 are the high codepoint bits and are 0 for all ASCII).
-        // COPY sensor→motor, then JMP back so it re-runs every step.
+        g[K_IN_IDX] = encode_width(1, SENSOR_BITS_MAX);
+        g[K_OUT_IDX] = encode_width(1, MOTOR_BITS_MAX);
+        // The lag-1 predictor in one word: emit the previous stream bit as the
+        // probability of the next. COPY sensor→motor, then JMP back so it
+        // re-runs every step.
         let insn = BULK_START;
         g[insn] = encode_opcode(Opcode::Copy);
-        g[insn + 1] = encode_addr_at(MOTOR_BASE + 18, insn);
-        g[insn + 2] = encode_addr_at(SENSOR_BASE + 18, insn);
+        g[insn + 1] = encode_addr_at(MOTOR_BASE, insn);
+        g[insn + 2] = encode_addr_at(SENSOR_BASE, insn);
         g[insn + 3] = encode_addr_at(0, insn);
         g[insn + 4] = encode_opcode(Opcode::Jmp);
         g[insn + 5] = encode_addr_at(0, insn + INSN_STRIDE);
@@ -1270,21 +1526,18 @@ mod tests {
 
     /// A motor patch that is non-uniform *across slots* must still read as
     /// frozen. Records from different slots read different physical cells, so a
-    /// lane-only statistic reported ~9e-2 "movement" for a machine that could
-    /// not write at all (`hard_ops_budget = 0`).
+    /// statistic that pooled them reported ~9e-2 "movement" for a machine that
+    /// could not write at all (`hard_ops_budget = 0`).
     #[test]
     fn nonuniform_motor_patch_is_not_movement() {
-        for k_out in 1..=K_MAX {
+        for m_bits in [1usize, 2, 3, 8, 16] {
             let n = BULK_START + 64;
             let mut g = vec![0.5f32; n];
-            g[K_IN_IDX] = encode_k(1);
-            g[K_OUT_IDX] = encode_k(k_out);
-            // Give each motor slot a distinct constant value.
-            for slot in 0..K_MAX {
-                let v = 0.1 + 0.1 * slot as f32;
-                for b in 0..CP_BITS {
-                    g[MOTOR_BASE + slot * CP_BITS + b] = v;
-                }
+            g[K_IN_IDX] = encode_width(1, SENSOR_BITS_MAX);
+            g[K_OUT_IDX] = encode_width(m_bits, MOTOR_BITS_MAX);
+            // Give each motor cell a distinct constant value.
+            for slot in 0..MOTOR_BITS_MAX {
+                g[MOTOR_BASE + slot] = 0.05 + 0.9 * (slot as f32 / MOTOR_BITS_MAX as f32);
             }
             let stream = ascii_stream("the quick brown fox jumps over the lazy dog again");
             let sl = stream.slice(0, stream.n_cp());
@@ -1293,7 +1546,7 @@ mod tests {
             assert_eq!(
                 context_sensitivity(&trace),
                 0.0,
-                "k_out={k_out}: frozen motor reported as moving"
+                "m_bits={m_bits}: frozen motor reported as moving"
             );
         }
     }
@@ -1305,15 +1558,15 @@ mod tests {
         use super::super::isa::encode_addr_at;
         let n = BULK_START + 128;
         let mut g = vec![encode_opcode(Opcode::Nop); n];
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
-        // SATADD motor_lane += a constant bulk cell → ramps regardless of input.
+        g[K_IN_IDX] = encode_width(1, SENSOR_BITS_MAX);
+        g[K_OUT_IDX] = encode_width(1, MOTOR_BITS_MAX);
+        // SATADD motor += a constant bulk cell → ramps regardless of input.
         let konst = BULK_START + 64;
         g[konst] = 0.2;
         let insn = BULK_START;
         g[insn] = encode_opcode(Opcode::SatAdd);
-        g[insn + 1] = encode_addr_at(MOTOR_BASE + 18, insn);
-        g[insn + 2] = encode_addr_at(MOTOR_BASE + 18, insn);
+        g[insn + 1] = encode_addr_at(MOTOR_BASE, insn);
+        g[insn + 2] = encode_addr_at(MOTOR_BASE, insn);
         g[insn + 3] = encode_addr_at(konst, insn);
         g[insn + 4] = encode_opcode(Opcode::Jmp);
         g[insn + 5] = encode_addr_at(0, insn + INSN_STRIDE);
@@ -1342,12 +1595,12 @@ mod tests {
         use super::super::isa::encode_addr_at;
         let n = BULK_START + 64;
         let mut g = vec![encode_opcode(Opcode::Nop); n];
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
+        g[K_IN_IDX] = encode_width(1, SENSOR_BITS_MAX);
+        g[K_OUT_IDX] = encode_width(1, MOTOR_BITS_MAX);
         let insn = BULK_START;
         g[insn] = encode_opcode(Opcode::Copy);
-        g[insn + 1] = encode_addr_at(MOTOR_BASE + 18, insn);
-        g[insn + 2] = encode_addr_at(SENSOR_BASE + 18, insn);
+        g[insn + 1] = encode_addr_at(MOTOR_BASE, insn);
+        g[insn + 2] = encode_addr_at(SENSOR_BASE, insn);
         g[insn + 3] = encode_addr_at(0, insn);
         g[insn + 4] = encode_opcode(Opcode::Jmp);
         g[insn + 5] = encode_addr_at(0, insn + INSN_STRIDE);
@@ -1371,11 +1624,32 @@ mod tests {
         );
     }
 
+    /// The allowance is a property of the *window*, not of the life: it must be
+    /// the same number whatever emission length an organism picks, or emission
+    /// length silently buys compute back and the price in `fitness::score`
+    /// cancels out.
     #[test]
-    fn ops_this_step_auto_ceil() {
-        assert_eq!(ops_this_step(0, 10, 3), 4); // ceil(10/3)
-        assert_eq!(ops_this_step(0, 10, 1), 10);
-        assert_eq!(ops_this_step(5, 10, 3), 5);
+    fn the_per_step_allowance_is_fixed_by_the_window() {
+        assert_eq!(ops_per_step(0, 1000, 10), 100);
+        assert_eq!(ops_per_step(0, 1000, 1000), 1);
+        // Never zero: a step always gets to try at least one instruction.
+        assert_eq!(ops_per_step(0, 1000, 4000), 1);
+        assert_eq!(ops_per_step(0, 0, 10), 1);
+        // A configured request overrides the auto allowance outright.
+        assert_eq!(ops_per_step(5, 1000, 10), 5);
+    }
+
+    /// A wide emitter takes fewer steps and is granted proportionally less,
+    /// and no organism is ever granted more than the hard budget.
+    #[test]
+    fn granted_work_scales_with_steps_and_is_capped() {
+        let (b, n_bits) = (1000usize, 10usize);
+        let share = ops_per_step(0, b, n_bits);
+        assert_eq!(ops_granted(share, n_bits, b), b); // m = 1: exactly the budget
+        assert_eq!(ops_granted(share, n_bits / 2, b), b / 2); // m = 2: half of it
+        assert_eq!(ops_granted(share, 1, b), share);
+        assert_eq!(ops_granted(usize::MAX, usize::MAX, b), b);
+        assert_eq!(ops_granted(share, 0, b), 0);
     }
 
     #[test]
@@ -1387,33 +1661,30 @@ mod tests {
         assert!(s.n_bits > 0);
         assert!(s.n_bytes > 0);
         assert!(s.bpb().is_finite());
-        // k_out=1, 21 bits/cp, p≈0.5 → ~21 bits NLL per byte for ASCII → bpb ~21
-        assert!(s.bpb() > 10.0 && s.bpb() < 30.0, "bpb={}", s.bpb());
+        // Nothing can be much worse than the blank tape's 8.0 without being
+        // actively, confidently wrong.
+        assert!(s.bpb() > 0.0 && s.bpb() < 16.0, "bpb={}", s.bpb());
     }
 
+    /// bpb's denominator is **bytes**, and on this substrate the numerator is
+    /// counted in the same unit: a 4-byte character costs four times as many
+    /// scored bits as an ASCII one, so a do-nothing tape scores 8.0 on both.
+    ///
+    /// Under the old codepoint head this was the asymmetry that made the whole
+    /// substrate leaky — 21 lanes per symbol regardless of its width, so ASCII
+    /// scored 21.0 and an emoji 21/4. Multibyte text was *cheap* for reasons
+    /// that had nothing to do with prediction.
     #[test]
-    fn bpb_uses_utf8_bytes_not_cp_bits() {
-        // Half-probability motor → nll = 21 bits per codepoint; ASCII → 1 byte
-        // → bpb ≈ 21. For a 4-byte emoji alone → bpb ≈ 21/4.
+    fn bpb_counts_bytes_not_characters() {
         let g = blank(BULK_START + 64);
-        // Force motor = 0.5 already default.
-        let ascii = ascii_stream("aaaa");
-        let sl = ascii.slice(0, ascii.n_cp());
-        let s_ascii = eval_genome(&g, &sl, 0, 1e-6, 0); // 0 ops, motor stays 0.5
-        assert!(
-            (s_ascii.bpb() - 21.0).abs() < 0.01,
-            "ascii bpb={}",
-            s_ascii.bpb()
-        );
-
-        let emoji = ascii_stream("😀😀");
-        let sl2 = emoji.slice(0, emoji.n_cp());
-        let s_emoji = eval_genome(&g, &sl2, 0, 1e-6, 0);
-        assert!(
-            (s_emoji.bpb() - 21.0 / 4.0).abs() < 0.01,
-            "emoji bpb={}",
-            s_emoji.bpb()
-        );
+        for text in ["aaaa", "😀😀", "héllo wörld"] {
+            let s = ascii_stream(text);
+            let sl = s.slice(0, s.n_cp());
+            // 0 ops, motor stays blank at 0.5.
+            let r = eval_genome(&g, &sl, 0, 1e-6, 0);
+            assert_eq!(r.n_bytes, sl.n_bytes(), "{text}: denominator");
+            assert!((r.bpb() - 8.0).abs() < 1e-9, "{text}: bpb={}", r.bpb());
+        }
     }
 
     #[test]
@@ -1427,12 +1698,19 @@ mod tests {
         assert_eq!(m.n(), BULK_START + 32);
     }
 
+    /// Every port width must survive a round trip through its cell, or a seed
+    /// that asks for a width silently gets a different one.
     #[test]
-    fn decode_k_range() {
-        use crate::config::{decode_k, encode_k};
-        for k in 1..=K_MAX {
-            assert_eq!(decode_k(encode_k(k)), k);
+    fn port_widths_round_trip_through_their_cell() {
+        for max in [SENSOR_BITS_MAX, MOTOR_BITS_MAX] {
+            for w in 1..=max {
+                assert_eq!(decode_width(encode_width(w, max), max), w, "max {max}");
+            }
         }
+        // And the ends of the cell range are the ends of the width range,
+        // rather than saturating somewhere in the middle.
+        assert_eq!(decode_width(0.0, MOTOR_BITS_MAX), 1);
+        assert_eq!(decode_width(1.0, MOTOR_BITS_MAX), MOTOR_BITS_MAX);
     }
     /// `run_ops(pending_cost())` advances by **exactly one** instruction.
     ///

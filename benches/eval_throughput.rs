@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use bitlearn::config::{Config, Device};
-use bitlearn::data::CpStream;
+use bitlearn::data::{BitSlice, ByteStream};
 use bitlearn::eval::{evaluate_pop, evaluate_pop_cpu};
 use bitlearn::genome::init_population;
 use bitlearn::rng::stream_rng;
@@ -14,7 +14,7 @@ fn cfg(pop: usize, n: usize, n_max: usize, hard: usize, device: Device) -> Confi
         n_min: n.min(1024),
         n_max,
         pop,
-        ops_per_bit: 0,
+        ops_per_step: 0,
         hard_ops_budget: hard,
         device,
         parallel: true,
@@ -23,13 +23,7 @@ fn cfg(pop: usize, n: usize, n_max: usize, hard: usize, device: Device) -> Confi
     }
 }
 
-fn time_cuda(
-    label: &str,
-    genomes: &[Vec<f32>],
-    stream: &bitlearn::data::CpSlice<'_>,
-    c: &Config,
-    trials: usize,
-) {
+fn time_cuda(label: &str, genomes: &[Vec<f32>], stream: &BitSlice<'_>, c: &Config, trials: usize) {
     // warmup
     let _ = evaluate_pop(genomes, stream, c);
     let mut ms = Vec::new();
@@ -42,31 +36,49 @@ fn time_cuda(
     }
     ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+    // Wall-clock alone cannot separate "fewer steps" from "fewer ops per step":
+    // an organism that halts early spends less than its share, so timing has to
+    // be read next to what the population actually executed.
+    let scores = evaluate_pop(genomes, stream, c).expect("cuda eval");
+    let n = scores.len().max(1) as f64;
+    let (ex, gr) = (
+        scores.iter().map(|s| s.ops_executed as f64).sum::<f64>() / n,
+        scores.iter().map(|s| s.ops_granted as f64).sum::<f64>() / n,
+    );
     println!(
-        "{label}: trials={} min={:.1} med={:.1} mean={:.1} max={:.1} ms  (pop={} n≈{} n_max={} hard_ops={} cps={})",
+        "{label}: trials={} min={:.1} med={:.1} mean={:.1} max={:.1} ms  ops_exec={:.0} granted={:.0} spend={:.1}%  (pop={} n≈{} n_max={} hard_ops={} bytes={} bits={})",
         trials,
         ms[0],
         ms[ms.len() / 2],
         mean,
         ms[ms.len() - 1],
+        ex,
+        gr,
+        100.0 * ex / gr.max(1.0),
         genomes.len(),
         genomes[0].len(),
         c.n_max,
         c.hard_ops_budget,
-        stream.n_cp,
+        stream.n_bytes(),
+        stream.n_bits(),
     );
 }
 
 fn main() {
     let hard = 4_194_304usize;
-    // ~train_bytes 4096 ASCII codepoints
+    // The shipped `train_bytes`. Work in bytes rather than codepoints: a step
+    // costs the same whatever character it lands in the middle of.
     let text = "The quick brown fox jumps over the lazy dog. ".repeat(100);
-    let stream = CpStream::from_str(&text);
-    let train_cps = 4096.min(stream.n_cp());
-    let sl = stream.slice(0, train_cps);
+    let stream = ByteStream::from_str(&text);
+    let whole = stream.slice(0, stream.n_cp());
+    let sl = whole.sub(0, 4096);
 
     println!("=== bitlearn eval throughput (post-perf) ===");
-    println!("stream_cps={train_cps} hard_ops={hard}");
+    println!(
+        "stream_bytes={} stream_bits={} hard_ops={hard}",
+        sl.n_bytes(),
+        sl.n_bits()
+    );
 
     // Shipped early-gen shape: L = n_min = 1024 (an absolute address names any
     // cell in `ADDR_ABS_WINDOW`, so `Config::validate` rejects shorter tapes),
@@ -90,22 +102,67 @@ fn main() {
     // CPU single-agent val-like: one genome, 4M ops, longer stream
     let mut rng = stream_rng(2, 0);
     let g = init_population(&mut rng, 1, 1024, 1.0, 6);
-    let val_cps = 16384.min(stream.n_cp());
     // extend stream for val length
-    let long = CpStream::from_str(&"abcdefghij".repeat(2000));
-    let val = long.slice(0, 16384.min(long.n_cp()));
+    let long = ByteStream::from_str(&"abcdefghij".repeat(2000));
+    let long_whole = long.slice(0, long.n_cp());
+    let val = long_whole.sub(0, 16384);
     let cpu_cfg = cfg(1, 1024, 16384, hard, Device::Cpu);
     let t0 = Instant::now();
     let s = evaluate_pop_cpu(&g, &val, &cpu_cfg);
     let dt = t0.elapsed();
     println!(
-        "CPU_val_like: 1 genome L={} cps={} hard={} time={:.1} ms bpb={:.4}",
+        "CPU_val_like: 1 genome L={} bytes={} hard={} time={:.1} ms bpb={:.4}",
         g[0].len(),
-        val.n_cp,
+        val.n_bytes(),
         hard,
         dt.as_secs_f64() * 1000.0,
         s[0].bpb
     );
+
+    // Emission width is the dominant throughput term on the raw bit substrate,
+    // and it is the *organism's* choice, not a knob: a life takes
+    // `ceil(n_bits / m)` steps, so a population that has found byte alignment
+    // evaluates ~8x faster than one still emitting a bit at a time. Wall-clock
+    // per generation therefore moves with what evolution is doing, which no
+    // fixed s/gen estimate can capture. Sweep it so the run planner has both
+    // ends of the range.
+    println!("\n--- emission width sweep (pop=16384, L=1024, n_max=8192) ---");
+    for &m in &[1usize, 2, 4, 8, 16, 168] {
+        let mut rng = stream_rng(4, 0);
+        let mut genomes = init_population(&mut rng, 16384, 1024, 0.5, 6);
+        for g in genomes.iter_mut() {
+            g[bitlearn::config::K_OUT_IDX] =
+                bitlearn::config::encode_width(m, bitlearn::config::MOTOR_BITS_MAX);
+        }
+        let c = cfg(16384, 1024, 8192, hard, Device::Cuda);
+        match evaluate_pop(&genomes, &sl, &c) {
+            Ok(_) => time_cuda(&format!("emit_{m:>3}b"), &genomes, &sl, &c, 3),
+            Err(e) => println!("emit_{m}b: CUDA fail {e}"),
+        }
+        // `ops_executed` is a *charged* cost, and `BlockMac` is the one op whose
+        // charge is nothing like its wall-clock: charged 64 units
+        // (k^3/GEMM_EFFICIENCY, a tensor-core assumption), but `exec_block_mac`
+        // is a scalar k^3 triple loop over 3 KiB of per-thread tile arrays that
+        // spills to local memory. So MAC density has to be ruled in or out
+        // before any timing here is read as an ops story. On this random
+        // population it reads 0.0 at every width — the m=8/16 excess below is
+        // *not* BlockMac.
+        let (mut fires, mut ops) = (0u64, 0u64);
+        for g in genomes.iter().take(256) {
+            let p = bitlearn::chem::profile_dynamic(g, &sl);
+            fires += p.block_mac_optimal_fires + p.block_mac_suboptimal_fires;
+            ops += p.dynamic_cost.iter().sum::<u64>();
+        }
+        println!(
+            "           mac_fires/agent={:.1} mac_cost_share={:.3} (256-agent CPU probe)",
+            fires as f64 / 256.0,
+            if ops == 0 {
+                0.0
+            } else {
+                fires as f64 * 64.0 / ops as f64
+            }
+        );
+    }
 
     // Longer genomes (mean L growth later in run)
     let mut rng = stream_rng(3, 0);
@@ -121,6 +178,4 @@ fn main() {
         Ok(_) => time_cuda("mid_4k_Lmix_2k-4k", &long_g, &sl, &c, 2),
         Err(e) => println!("long genomes: {e}"),
     }
-
-    let _ = val_cps;
 }

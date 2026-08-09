@@ -7,18 +7,28 @@
 //!
 //! Two organisms, one ladder between them:
 //!
-//! * [`marginal_emitter`] — the degenerate winner. Motor cells hold the lane
-//!   marginals, nothing writes them, and the tape's only instruction is the
-//!   `Halt` that ends the step. Not literally programless — that `Halt` word is
-//!   4 of its 28 charged parameters — but it computes nothing.
+//! * [`marginal_emitter`] — the degenerate winner. Motor cells hold the
+//!   byte-position marginals, nothing writes them, and the tape's only
+//!   instruction is the `Halt` that ends the step. Not literally programless —
+//!   that `Halt` word is 4 of its charged parameters — but it computes nothing.
+//!   It is exactly the do-nothing line
+//!   [`crate::fitness::baseline::byte_pos_marginals`] reports analytically, in
+//!   tape form.
 //! * [`lag1_lerp`] — one two-instruction island per wired lane, at the rates
-//!   that hit the lag-1 oracle. With every live lane wired this is the best
-//!   predictor known to be reachable under codepoint-bit I/O.
+//!   that hit the lag-1 oracle: bit `b` of this byte conditioned on bit `b` of
+//!   the previous one.
 //!
 //! [`lag1_lerp`] takes an explicit lane list, so the two are endpoints of a
 //! ladder: wiring lanes one at a time gives the *increments* selection actually
 //! has to resolve, which is a different and more decision-relevant quantity than
 //! the endpoint gap.
+//!
+//! **Neither is a ceiling.** Both emit eight bits at once and so assert
+//! independence within the byte, which the substrate does not require: an
+//! organism that emits one bit at a time gets the chain rule for free (its
+//! sensor already holds the current byte's revealed prefix) and can reach the
+//! order-0 byte categorical, ~1.04 bpb below the emitter. These two are the
+//! rungs a population actually stands on, not the top of the ladder.
 //!
 //! **Fit and evaluation are separated.** [`Lag1Fit::from_window`] reads rates off
 //! one window; the organism it builds is then scored on whatever window you like.
@@ -26,20 +36,27 @@
 //! rotating measures generalisation. Conflating them measures neither.
 
 use crate::chem::isa::{encode_addr_at, encode_opcode, Opcode, INSN_STRIDE};
-use crate::config::{BULK_START, CP_BITS, MOTOR_BASE, SENSOR_BASE};
-use crate::data::CpSlice;
-use crate::genome::seeds::{blank_genome, predict_entry};
+use crate::config::{BULK_START, MOTOR_BASE, SENSOR_BASE};
+use crate::data::BitSlice;
+use crate::genome::seeds::{blank_genome, predict_entry, SEED_PORT_BITS};
 
-/// Lag-1 statistics read off a window, per codepoint bit lane.
+/// Lanes these organisms wire: the eight bit positions of a byte.
+///
+/// The reference organisms run at [`SEED_PORT_BITS`] in and out, so sensor cell
+/// `b` holds bit `b` of the previous byte and motor cell `b` emits bit `b` of
+/// the next — the lag-1 structure is a straight wire from one to the other.
+pub const LANES: usize = SEED_PORT_BITS;
+
+/// Lag-1 statistics read off a window, per bit position within a byte.
 ///
 /// Laplace-smoothed throughout: a lane that never varies in a short window would
 /// otherwise contribute an infinite surprise the moment it does.
 #[derive(Debug, Clone)]
 pub struct Lag1Fit {
-    /// `P(bit_b = 1)`.
-    pub marginals: [f64; CP_BITS],
-    /// `P(bit_b = 1 | previous codepoint's bit b = prev)`.
-    pub conditionals: [[f64; 2]; CP_BITS],
+    /// `P(bit at byte-position b = 1)`.
+    pub marginals: [f64; LANES],
+    /// `P(bit_b = 1 | bit b of the previous byte = prev)`.
+    pub conditionals: [[f64; 2]; LANES],
     /// Lanes that are neither all-zero nor all-one in the fit window. A constant
     /// lane has no conditional structure to wire, and wiring it would spend
     /// instructions to reproduce a marginal the motor patch already holds.
@@ -47,31 +64,30 @@ pub struct Lag1Fit {
 }
 
 impl Lag1Fit {
-    pub fn from_window(w: &CpSlice<'_>) -> Self {
-        let mut ones = [0.0f64; CP_BITS];
-        let mut cnt = [[[0.0f64; 2]; 2]; CP_BITS];
-        for i in 0..w.n_cp {
-            let cur = w.cp_bits(i);
-            for b in 0..CP_BITS {
-                ones[b] += cur[b] as f64;
-            }
-            if i > 0 {
-                let prev = w.cp_bits(i - 1);
-                for b in 0..CP_BITS {
-                    cnt[b][prev[b] as usize][cur[b] as usize] += 1.0;
+    pub fn from_window(w: &BitSlice<'_>) -> Self {
+        let n_bytes = w.n_bytes();
+        let mut ones = [0.0f64; LANES];
+        let mut cnt = [[[0.0f64; 2]; 2]; LANES];
+        for i in 0..n_bytes {
+            for b in 0..LANES {
+                let cur = w.bit(i * LANES + b);
+                ones[b] += cur as f64;
+                if i > 0 {
+                    let prev = w.bit((i - 1) * LANES + b);
+                    cnt[b][prev as usize][cur as usize] += 1.0;
                 }
             }
         }
-        let mut marginals = [0.5f64; CP_BITS];
-        let mut conditionals = [[0.5f64; 2]; CP_BITS];
+        let mut marginals = [0.5f64; LANES];
+        let mut conditionals = [[0.5f64; 2]; LANES];
         let mut live = Vec::new();
-        for b in 0..CP_BITS {
-            marginals[b] = (ones[b] + 1.0) / (w.n_cp as f64 + 2.0);
+        for b in 0..LANES {
+            marginals[b] = (ones[b] + 1.0) / (n_bytes as f64 + 2.0);
             for prev in 0..2 {
                 let (n0, n1) = (cnt[b][prev][0], cnt[b][prev][1]);
                 conditionals[b][prev] = (n1 + 1.0) / (n0 + n1 + 2.0);
             }
-            if ones[b] > 0.0 && ones[b] < w.n_cp as f64 {
+            if ones[b] > 0.0 && ones[b] < n_bytes as f64 {
                 live.push(b);
             }
         }
@@ -93,12 +109,12 @@ impl Lag1Fit {
 /// One past the last instruction word, when every lane is wired: where the
 /// state block starts.
 ///
-/// `CP_BITS` lanes at two words each, plus the trailing `Halt`, all measured
-/// from [`predict_entry`]. Fixed rather than sized to the actual lane count so
-/// that wiring one more lane never moves a constant — the ladder in
+/// `LANES` lanes at two words each, plus the trailing `Halt`, all measured from
+/// [`predict_entry`]. Fixed rather than sized to the actual lane count so that
+/// wiring one more lane never moves a constant — the ladder in
 /// `examples/selection_snr.rs` compares organisms that differ *only* by which
 /// lanes are wired.
-const STATE_BASE: usize = BULK_START + (CP_BITS * 2 + 1) * INSN_STRIDE;
+const STATE_BASE: usize = BULK_START + (LANES * 2 + 1) * INSN_STRIDE;
 
 /// Where a wired lane keeps its two constants.
 ///
@@ -112,8 +128,8 @@ const STATE_BASE: usize = BULK_START + (CP_BITS * 2 + 1) * INSN_STRIDE;
 ///
 /// Parking the state just past the instruction island instead keeps every
 /// reference inside the absolute window at any tape length. Bounds, for
-/// `CP_BITS = 21`: instructions occupy `340..512`, rates `512..533`, stores
-/// `544..565` — disjoint from each other, from the ports and patches (`0..340`),
+/// `LANES = 8`: instructions occupy `340..408`, rates `408..416`, stores
+/// `440..448` — disjoint from each other, from the ports and patches (`0..340`),
 /// and comfortably under `ADDR_ABS_WINDOW = 1024`.
 fn rate_cell(k: usize) -> usize {
     STATE_BASE + k
@@ -124,7 +140,12 @@ fn store_cell(k: usize) -> usize {
 
 /// Smallest tape these organisms fit on. Below it the state block would run off
 /// the end; `config::Config::n_min` is `ADDR_ABS_WINDOW = 1024`, well clear.
-pub const MIN_N: usize = STATE_BASE + 32 + CP_BITS;
+///
+/// [`marginal_emitter`] would in fact fit on a shorter tape — it has no state
+/// block — but it exists only as the baseline [`lag1_lerp`] is measured against,
+/// and a baseline that builds where its subject does not is a trap. One bound,
+/// both organisms.
+pub const MIN_N: usize = STATE_BASE + 32 + LANES;
 
 /// Plant a `Halt` at `at` that resumes the next step at `resume`.
 ///
@@ -144,10 +165,15 @@ fn plant_halt(g: &mut [f32], at: usize, resume: usize) {
 }
 
 /// The degenerate winner: motor cells carry `fit`'s marginals and nothing else
-/// happens. Every emitted cell is read before it is written, so all `CP_BITS` of
+/// happens. Every emitted cell is read before it is written, so all `LANES` of
 /// them are parameters — this is the organism a description-length term is
 /// supposed to penalise, and it is also the one a population collapses onto.
+///
+/// Scores the do-nothing line, 6.0846 bpb on the tokenizer corpus. Anything an
+/// evolved champion does that is worth calling prediction shows up as a number
+/// below this one.
 pub fn marginal_emitter(n: usize, fit: &Lag1Fit) -> Vec<f32> {
+    assert!(n >= MIN_N, "reference organisms need n >= {MIN_N}, got {n}");
     let mut g = blank_genome(n);
     for (b, &p) in fit.marginals.iter().enumerate() {
         g[MOTOR_BASE + b] = p as f32;
@@ -173,8 +199,7 @@ pub fn marginal_emitter(n: usize, fit: &Lag1Fit) -> Vec<f32> {
 ///
 /// **A rate is a cell, so it lives in `[0,1]`** — a plain `Lerp` can only pull
 /// `dest` *toward* `src_a`, and anti-correlated lanes (`q1 < q0`) are common in
-/// this corpus: 5 of the 16 lanes live over a 400k-codepoint fit, and 5 of 10
-/// over a single 4096-byte window (`isa::Opcode::NLerp` reports the latter).
+/// this corpus.
 ///
 /// The subtlety is *where* the constraint is enforced. `Machine::from_owned`
 /// does not clamp the tape, so a hand-built genome carrying `r = q1-q0 < 0`
@@ -197,8 +222,10 @@ pub fn marginal_emitter(n: usize, fit: &Lag1Fit) -> Vec<f32> {
 /// corner is unreachable from [`Lag1Fit::from_window`] — but the fields are
 /// public, so `r` is clamped rather than trusted.
 fn lane_program(g: &mut [f32], fit: &Lag1Fit, b: usize, k: usize, at: usize) {
-    /// Nearest rate to 1 that keeps `c` finite. One f32 ulp of headroom at this
-    /// magnitude, so a clamped lane is still exact to the tape's resolution.
+    /// Nearest rate to 1 that keeps `c` finite. A cell *can* hold exactly 1.0
+    /// (birth clamps to a closed interval), so this is a real 1e-6 of slack, not
+    /// a rounding artifact — at the corners the exactly-right rate is 1 and the
+    /// clamp costs that much on an emitted probability.
     const MAX_RATE: f64 = 1.0 - 1e-6;
 
     let (q0, q1) = (fit.conditionals[b][0], fit.conditionals[b][1]);
@@ -230,8 +257,8 @@ fn lane_program(g: &mut [f32], fit: &Lag1Fit, b: usize, k: usize, at: usize) {
     g[at + 3] = encode_addr_at(rate_cell(k), at);
 }
 
-/// The best predictor known to be reachable under codepoint-bit I/O: a
-/// [`marginal_emitter`] plus one [`lane_program`] per lane in `lanes`.
+/// The byte-position lag-1 oracle in tape form: a [`marginal_emitter`] plus one
+/// [`lane_program`] per lane in `lanes`.
 ///
 /// Unwired lanes keep their marginal, so `lanes = &[]` reproduces
 /// [`marginal_emitter`] cell for cell and `lanes = &fit.live` is the full
@@ -245,7 +272,6 @@ fn lane_program(g: &mut [f32], fit: &Lag1Fit, b: usize, k: usize, at: usize) {
 /// If `n < MIN_N`. The state block sits at a fixed absolute address (see
 /// [`rate_cell`]) and a shorter tape cannot hold it.
 pub fn lag1_lerp(n: usize, fit: &Lag1Fit, lanes: &[usize]) -> Vec<f32> {
-    assert!(n >= MIN_N, "reference organisms need n >= {MIN_N}, got {n}");
     let mut g = marginal_emitter(n, fit);
     let entry = predict_entry(n);
     let mut wired: Vec<usize> = Vec::with_capacity(lanes.len());
@@ -266,10 +292,10 @@ mod tests {
     use super::*;
     use crate::chem::{context_dependence, eval_genome, eval_genome_trace};
     use crate::config::Config;
-    use crate::data::CpStream;
+    use crate::data::ByteStream;
 
-    fn window(text: &str) -> CpStream {
-        CpStream::from_str(text)
+    fn window(text: &str) -> ByteStream {
+        ByteStream::from_str(text)
     }
 
     /// Wiring no lanes must be the degenerate emitter exactly — the ladder's
@@ -283,6 +309,35 @@ mod tests {
         assert_eq!(lag1_lerp(1024, &fit, &[]), marginal_emitter(1024, &fit));
     }
 
+    /// The degenerate emitter must reproduce the analytic do-nothing line to
+    /// f32 precision.
+    ///
+    /// Two independent implementations of the same number: this one runs a real
+    /// tape through the machine, `byte_pos_marginals` counts. If they disagree,
+    /// either the reference organism is not emitting what it stores or the
+    /// harness is not scoring what it emits — and every "did the champion beat
+    /// doing nothing" verdict in the project rests on them agreeing.
+    #[test]
+    fn the_emitter_reproduces_the_analytic_do_nothing_line() {
+        let cfg = Config::default();
+        let s = window(&"the quick brown fox jumps over the lazy dog. ".repeat(120));
+        let w = s.slice(0, s.n_cp());
+        let fit = Lag1Fit::from_window(&w);
+        let got = eval_genome(
+            &marginal_emitter(cfg.n_init, &fit),
+            &w,
+            cfg.ops_per_step,
+            cfg.eps,
+            cfg.hard_ops_budget,
+        )
+        .bpb();
+        let want = crate::fitness::baseline::byte_pos_marginal_bpb(&w, cfg.eps);
+        assert!(
+            (got - want).abs() < 1e-4,
+            "tape scored {got:.6}, analytic line {want:.6}"
+        );
+    }
+
     /// The construction is only a yardstick if it actually predicts better than
     /// the emitter it extends. This is the guard that would have caught the
     /// clamped-negative-rate bug: with `Lerp` alone, anti-correlated lanes made
@@ -294,7 +349,7 @@ mod tests {
         let w = s.slice(0, s.n_cp());
         let fit = Lag1Fit::from_window(&w);
         let ev =
-            |g: &[f32]| eval_genome(g, &w, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget).bpb();
+            |g: &[f32]| eval_genome(g, &w, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget).bpb();
         let flat = ev(&marginal_emitter(cfg.n_init, &fit));
         let full = ev(&lag1_lerp(cfg.n_init, &fit, &fit.live));
         assert!(
@@ -353,7 +408,7 @@ mod tests {
         let (a, b) = (s.slice(0, na), s.slice(na, nb));
         let fit = Lag1Fit::from_window(&s.slice(0, s.n_cp()));
         let dep = |g: &[f32]| {
-            context_dependence(g, &a, &b, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget)
+            context_dependence(g, &a, &b, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget)
         };
         assert_eq!(
             dep(&marginal_emitter(cfg.n_init, &fit)),
@@ -367,10 +422,10 @@ mod tests {
     }
 
     /// A corpus whose live lanes cover **both** branches of [`lane_program`].
-    /// The accented and CJK codepoints keep the high lanes varying (correlated,
-    /// since non-ASCII runs cluster), while the low lanes of ordinary text are
-    /// anti-correlated.
-    fn mixed_sign_corpus() -> CpStream {
+    /// Runs of accented and CJK text keep the high bits of a byte correlated
+    /// across bytes (a multibyte character's continuation bytes all lead with
+    /// `10`), while the low bits of ordinary text are anti-correlated.
+    fn mixed_sign_corpus() -> ByteStream {
         window(&"le café 日本 abracadabra, une phrase répétée 0123 ".repeat(120))
     }
 
@@ -395,19 +450,32 @@ mod tests {
             "corpus must exercise Lerp ({pos} lanes) and NLerp ({neg} lanes)"
         );
 
-        for &b in &fit.live {
-            let g = lag1_lerp(cfg.n_init, &fit, &[b]);
+        // One lane at a time, then every lane at once. The second pass is the
+        // configuration the yardstick actually ships in, and the only one where
+        // a lane can be handed a neighbour's state slot.
+        let single = fit.live.iter().map(|&b| (vec![b], vec![b]));
+        let together = std::iter::once((fit.live.clone(), fit.live.clone()));
+        for (wired, check) in single.chain(together) {
+            let g = lag1_lerp(cfg.n_init, &fit, &wired);
             let (_, trace) =
-                eval_genome_trace(&g, &w, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget);
-            // Step 0 sees a zero-padded sensor rather than a real previous
-            // codepoint, so it is the one step whose target is undefined.
-            for rec in trace.iter().skip(1) {
-                let prev = w.cp_bits(rec.pos - 1)[b] as usize;
-                let (got, want) = (rec.p_lanes[b] as f64, fit.conditionals[b][prev]);
+                eval_genome_trace(&g, &w, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget);
+            // The first byte sees an absent sensor rather than a real previous
+            // byte, so it is the one step whose target is undefined.
+            for rec in trace.iter().skip(LANES) {
+                assert_eq!(rec.m_bits, LANES, "reference organism must emit a byte");
+                if !check.contains(&rec.slot) {
+                    continue;
+                }
+                let prev = w.bit(rec.pos - LANES) as usize;
+                let want = fit.conditionals[rec.slot][prev];
                 assert!(
-                    (got - want).abs() < 1e-6,
-                    "lane {b} at pos {} (prev bit {prev}): emitted {got:.6}, want {want:.6}",
-                    rec.pos
+                    (rec.p - want).abs() < 1e-6,
+                    "{} lanes wired, lane {} at bit {} (prev bit {prev}): \
+                     emitted {:.6}, want {want:.6}",
+                    wired.len(),
+                    rec.slot,
+                    rec.pos,
+                    rec.p
                 );
             }
         }

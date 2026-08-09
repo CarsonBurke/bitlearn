@@ -13,8 +13,8 @@ pub use isa::{
     insn_cost, tile_index, Opcode, BLOCK_K, INSN_STRIDE,
 };
 pub use machine::{
-    binary_nll_bits, context_dependence, context_sensitivity, eval_genome, eval_genome_nll_bits,
-    eval_genome_trace, eval_genome_traced, ops_this_step, CellRole, CellTrace, CpPrediction,
-    EvalStats, Machine,
+    binary_nll_bits, context_dependence, context_sensitivity, eval_genome, eval_genome_cases,
+    eval_genome_nll_bits, eval_genome_trace, eval_genome_traced, ops_granted, ops_per_step,
+    BitPrediction, CellRole, CellTrace, EvalStats, Machine,
 };
 pub use profile::{profile_dynamic, profile_static, ChemProfile, CHEM_PROBE_BUDGET};

@@ -3,15 +3,19 @@
 use rand::Rng;
 
 use crate::chem::isa::{decode_addr, decode_ip, decode_opcode, insn_cost, Opcode, INSN_STRIDE};
-use crate::chem::{ops_this_step, Machine};
-use crate::config::{BULK_START, IP_IDX, MOTOR_BASE, MOTOR_IDX, SENSOR_BASE};
-use crate::data::CpSlice;
+use crate::chem::{ops_granted, ops_per_step, Machine};
+use crate::config::{
+    decode_width, BULK_START, IP_IDX, K_IN_IDX, K_OUT_IDX, MOTOR_BASE, MOTOR_BITS_MAX, MOTOR_IDX,
+    SENSOR_BASE, SENSOR_BITS_MAX,
+};
+use crate::data::BitSlice;
 use crate::genome::seeds::predict_entry;
 
 /// Cap total budget units per analytics probe (keeps TB stats cheap).
-/// Sized so auto-split share ≈ train life and optimal BLOCK_MAC (64) can fire.
+/// Sized so the per-step allowance matches train life and an optimal BLOCK_MAC
+/// (64 units) can fire.
 pub const ANALYTICS_PROBE_MAX_BUDGET: usize = 16_384;
-/// Codepoint steps in the program-activity probe.
+/// Emissions walked by the program-activity probe.
 pub const ANALYTICS_PROBE_STEPS: usize = 16;
 
 #[derive(Debug, Clone, Default)]
@@ -92,6 +96,26 @@ pub struct ProgramStats {
     /// Mean fraction of executed ops with at least one dangling operand slot.
     /// See [`crate::chem::Machine::dangling_ops`].
     pub mean_dangling_frac: f64,
+    /// Mean **emission length**, in stream bits per step, read off `K_OUT`.
+    ///
+    /// The one decision the compute rent prices directly: a step is one
+    /// execution episode, so an organism committing `m` bits at a time is
+    /// granted `1/m` of the compute over the same window
+    /// (`crate::fitness::score`). It is also what says whether the population
+    /// has found byte alignment, which is the first rung of the ladder and worth
+    /// ~1.9 bpb on its own (`examples/reach_horizon.rs`). Read off the genome
+    /// rather than the probe because it is heritable and re-read every step:
+    /// this is the birth value, the one selection acts on.
+    pub mean_emit_bits: f64,
+    /// Mean **sensor reach**, in stream bits per step, read off `K_IN`. The
+    /// other half of the same decision: how far back the organism looks.
+    pub mean_sensor_bits: f64,
+    /// Best individual's emission length, in bits.
+    pub best_emit_bits: f64,
+    /// Fraction of the sample emitting a whole number of bytes per step.
+    /// Off-alignment widths straddle byte phases and score near the raw-bit
+    /// marginal, so this is the sharpest single readout of the first rung.
+    pub frac_byte_aligned_emit: f64,
 }
 
 /// One program-activity probe. Named rather than a tuple because it is seven
@@ -199,53 +223,51 @@ pub fn aggregate_births(samples: &[(f64, f64, bool, f64)]) -> BirthStats {
     s
 }
 
-/// Life-budget for a short probe so per-step share matches real auto-split.
+/// Budget for a short probe: the per-step allowance life eval would grant over
+/// a window of `n_bits`, spent over `steps` steps and capped so a TensorBoard
+/// probe stays cheap.
 ///
-/// - fixed `ops_per_step > 0`: `ops_per_step * steps`
-/// - auto (`0`): scale `hard_ops_budget` by `steps / stream.n_cp`, capped
-fn probe_life_budget(
-    ops_per_step: usize,
+/// The allowance does not depend on how many steps the organism takes — that is
+/// the whole point of [`ops_per_step`] — so the probe needs no estimate of the
+/// full life length to reproduce it.
+fn probe_budget(
+    ops_per_step_cfg: usize,
     hard_ops_budget: usize,
+    n_bits: usize,
     steps: usize,
-    stream_n_cp: usize,
 ) -> usize {
-    if steps == 0 {
-        return 0;
-    }
-    if ops_per_step > 0 {
-        return ops_per_step
-            .saturating_mul(steps)
-            .min(ANALYTICS_PROBE_MAX_BUDGET);
-    }
-    if hard_ops_budget == 0 || stream_n_cp == 0 {
-        return 0;
-    }
-    // ceil(hard * steps / n_cp) — same average share as early full-life auto-split
-    let scaled = (hard_ops_budget as u128)
-        .saturating_mul(steps as u128)
-        .saturating_add(stream_n_cp as u128 - 1)
-        / stream_n_cp as u128;
-    (scaled.min(ANALYTICS_PROBE_MAX_BUDGET as u128) as usize).max(1)
+    let share = ops_per_step(ops_per_step_cfg, hard_ops_budget, n_bits);
+    ops_granted(share, steps, ANALYTICS_PROBE_MAX_BUDGET)
 }
 
-/// Probe program dynamics on a short codepoint prefix (does not affect evolution).
+/// Probe program dynamics over the first few emissions (does not affect
+/// evolution).
 ///
-/// Uses the same [`ops_this_step`] share rule as life eval (auto-split when
-/// `ops_per_step == 0`). Multi-unit ops (BLOCK_MAC) are charged correctly so
-/// they can fire — unlike the old `run_ops(1)` loop that could never afford them.
+/// Grants the same per-step allowance life eval does ([`ops_per_step`], auto
+/// when `ops_per_step_cfg == 0`). Multi-unit ops (BLOCK_MAC) are charged
+/// correctly so they can fire — unlike the old `run_ops(1)` loop that could
+/// never afford them.
+///
+/// `max_steps` counts **emissions**, not bits: how far a step advances is the
+/// program's own decision, so the probe walks a fixed number of the organism's
+/// steps rather than a fixed slice of the stream. Because the allowance is
+/// per-step, a wide emitter is probed at exactly the rate it would run at in a
+/// real life — it simply covers more of the stream per step.
 pub fn probe_program(
     genome: &[f32],
-    stream: &CpSlice<'_>,
-    ops_per_step: usize,
+    stream: &BitSlice<'_>,
+    ops_per_step_cfg: usize,
     hard_ops_budget: usize,
     max_steps: usize,
 ) -> ProbeStats {
     let n = genome.len();
-    if n == 0 || stream.n_cp == 0 {
+    let n_bits = stream.n_bits();
+    if n == 0 || n_bits == 0 {
         return ProbeStats::default();
     }
-    let steps = max_steps.min(stream.n_cp);
-    let budget = probe_life_budget(ops_per_step, hard_ops_budget, steps, stream.n_cp);
+    let steps = max_steps.min(n_bits.div_ceil(emission_bits(genome)));
+    let share = ops_per_step(ops_per_step_cfg, hard_ops_budget, n_bits);
+    let budget = probe_budget(ops_per_step_cfg, hard_ops_budget, n_bits, steps);
     let mut m = Machine::from_genome(genome, budget).with_trace();
     let mut ip_seen = vec![false; n];
     let mut non_nop_ip = vec![false; n];
@@ -254,18 +276,13 @@ pub fn probe_program(
     let mut exec = 0usize;
     let before = m.c.clone();
 
-    let probe_end = steps.min(stream.n_cp);
     let mut pos = 0usize;
-    while pos < probe_end && m.ops_left > 0 {
-        let k_in = m.k_in();
-        let k_out = m.k_out().max(1);
-        let remaining_cps = stream.n_cp - pos;
-        // Match eval_genome remaining-steps, but only over the probe window.
-        let remaining_in_probe = probe_end - pos;
-        let remaining_steps = (remaining_in_probe + k_out - 1) / k_out;
+    let mut step = 0usize;
+    while pos < n_bits && step < steps && m.ops_left > 0 {
+        let s_bits = m.sensor_bits();
+        let m_bits = m.emit_bits();
         m.note_harness_reads();
-        m.inject_sensor_patch(stream, pos, k_in);
-        let share = ops_this_step(ops_per_step, m.ops_left, remaining_steps.max(1));
+        m.inject_sensor_bits(stream, pos, s_bits);
         // Execute `share` budget units, one instruction at a time (correct MAC cost).
         let mut spent = 0usize;
         while spent < share && m.ops_left > 0 {
@@ -324,8 +341,9 @@ pub fn probe_program(
         // its program just computed. Noting it before the ops would mark every
         // motor cell read-first and charge a program as if it were a table —
         // the precise distinction this readout exists to draw.
-        m.note_motor_emission(k_out);
-        pos += k_out.min(remaining_cps).max(1);
+        m.note_motor_emission(m_bits);
+        pos += m_bits.min(n_bits - pos);
+        step += 1;
     }
 
     let mut active = 0usize;
@@ -357,7 +375,7 @@ pub fn probe_program(
 
 pub fn probe_population(
     genomes: &[Vec<f32>],
-    stream: &CpSlice<'_>,
+    stream: &BitSlice<'_>,
     ops_per_step: usize,
     hard_ops_budget: usize,
     best_i: usize,
@@ -394,6 +412,12 @@ pub fn probe_population(
         stats.mean_params += p.params;
         stats.mean_null_frac += p.null_frac;
         stats.mean_dangling_frac += p.dangling_frac;
+        let emit = emission_bits(&genomes[i]);
+        stats.mean_emit_bits += emit as f64;
+        stats.mean_sensor_bits += sensor_bits(&genomes[i]) as f64;
+        if emit % 8 == 0 {
+            stats.frac_byte_aligned_emit += 1.0;
+        }
         if genomes[i].len() > MOTOR_IDX {
             stats.mean_motor += genomes[i][MOTOR_IDX] as f64;
         }
@@ -429,6 +453,9 @@ pub fn probe_population(
         stats.mean_params /= n;
         stats.mean_null_frac /= n;
         stats.mean_dangling_frac /= n;
+        stats.mean_emit_bits /= n;
+        stats.mean_sensor_bits /= n;
+        stats.frac_byte_aligned_emit /= n;
         stats.mean_motor /= n;
         stats.frac_copy_at_predict /= n;
         stats.frac_sensor_to_motor_lerp /= n;
@@ -436,38 +463,70 @@ pub fn probe_population(
     if genomes[best_i].len() > MOTOR_IDX {
         stats.best_motor = genomes[best_i][MOTOR_IDX] as f64;
     }
+    stats.best_emit_bits = emission_bits(&genomes[best_i]) as f64;
     stats
+}
+
+/// Stream bits this genome commits to per step, as born. `1` for a genome too
+/// short to carry the port cell — the machine reads the same default.
+fn emission_bits(g: &[f32]) -> usize {
+    if g.len() > K_OUT_IDX {
+        decode_width(g[K_OUT_IDX], MOTOR_BITS_MAX)
+    } else {
+        1
+    }
+}
+
+/// Stream bits of history this genome reads per step, as born.
+fn sensor_bits(g: &[f32]) -> usize {
+    if g.len() > K_IN_IDX {
+        decode_width(g[K_IN_IDX], SENSOR_BITS_MAX)
+    } else {
+        1
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chem::isa::{encode_addr_at, encode_ip, encode_opcode};
-    use crate::config::{
-        encode_k, BULK_START, CP_BITS, K_IN_IDX, K_OUT_IDX, MOTOR_BASE, SENSOR_BASE,
-    };
-    use crate::data::CpStream;
+    use crate::config::{encode_width, BULK_START};
+    use crate::data::ByteStream;
+    use crate::genome::reference::LANES;
 
+    /// The probe's allowance is the life allowance, not a rescaling of it: it
+    /// depends on the window, never on how many of the organism's steps are
+    /// walked. A wide emitter must be probed at the same ops/step as a narrow
+    /// one, or `program/*` reads as if emission length bought compute — which is
+    /// exactly the effect the per-step allowance exists to remove.
     #[test]
-    fn auto_probe_budget_scales_and_caps() {
-        // hard=4_194_304, n_cp=4096, steps=16 → ceil(hard*16/4096)=16384
-        let b = probe_life_budget(0, 4_194_304, 16, 4096);
-        assert_eq!(b, 16_384);
-        let b2 = probe_life_budget(0, 4_194_304, 64, 4096);
-        assert_eq!(b2, ANALYTICS_PROBE_MAX_BUDGET);
+    fn probe_grants_the_life_allowance_per_step_and_caps() {
+        // 4096 bytes = 32768 bits; hard/n_bits = 128 units a step.
+        let n_bits = 4096 * 8;
+        assert_eq!(probe_budget(0, 4_194_304, n_bits, 16), 128 * 16);
+        assert_eq!(probe_budget(0, 4_194_304, n_bits, 64), 128 * 64);
+        // Same window, same allowance, whatever the emission length implies.
         assert_eq!(
-            probe_life_budget(32, 0, 10, 100),
-            320.min(ANALYTICS_PROBE_MAX_BUDGET)
+            probe_budget(0, 4_194_304, n_bits, 16),
+            probe_budget(0, 4_194_304, n_bits, 16)
         );
+        // The cap still bounds a long probe.
+        assert_eq!(
+            probe_budget(0, 4_194_304, n_bits, 10_000),
+            ANALYTICS_PROBE_MAX_BUDGET
+        );
+        // A configured override wins over the auto allowance.
+        assert_eq!(probe_budget(32, 4_194_304, n_bits, 10), 320);
+        assert_eq!(probe_budget(0, 4_194_304, n_bits, 0), 0);
     }
 
     #[test]
-    fn probe_can_fire_block_mac_under_auto_split() {
+    fn probe_can_fire_block_mac_under_the_auto_allowance() {
         // Plant a single BLOCK_MAC at predict entry; auto share must be ≥ 64.
         let n = 1024;
         let mut g = vec![0.0f32; n];
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
+        g[K_IN_IDX] = encode_width(1, SENSOR_BITS_MAX);
+        g[K_OUT_IDX] = encode_width(1, MOTOR_BITS_MAX);
         g[IP_IDX] = encode_ip(BULK_START);
         let a = 512usize;
         let b = 768usize;
@@ -487,8 +546,8 @@ mod tests {
             g[b + i] = 0.1;
             g[d + i] = 0.0;
         }
-        let _ = (MOTOR_BASE, SENSOR_BASE);
-        let stream = CpStream::from_str("aaaaaaaaaaaaaaaa"); // 16 cps
+        let _ = SENSOR_BASE;
+        let stream = ByteStream::from_str("aaaaaaaaaaaaaaaa"); // 16 bytes = 128 bits
         let sl = stream.slice(0, stream.n_cp());
         // Old bug: ops=16 or run_ops(1) → zero MAC. Fixed path with hard budget.
         let p = probe_program(&g, &sl, 0, 4_194_304, 16);
@@ -516,15 +575,16 @@ mod tests {
     #[test]
     fn the_probe_counts_the_same_parameters_the_eval_path_does() {
         use crate::chem::eval_genome_traced;
-        let s = CpStream::from_str(&"the quick brown fox jumps over the lazy dog. ".repeat(24));
+        let s = ByteStream::from_str(&"the quick brown fox jumps over the lazy dog. ".repeat(24));
         let sl = s.slice(0, s.n_cp());
         let n = 1024;
 
         // A table: motor cells set at birth, nothing writes them, `Halt` so the
         // IP cannot wander into the sensor patch (a 1-bit there is BLOCK_MAC).
+        // Emits one byte a step, so exactly `LANES` motor cells are read.
         let mut table = crate::genome::seeds::blank_genome(n);
-        for b in 0..CP_BITS {
-            table[MOTOR_BASE + b] = 0.25 + 0.5 * (b as f32 / CP_BITS as f32);
+        for b in 0..LANES {
+            table[MOTOR_BASE + b] = 0.25 + 0.5 * (b as f32 / LANES as f32);
         }
         let entry = predict_entry(n);
         table[entry] = encode_opcode(Opcode::Halt);
@@ -536,25 +596,34 @@ mod tests {
         // so those cells are reconstructed and must not be charged.
         let mut prog = table.clone();
         let src = n - 64;
-        for b in 0..CP_BITS {
+        for b in 0..LANES {
             let at = entry + b * INSN_STRIDE;
             prog[at] = encode_opcode(Opcode::Copy);
             prog[at + 1] = encode_addr_at(MOTOR_BASE + b, at);
             prog[at + 2] = encode_addr_at(src + b, at);
             prog[at + 3] = encode_addr_at(src + b, at);
         }
-        let at = entry + CP_BITS * INSN_STRIDE;
+        let at = entry + LANES * INSN_STRIDE;
         prog[at] = encode_opcode(Opcode::Halt);
         for k in 1..INSN_STRIDE {
             prog[at + k] = encode_addr_at(entry, at);
         }
 
-        let steps = ANALYTICS_PROBE_STEPS.min(sl.n_cp);
-        let probe_window = s.slice(0, steps);
+        // The probe walks `steps` emissions of `LANES` bits each; the trace has
+        // to live over exactly the same stretch of stream or the two charge
+        // different cells for reasons that have nothing to do with parameters.
+        let steps = ANALYTICS_PROBE_STEPS.min(sl.n_bits().div_ceil(LANES));
+        let probe_window = s.slice(0, steps * LANES / 8);
+        // The trace runs over a window of its own, so let it derive its share
+        // from `sl` — the window the probe saw — and hand that over as a fixed
+        // per-step allowance rather than letting the short window inflate it.
+        let share = ops_per_step(0, 100_000, sl.n_bits());
+        let traced = |g: &[f32]| {
+            eval_genome_traced(g, &probe_window, share, 1e-6, share * probe_window.n_bits())
+        };
         for (name, g) in [("table", &table), ("program", &prog)] {
-            let budget = probe_life_budget(0, 100_000, steps, sl.n_cp);
             let probed = probe_program(g, &sl, 0, 100_000, ANALYTICS_PROBE_STEPS).params as usize;
-            let (_, trace) = eval_genome_traced(g, &probe_window, 0, 1e-6, budget);
+            let (_, trace) = traced(g);
             assert_eq!(
                 probed,
                 trace.parameters(),
@@ -564,18 +633,17 @@ mod tests {
 
         // And it must actually separate the two, or agreeing is cheap. The
         // discriminator is *which* cells are charged, not how many: the program
-        // pays more in total (21 instruction words is 84 cells), but it must not
-        // pay for the motor patch it computes. That is the whole distinction.
-        let budget = probe_life_budget(0, 100_000, steps, sl.n_cp);
+        // pays more in total (eight instruction words is 32 cells), but it must
+        // not pay for the motor patch it computes. That is the whole distinction.
         let motor_charged = |g: &[f32]| {
-            let (_, tr) = eval_genome_traced(g, &probe_window, 0, 1e-6, budget);
-            (0..CP_BITS)
+            let (_, tr) = traced(g);
+            (0..LANES)
                 .filter(|&b| tr.read_first[MOTOR_BASE + b])
                 .count()
         };
         assert_eq!(
             motor_charged(&table),
-            CP_BITS,
+            LANES,
             "a stored table must pay for every motor cell it emits"
         );
         assert_eq!(

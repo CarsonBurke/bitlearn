@@ -1,7 +1,6 @@
 //! Seed organisms (initial conditions, not harness laws).
 //!
-//! Under codepoint-aligned patches:
-//! - weak next-codepoint predictor (COPY sensor-patch bits → motor-patch bits)
+//! - weak lag-1 **byte** predictor (COPY sensor-patch bits → motor-patch bits)
 //! - mutating replicator that, during the harness *replication phase*
 //!   (sensor fed with thermal noise), sparsely perturbs the bulk
 //!
@@ -12,9 +11,21 @@ use rand::Rng;
 use crate::chem::isa::{ADDR_ABS_WINDOW, ADDR_FINE_REACH};
 use crate::chem::{encode_addr, encode_addr_at, encode_ip, encode_opcode, Opcode};
 use crate::config::{
-    encode_k, BULK_START, CP_BITS, INSN_STRIDE, IP_IDX, K_IN_IDX, K_OUT_IDX, LEN_IDX, MOTOR_BASE,
-    SENSOR_BASE, SENSOR_IDX,
+    encode_width, BULK_START, INSN_STRIDE, IP_IDX, K_IN_IDX, K_OUT_IDX, LEN_IDX, MOTOR_BASE,
+    MOTOR_BITS_MAX, SENSOR_BASE, SENSOR_BITS_MAX, SENSOR_IDX,
 };
+
+/// Stream bits the seed predictor reads and emits per step.
+///
+/// Eight, so the seed is the lag-1 *byte* predictor: sensor cell `j` holds the
+/// bit at the same position of the previous byte, and the emission is a whole
+/// byte. That also lands the seed on the byte-aligned rung, which is where a
+/// constant emitter does best (see `fitness::baseline::byte_pos_marginals`) —
+/// the seed starts where the cheap structure is and has to earn the rest.
+///
+/// Not a law: `K_IN`/`K_OUT` are ordinary cells and the first mutation can move
+/// them anywhere in `1..=168`.
+pub const SEED_PORT_BITS: usize = 8;
 use crate::genome::replicate::encode_length;
 
 /// Default entry for prediction life (harness resets IP here after birth).
@@ -22,9 +33,9 @@ pub fn predict_entry(_n: usize) -> usize {
     BULK_START
 }
 
-/// Words occupied by the lag-1 codepoint predictor (CP_BITS COPYs + JMP).
+/// Words occupied by the lag-1 byte predictor (`SEED_PORT_BITS` COPYs + JMP).
 pub fn predictor_words() -> usize {
-    CP_BITS + 1
+    SEED_PORT_BITS + 1
 }
 
 /// Default entry for replication phase.
@@ -63,10 +74,10 @@ pub fn blank_genome(n: usize) -> Vec<f32> {
         g[IP_IDX] = encode_ip(predict_entry(n));
     }
     if n > K_IN_IDX {
-        g[K_IN_IDX] = encode_k(1);
+        g[K_IN_IDX] = encode_width(SEED_PORT_BITS, SENSOR_BITS_MAX);
     }
     if n > K_OUT_IDX {
-        g[K_OUT_IDX] = encode_k(1);
+        g[K_OUT_IDX] = encode_width(SEED_PORT_BITS, MOTOR_BITS_MAX);
     }
     if n > LEN_IDX {
         g[LEN_IDX] = encode_length(n);
@@ -90,12 +101,19 @@ fn plant_insn(g: &mut [f32], n: usize, at: usize, op: Opcode, d: usize, a: usize
     g[at + 3] = encode_addr_at(b, at);
 }
 
-/// Predictor stub: COPY each of the first codepoint's sensor bits → motor bits,
-/// then JMP back to predict entry. With default k_in=k_out=1 this is lag-1 CP copy.
+/// Predictor stub: COPY each sensor bit → the motor cell at the same offset,
+/// then JMP back to predict entry.
+///
+/// With the seed's `SEED_PORT_BITS` ports this is the lag-1 byte predictor —
+/// "the next byte is the byte I just saw". A deliberately weak organism: it
+/// emits hard 0/1 probabilities, so every bit it gets wrong costs `-log2(eps)`,
+/// and it loses to a blank tape on any real text. What it plants is *structure*
+/// — a loop that reads the sensor and writes the motor every step — which
+/// mutation can soften and specialise. Half the initial population is random
+/// soup precisely because this one is not meant to win as-is.
 pub fn plant_predictor(g: &mut [f32], n: usize) {
     let pe = predict_entry(n);
-    // Need CP_BITS COPY words + 1 JMP.
-    let words_needed = CP_BITS + 1;
+    let words_needed = predictor_words();
     if pe + words_needed * INSN_STRIDE > n {
         // Fallback: single COPY of first soft-bit.
         plant_insn(g, n, pe, Opcode::Copy, MOTOR_BASE, SENSOR_BASE, SENSOR_BASE);
@@ -104,7 +122,7 @@ pub fn plant_predictor(g: &mut [f32], n: usize) {
         }
         return;
     }
-    for b in 0..CP_BITS {
+    for b in 0..SEED_PORT_BITS {
         let at = pe + b * INSN_STRIDE;
         plant_insn(
             g,
@@ -116,7 +134,7 @@ pub fn plant_predictor(g: &mut [f32], n: usize) {
             SENSOR_BASE + b,
         );
     }
-    let halt_at = pe + CP_BITS * INSN_STRIDE;
+    let halt_at = pe + SEED_PORT_BITS * INSN_STRIDE;
     plant_insn(g, n, halt_at, Opcode::Jmp, 0, pe, pe);
 }
 
@@ -148,11 +166,12 @@ pub fn plant_mutating_replicator(g: &mut [f32], n: usize, n_sites: usize) {
         }
         let dest = targets_start + ((i * 7 + 3) % span);
         // Never write over ports/patches or the predictor entry island.
-        let dest = if dest < BULK_START || (dest >= pe && dest < pe + (CP_BITS + 1) * INSN_STRIDE) {
-            targets_start
-        } else {
-            dest
-        };
+        let dest =
+            if dest < BULK_START || (dest >= pe && dest < pe + predictor_words() * INSN_STRIDE) {
+                targets_start
+            } else {
+                dest
+            };
         // A seed that cannot name its own target plants nothing there rather
         // than panicking: `n_sites` is a config knob (`--seed-mut-sites`), and a
         // request the layout cannot honour is a quiet no-op, not a crash. The
@@ -180,10 +199,10 @@ pub fn seed_predictor_mutating_replicator(n: usize, n_mut_sites: usize) -> Vec<f
         g[LEN_IDX] = encode_length(n);
     }
     if n > K_IN_IDX {
-        g[K_IN_IDX] = encode_k(1);
+        g[K_IN_IDX] = encode_width(SEED_PORT_BITS, SENSOR_BITS_MAX);
     }
     if n > K_OUT_IDX {
-        g[K_OUT_IDX] = encode_k(1);
+        g[K_OUT_IDX] = encode_width(SEED_PORT_BITS, MOTOR_BITS_MAX);
     }
     g
 }
@@ -198,10 +217,10 @@ pub fn seed_predictor_identity_replicator(n: usize) -> Vec<f32> {
         g[LEN_IDX] = encode_length(n);
     }
     if n > K_IN_IDX {
-        g[K_IN_IDX] = encode_k(1);
+        g[K_IN_IDX] = encode_width(SEED_PORT_BITS, SENSOR_BITS_MAX);
     }
     if n > K_OUT_IDX {
-        g[K_OUT_IDX] = encode_k(1);
+        g[K_OUT_IDX] = encode_width(SEED_PORT_BITS, MOTOR_BITS_MAX);
     }
     g
 }
@@ -318,7 +337,7 @@ mod tests {
         let g = seed_predictor_mutating_replicator(1024, 6);
         let pe = predict_entry(1024);
         // First few predictor words must still be COPY (not overwritten by mutator).
-        for b in 0..CP_BITS {
+        for b in 0..SEED_PORT_BITS {
             let at = pe + b * INSN_STRIDE;
             assert_eq!(
                 decode_opcode(g[at]),

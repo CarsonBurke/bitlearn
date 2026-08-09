@@ -7,8 +7,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use bitlearn::chem::eval_genome_trace;
-use bitlearn::config::{Config, Device, K_MAX};
-use bitlearn::data::{load_corpus, CpStream};
+use bitlearn::config::{Config, Device, MOTOR_BITS_MAX};
+use bitlearn::data::{load_corpus, ByteStream};
 use bitlearn::fitness::baseline_report;
 use bitlearn::fitness::score_genome_bpb;
 use bitlearn::genome::seeds;
@@ -17,7 +17,7 @@ use bitlearn::pop::evolve;
 #[derive(Parser, Debug)]
 #[command(
     name = "bitlearn",
-    about = "Evolve soft-bit programs with codepoint-aligned patches (bpb)"
+    about = "Evolve soft-bit programs that compress a raw UTF-8 bit stream (bpb)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -42,10 +42,12 @@ enum Command {
         pop: usize,
         #[arg(long, default_value_t = 100)]
         gens: usize,
-        /// 0 = auto-split hard budget across remaining prediction steps (default).
+        /// 0 = auto (default): `hard_ops_budget / train_bits` per step, so a
+        /// one-bit emitter exactly exhausts the budget and a wider one is
+        /// granted proportionally less — see `chem::ops_per_step`.
         /// >0 = fixed ops per step (legacy/debug only).
-        #[arg(long, default_value_t = 0)]
-        ops_per_bit: usize,
+        #[arg(long, alias = "ops-per-bit", default_value_t = 0)]
+        ops_per_step: usize,
         /// Hard total ISA ops per prediction life. Changes program *semantics*,
         /// not just speed — see `Config::hard_ops_budget`. `--mem-coeff` is
         /// calibrated against this value.
@@ -83,13 +85,33 @@ enum Command {
         seed_frac: f64,
         #[arg(long, default_value_t = 6)]
         seed_mut_sites: usize,
-        /// V-MPO hard gate: only top this fraction may parent (default 0.25 = top quarter).
+        /// Parent selection: `rank` (gated exponential rank weights) or
+        /// `lexicase` (ε-lexicase over per-chunk case errors).
+        #[arg(long, default_value = "rank")]
+        selection: String,
+        /// Hard gate: only top this fraction may parent (default 0.25 = top
+        /// quarter). Rank scheme only; lexicase has no gate.
         #[arg(long, default_value_t = 0.25)]
         select_frac: f64,
-        /// Softmax temperature inside the gate as a fraction of gated score range.
-        /// Small = peaky; large = near-uniform on the gate. Default 0.1.
+        /// Reproductive-weight decay length in RANKS, as a fraction of the gate:
+        /// w_r ∝ exp(−r / (select_rank_temp · pool)). Effective parent count is
+        /// ≈ e · select_rank_temp · pool, independent of the score scale; ties
+        /// raise it toward the gate size, never below.
+        /// 0 = argmax; ≥1 = uniform on the gate. Default 0.1.
         #[arg(long, default_value_t = 0.1)]
-        select_temp: f64,
+        select_rank_temp: f64,
+        /// How lexicase cuts the train window into cases: `lane` (bit p goes to
+        /// case p % n, so 8 cases = the 8 bit-lanes of a byte) or `contiguous`
+        /// (equal chunks of text). See `examples/lexicase_cases.rs`.
+        #[arg(long, default_value = "lane")]
+        lexicase_case_mode: String,
+        /// Number of lexicase cases the train window is split into.
+        #[arg(long, default_value_t = 16)]
+        lexicase_cases: usize,
+        /// Multiplier on lexicase's automatic per-case ε (population MAD).
+        /// 1.0 = λ-ε-lexicase default; 0.0 = strict lexicase.
+        #[arg(long, default_value_t = 1.0)]
+        lexicase_eps_scale: f64,
         /// Exact clones of best (skip replication). Default 0 — V-MPO selection
         /// already prefers winners; free elites are a thick extra law.
         #[arg(long, default_value_t = 0)]
@@ -152,8 +174,8 @@ enum Command {
         /// smaller per-step op share and a bpb that no run will reproduce.
         #[arg(long, default_value_t = 4096)]
         window_bytes: usize,
-        #[arg(long, default_value_t = 0)]
-        ops_per_bit: usize,
+        #[arg(long, alias = "ops-per-bit", default_value_t = 0)]
+        ops_per_step: usize,
         /// Match the run being inspected; the default is the documented run's.
         #[arg(long, default_value_t = 4_194_304)]
         hard_ops_budget: usize,
@@ -180,8 +202,8 @@ enum Command {
         /// Length of the fallback lag-1 COPY seed when `--genome` is omitted.
         #[arg(long, default_value_t = 1024)]
         n: usize,
-        #[arg(long, default_value_t = 0)]
-        ops_per_bit: usize,
+        #[arg(long, alias = "ops-per-bit", default_value_t = 0)]
+        ops_per_step: usize,
         #[arg(long, default_value_t = 4_194_304)]
         hard_ops_budget: usize,
         #[arg(long, default_value_t = 1e-6)]
@@ -202,7 +224,7 @@ fn main() -> Result<()> {
             n_max,
             pop,
             gens,
-            ops_per_bit,
+            ops_per_step,
             hard_ops_budget,
             mem_coeff,
             efficiency_kappa,
@@ -213,8 +235,12 @@ fn main() -> Result<()> {
             birth_length_p,
             seed_frac,
             seed_mut_sites,
+            selection,
             select_frac,
-            select_temp,
+            select_rank_temp,
+            lexicase_case_mode,
+            lexicase_cases,
+            lexicase_eps_scale,
             elite,
             train_bytes,
             val_bytes,
@@ -238,13 +264,17 @@ fn main() -> Result<()> {
                     .build_global();
             }
             let device = Device::parse(&device).map_err(|e| anyhow::anyhow!(e))?;
+            let selection =
+                bitlearn::config::Selection::parse(&selection).map_err(|e| anyhow::anyhow!(e))?;
+            let lexicase_case_mode = bitlearn::fitness::CasePartition::parse(&lexicase_case_mode)
+                .map_err(|e| anyhow::anyhow!(e))?;
             let cfg = Config {
                 n_init,
                 n_min,
                 n_max,
                 pop,
                 gens,
-                ops_per_bit,
+                ops_per_step,
                 hard_ops_budget,
                 mem_coeff,
                 efficiency_kappa,
@@ -255,8 +285,12 @@ fn main() -> Result<()> {
                 birth_length_p,
                 seed_frac,
                 seed_mut_sites,
+                selection,
                 select_frac,
-                select_temp,
+                select_rank_temp,
+                lexicase_case_mode,
+                lexicase_cases,
+                lexicase_eps_scale,
                 elite,
                 train_bytes,
                 val_bytes,
@@ -279,11 +313,11 @@ fn main() -> Result<()> {
             let corpus = load_corpus(&cfg.data)
                 .with_context(|| format!("load corpus from {}", cfg.data.display()))?;
             eprintln!(
-                "loaded {} utf8 bytes → {} codepoints ({} soft-bits, K_MAX={}) from {}",
+                "loaded {} utf8 bytes → {} codepoints ({} stream bits, ports 1..={}) from {}",
                 corpus.n_bytes(),
                 corpus.n_cp(),
                 corpus.n_bits(),
-                K_MAX,
+                MOTOR_BITS_MAX,
                 corpus.source.display()
             );
 
@@ -291,14 +325,17 @@ fn main() -> Result<()> {
                 .train_pool_and_val(cfg.train_bytes, cfg.val_bytes)
                 .map_err(|e| anyhow::anyhow!(e))?;
             eprintln!(
-                "train pool {} cps (rotating windows ~{} utf8 bytes), val {} cps / {} bytes",
-                pool.n_cp,
+                "train pool {} bytes (rotating windows ~{} utf8 bytes), val {} bytes",
+                pool.n_bytes(),
                 cfg.train_bytes,
-                val.n_cp,
                 val.n_bytes()
             );
 
-            let result = evolve(&cfg, &corpus.stream, pool.n_cp, val)?;
+            // `evolve` addresses the rotating pool by codepoint index. This is
+            // the same split `train_pool_and_val` just took, so the pool it
+            // draws from is exactly the slice reported above.
+            let (pool_n_cp, _) = corpus.stream.split_val_bytes(cfg.val_bytes);
+            let result = evolve(&cfg, &corpus.stream, pool_n_cp, val)?;
 
             eprintln!(
                 "done. best_train_bpb={:.6} best_score={:.6} best_val_bpb={:.6} unigram_val={:.6} L={}",
@@ -365,7 +402,7 @@ fn main() -> Result<()> {
             data,
             bytes,
             window_bytes,
-            ops_per_bit,
+            ops_per_step,
             hard_ops_budget,
             eps,
             skip_bytes,
@@ -373,21 +410,16 @@ fn main() -> Result<()> {
             let g = load_genome(&genome)?;
             let corpus = load_corpus(&data)
                 .with_context(|| format!("load corpus from {}", data.display()))?;
-            // skip_bytes: find first codepoint whose prefix_bytes >= skip_bytes
-            let mut start_cp = 0usize;
-            for i in 0..=corpus.stream.n_cp() {
-                if corpus.stream.prefix_bytes[i] >= skip_bytes {
-                    start_cp = i;
-                    break;
-                }
-            }
-            let slice = corpus.stream.slice_bytes_from(start_cp, bytes);
-            if slice.n_cp == 0 {
+            let start_cp = cp_at_or_past(&corpus, skip_bytes);
+            let slice = corpus
+                .stream
+                .slice_bytes_in_range(start_cp, corpus.stream.n_cp(), bytes);
+            if slice.is_empty() {
                 anyhow::bail!("empty eval slice (skip_bytes={skip_bytes}, bytes={bytes})");
             }
             let (bpb, lives) = if window_bytes == 0 {
                 (
-                    score_genome_bpb(&g, &slice, ops_per_bit, eps, hard_ops_budget),
+                    score_genome_bpb(&g, &slice, ops_per_step, eps, hard_ops_budget),
                     1,
                 )
             } else {
@@ -395,7 +427,7 @@ fn main() -> Result<()> {
                     &g,
                     &slice,
                     window_bytes,
-                    ops_per_bit,
+                    ops_per_step,
                     eps,
                     hard_ops_budget,
                     0.0,
@@ -404,15 +436,15 @@ fn main() -> Result<()> {
                 (s.bpb, slice.byte_windows(window_bytes).count())
             };
             println!(
-                "bpb={:.8} n={} lives={} window_bytes={} ops_per_step={} hard_budget={} cps={} utf8_bytes={}",
+                "bpb={:.8} n={} lives={} window_bytes={} ops_per_step={} hard_budget={} utf8_bytes={} stream_bits={}",
                 bpb,
                 g.len(),
                 lives,
                 window_bytes,
-                ops_per_bit,
+                ops_per_step,
                 hard_ops_budget,
-                slice.n_cp,
-                slice.n_bytes()
+                slice.n_bytes(),
+                slice.n_bits()
             );
         }
         Command::Predict {
@@ -422,7 +454,7 @@ fn main() -> Result<()> {
             skip_bytes,
             bytes,
             n,
-            ops_per_bit,
+            ops_per_step,
             hard_ops_budget,
             eps,
             max_print,
@@ -430,99 +462,106 @@ fn main() -> Result<()> {
             let g = if let Some(path) = genome {
                 load_genome(&path)?
             } else {
-                eprintln!("no --genome; using lag-1 codepoint COPY seed (n={n})");
+                eprintln!("no --genome; using the lag-1 byte COPY seed (n={n})");
                 seeds::seed_predictor_identity_replicator(n.max(512))
             };
-            let stream = if let Some(t) = text {
-                CpStream::from_str(&t)
+            // Own the passage: the trace is rendered against its bytes, so the
+            // corpus borrow must not outlive the slice being shown.
+            let owned = if let Some(t) = text {
+                ByteStream::from_str(&t)
             } else if let Some(data) = data {
                 let corpus = load_corpus(&data)
                     .with_context(|| format!("load corpus from {}", data.display()))?;
-                let mut start_cp = 0usize;
-                for i in 0..=corpus.stream.n_cp() {
-                    if corpus.stream.prefix_bytes[i] >= skip_bytes {
-                        start_cp = i;
-                        break;
-                    }
-                }
-                let sl = corpus.stream.slice_bytes_from(start_cp, bytes);
-                // Own a stream for the slice contents.
-                let mut cps = Vec::with_capacity(sl.n_cp);
-                let mut bls = Vec::with_capacity(sl.n_cp);
-                for i in 0..sl.n_cp {
-                    let bits = sl.cp_bits(i);
-                    let mut cp = 0u32;
-                    for b in 0..bitlearn::config::CP_BITS {
-                        if bits[b] != 0 {
-                            cp |= 1u32 << (bitlearn::config::CP_BITS - 1 - b);
-                        }
-                    }
-                    cps.push(cp);
-                    bls.push(sl.byte_lens[i]);
-                }
-                CpStream::from_cps(cps, bls)
+                let start_cp = cp_at_or_past(&corpus, skip_bytes);
+                let sl = corpus
+                    .stream
+                    .slice_bytes_in_range(start_cp, corpus.stream.n_cp(), bytes);
+                ByteStream::from_utf8_bytes(sl.bytes)
             } else {
-                CpStream::from_str(
+                ByteStream::from_str(
                     "The quick brown fox jumps over the lazy dog. \
                      Pack my box with five dozen liquor jugs.",
                 )
             };
-            let sl = stream.slice(0, stream.n_cp());
-            let (stats, trace) = eval_genome_trace(&g, &sl, ops_per_bit, eps, hard_ops_budget);
+            let sl = owned.slice(0, owned.n_cp());
+            let (stats, trace) = eval_genome_trace(&g, &sl, ops_per_step, eps, hard_ops_budget);
             let base = baseline_report(&sl, eps);
             println!(
-                "genome_len={}  cps={}  utf8_bytes={}  bpb={:.4}  nll_bits={:.1}  ops={}  steps={}",
+                "genome_len={}  utf8_bytes={}  stream_bits={}  bpb={:.4}  nll_bits={:.1}  ops={}  steps={}",
                 g.len(),
-                sl.n_cp,
-                stats.n_bytes,
+                sl.n_bytes(),
+                sl.n_bits(),
                 stats.bpb(),
                 stats.nll_bits,
                 stats.ops_executed,
                 stats.n_steps,
             );
             println!(
-                "baselines on passage: const={:.4}  unigram={:.4}  markov1={:.4}",
-                base.constant_bpb, base.unigram_bpb, base.markov1_bpb
+                "baselines on passage: const={:.4}  byte_marginal={:.4}  cat_unigram={:.4}",
+                base.constant_bpb, base.pos_marginal_bpb, base.cat_unigram_bpb
             );
+
+            // Fold the per-bit trace back into bytes: the emission length is the
+            // organism's own decision and need not divide 8, so records are
+            // grouped by stream position rather than by step.
+            let n_bytes = sl.n_bytes();
+            let mut nll = vec![0.0f64; n_bytes];
+            let mut pred = vec![0u8; n_bytes];
+            let mut seen = vec![0u8; n_bytes];
+            for rec in &trace {
+                let (i, b) = (rec.pos / 8, rec.pos % 8);
+                if i >= n_bytes {
+                    continue;
+                }
+                nll[i] += rec.nll_bits;
+                pred[i] |= u8::from(rec.p >= 0.5) << (7 - b);
+                seen[i] += 1;
+            }
+            let shown = n_bytes.min(max_print);
+            let as_char = |b: u8| {
+                if b.is_ascii() {
+                    char::from(b)
+                } else {
+                    '\u{FFFD}'
+                }
+            };
+
             println!();
             println!(
-                "{:>4}  {:6}  {:6}  {:>7}  {:>5}  heat",
-                "i", "true", "pred", "nll", "ok"
+                "{:>6}  {:6}  {:6}  {:>7}  {:>5}  heat",
+                "byte", "true", "pred", "nll", "ok"
             );
-            let show = trace.len().min(max_print);
-            for rec in trace.iter().take(show) {
-                let tch = char_from_cp(rec.true_cp);
-                let pch = char_from_cp(rec.pred_cp);
-                let ok = if rec.true_cp == rec.pred_cp {
-                    "✓"
-                } else {
-                    "·"
-                };
-                // Heat: 0 bits green-ish short bar, high nll long bar (max ~21).
-                let bar_n = ((rec.nll_bits / 21.0) * 12.0).round().clamp(0.0, 12.0) as usize;
+            for i in 0..shown {
+                let (t, p) = (sl.bytes[i], pred[i]);
+                let ok = if t == p && seen[i] == 8 { "✓" } else { "·" };
+                // Against 8 bits per byte, the blank tape's price.
+                let bar_n = ((nll[i] / 8.0) * 12.0).round().clamp(0.0, 12.0) as usize;
                 let bar: String = std::iter::repeat('█').take(bar_n).collect();
                 println!(
-                    "{:4}  {:6}  {:6}  {:7.3}  {:>5}  {}",
-                    rec.pos,
-                    escape_cp(tch),
-                    escape_cp(pch),
-                    rec.nll_bits,
+                    "{:6}  {:6}  {:6}  {:7.3}  {:>5}  {}",
+                    i,
+                    escape_byte(t),
+                    escape_byte(p),
+                    nll[i],
                     ok,
                     bar
                 );
             }
-            if trace.len() > show {
-                println!("… ({} more codepoints not printed)", trace.len() - show);
+            if n_bytes > shown {
+                println!("… ({} more bytes not printed)", n_bytes - shown);
             }
-            // Render passage with ASCII heat: surprise mapped to intensity in [0,9].
+
+            // Render the passage with ASCII heat: surprise mapped to [0,9].
+            // Per byte, so a multibyte character shows one digit per byte and
+            // the two strings stay aligned.
             println!();
-            println!("passage (digit = surprisal decile 0=easy .. 9=hard; char below):");
+            println!("passage (digit = surprisal decile 0=easy .. 9=hard; byte below):");
             let mut heat = String::new();
             let mut plain = String::new();
-            for rec in trace.iter().take(show) {
-                let d = ((rec.nll_bits / 21.0) * 9.0).round().clamp(0.0, 9.0) as u8;
+            for i in 0..shown {
+                let d = ((nll[i] / 8.0) * 9.0).round().clamp(0.0, 9.0) as u8;
                 heat.push(char::from(b'0' + d));
-                let ch = char_from_cp(rec.true_cp);
+                let ch = as_char(sl.bytes[i]);
                 if ch == '\n' {
                     plain.push('↵');
                 } else if ch.is_control() {
@@ -538,17 +577,24 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn char_from_cp(cp: u32) -> char {
-    char::from_u32(cp).unwrap_or('\u{FFFD}')
+/// First codepoint index whose byte offset is at or past `skip_bytes`.
+fn cp_at_or_past(corpus: &bitlearn::data::Corpus, skip_bytes: usize) -> usize {
+    match corpus.stream.cp_starts.binary_search(&skip_bytes) {
+        Ok(i) => i,
+        Err(i) => i.min(corpus.stream.n_cp()),
+    }
 }
 
-fn escape_cp(ch: char) -> String {
-    match ch {
-        ' ' => "␠".into(),
-        '\n' => "\\n".into(),
-        '\t' => "\\t".into(),
-        c if c.is_control() => format!("U+{:04X}", c as u32),
-        c => c.to_string(),
+/// One stream byte, rendered. Non-ASCII prints as hex: a byte is not a
+/// character, and pretending otherwise would render half of a multibyte
+/// sequence as mojibake in a column that is supposed to be exact.
+fn escape_byte(b: u8) -> String {
+    match b {
+        b' ' => "␠".into(),
+        b'\n' => "\\n".into(),
+        b'\t' => "\\t".into(),
+        c if c.is_ascii_graphic() => char::from(c).to_string(),
+        c => format!("{c:02X}"),
     }
 }
 

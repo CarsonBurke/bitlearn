@@ -43,21 +43,20 @@ pub const BLOCK_MAC_COST_OPTIMAL: usize = 64;
 /// @deprecated alias — use geometry-aware `block_mac_cost`; this is the optimal floor.
 pub const BLOCK_MAC_COST: usize = BLOCK_MAC_COST_OPTIMAL;
 
-/// Bits to represent a Unicode scalar value (0 ..= 0x10FFFF).
-pub const CP_BITS: usize = 21;
-
-/// Max learned patch size in codepoints for K_IN / K_OUT.
-pub const K_MAX: usize = 8;
-
-// ── Port layout (codepoint-aligned patches) ──────────────────────────
+// ── Port layout (raw bit stream) ─────────────────────────────────────
 //
 // C[0]              IP
 // C[1]              LEN   (soft length proposal at birth)
-// C[2]              K_IN  (soft → 1..=K_MAX context codepoints)
-// C[3]              K_OUT (soft → 1..=K_MAX predicted codepoints)
-// C[SENSOR_BASE ..) sensor patch: K_MAX * CP_BITS soft bits
-// C[MOTOR_BASE  ..) motor  patch: K_MAX * CP_BITS soft bits
+// C[2]              K_IN  (soft → sensor reach, 1..=SENSOR_BITS_MAX stream bits)
+// C[3]              K_OUT (soft → emission length, 1..=MOTOR_BITS_MAX stream bits)
+// C[SENSOR_BASE ..) sensor patch: one cell per stream bit of context
+// C[MOTOR_BASE  ..) motor  patch: one cell per emitted bit probability
 // C[BULK_START  ..) free bulk
+//
+// Nothing in this layout marks a symbol boundary. The stream is UTF-8 bytes
+// MSB-first and that is all the organism is told; where a character starts,
+// how far back to look, and how many bits to commit to at once are the
+// program's to discover.
 
 pub const IP_IDX: usize = 0;
 pub const LEN_IDX: usize = 1;
@@ -65,9 +64,16 @@ pub const K_IN_IDX: usize = 2;
 pub const K_OUT_IDX: usize = 3;
 
 pub const SENSOR_BASE: usize = 4;
-pub const SENSOR_CELLS: usize = K_MAX * CP_BITS; // 168
+/// 168 bits = 21 bytes of context, the widest reach a program can ask for.
+///
+/// Inherited from the old codepoint head (8 codepoints × 21 lanes) and kept
+/// deliberately: it fixes `BULK_START` at 340, so tape layouts, checkpoints and
+/// every measured `runs/` baseline stay directly comparable across the
+/// substrate change. As a *bit* reach it is also the right order — it spans two
+/// bytes of chain-rule context and eighteen more of history.
+pub const SENSOR_CELLS: usize = 168;
 pub const MOTOR_BASE: usize = SENSOR_BASE + SENSOR_CELLS; // 172
-pub const MOTOR_CELLS: usize = K_MAX * CP_BITS; // 168
+pub const MOTOR_CELLS: usize = 168;
 /// First free bulk cell after fixed ports + I/O patches.
 pub const BULK_START: usize = MOTOR_BASE + MOTOR_CELLS; // 340
 
@@ -79,20 +85,40 @@ pub const MOTOR_IDX: usize = MOTOR_BASE;
 /// Absolute hardware ceiling for open-ended genome length (GPU pad width).
 pub const ABSOLUTE_N_MAX: usize = 16_384;
 
-/// Decode soft cell → patch size in `1..=K_MAX`.
+/// Widest sensor context, in bits: the whole sensor patch.
+pub const SENSOR_BITS_MAX: usize = SENSOR_CELLS;
+/// Longest emission, in bits: the whole motor patch.
+pub const MOTOR_BITS_MAX: usize = MOTOR_CELLS;
+
+/// Decode soft cell → width in `1..=max`.
+///
+/// **Linear, deliberately.** A power-of-two ladder would hit 8 far more often
+/// and make byte alignment cheap to stumble into — which is exactly the
+/// structure the program is supposed to discover rather than be handed. Linear
+/// is the least committal mapping, and it still leaves a large first rung: a
+/// blank cell decodes near the middle of the range, which is not a multiple of
+/// 8, so a blank tape emits across byte phases and scores near the raw-bit
+/// marginal (~7.88 bpb). Landing on any 8-aligned width is worth ~1.8 bpb and
+/// costs one cell mutation.
 #[inline]
-pub fn decode_k(cell: f32) -> usize {
+pub fn decode_width(cell: f32, max: usize) -> usize {
+    debug_assert!(max >= 1);
     let c = cell.clamp(0.0, 1.0);
-    let bin = ((c * K_MAX as f32).floor() as usize).min(K_MAX.saturating_sub(1));
+    let bin = ((c * max as f32).floor() as usize).min(max.saturating_sub(1));
     bin + 1
 }
 
-/// Encode patch size `1..=K_MAX` → soft cell (bin center).
+/// Encode width `1..=max` → soft cell (bin center). Inverse of [`decode_width`].
 #[inline]
-pub fn encode_k(k: usize) -> f32 {
-    let k = k.clamp(1, K_MAX);
-    ((k - 1) as f32 + 0.5) / K_MAX as f32
+pub fn encode_width(w: usize, max: usize) -> f32 {
+    let w = w.clamp(1, max.max(1));
+    ((w - 1) as f32 + 0.5) / max.max(1) as f32
 }
+
+// Per-thread lexicase accumulator bound in the CUDA kernel (`MAX_CASES` in
+// `kernels/eval_agents.cu`). `build.rs` owns the number and emits it for both
+// languages, so the Rust bound and the device array cannot drift apart.
+include!(concat!(env!("OUT_DIR"), "/limits.rs"));
 
 /// Evaluation device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -115,6 +141,28 @@ impl Device {
     }
 }
 
+/// Which parent-selection scheme runs. Both are order-based; see
+/// [`crate::pop::select`] for why the old score softmax is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Selection {
+    /// Hard top-`select_frac` gate, exponential weights in rank units.
+    #[default]
+    Rank,
+    /// ε-lexicase over per-chunk case errors; no gate, no aggregate.
+    Lexicase,
+}
+
+impl Selection {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "rank" => Ok(Self::Rank),
+            "lexicase" | "lex" => Ok(Self::Lexicase),
+            other => Err(format!("unknown selection {other:?}; use rank|lexicase")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Preferred initial seed genome length (open-ended; not a fixed forever-N).
@@ -127,15 +175,24 @@ pub struct Config {
     pub pop: usize,
     /// Generations to run.
     pub gens: usize,
-    /// If > 0: fixed ops to attempt per prediction *step* (one codepoint patch).
-    /// If 0 (default): **auto** — evenly split remaining hard budget across
-    /// remaining prediction steps. No artificial per-step throttle.
-    pub ops_per_bit: usize,
+    /// If > 0: fixed ops to attempt per prediction *step* (one emission).
+    /// If 0 (default): **auto** — `hard_ops_budget / train_bits`, the allowance
+    /// at which a one-bit emitter exactly exhausts the budget over the window.
+    /// See [`crate::chem::ops_per_step`] for why the allowance is per step and
+    /// not a split of a per-life pot: it is the only thing in the objective that
+    /// prices emission length.
+    ///
+    /// Was `ops_per_bit`, which stopped being true when a step became the
+    /// program's own choice of 1..=168 stream bits. Deserialised checkpoints
+    /// written under the old name still load.
+    #[serde(alias = "ops_per_bit")]
+    pub ops_per_step: usize,
     /// Hard total ISA ops per prediction life.
     ///
     /// **Not a throughput knob — it is part of the semantics.** The IP persists
-    /// across steps, so under auto-split a looping body of `B` instructions runs
-    /// `hard_ops_budget / (n_preds · B)` times per step, and anything that is
+    /// across steps, so under the auto allowance a looping body of `B`
+    /// instructions runs `hard_ops_budget / (n_bits · B)` times per step, and
+    /// anything that is
     /// not idempotent under repetition means something different at a different
     /// budget: `examples/adaptive_organism.rs` scores 6.14 bpb at `4194304` and
     /// 14.87 at `128e6`, same genome, same data. It is also one of the three
@@ -145,7 +202,7 @@ pub struct Config {
     ///
     /// **Only ever enters the score as `mem_coeff·L·n_pred / hard_ops_budget`**,
     /// so this is not one knob but the ratio of three. `n_pred` is
-    /// [`Config::train_bits`] = `train_bytes · CP_BITS`, so length pressure is
+    /// [`Config::train_bits`] = `8 · train_bytes`, so length pressure is
     /// coupled just as tightly to `--train-bytes` as to `--hard-ops-budget`:
     /// halving the budget *or* doubling the window doubles it, silently, with
     /// `--mem-coeff` unchanged on the command line. Cutting the budget 30× is
@@ -204,18 +261,38 @@ pub struct Config {
     pub seed_frac: f64,
     /// Mutation-site count planted in mutating-replicator seeds.
     pub seed_mut_sites: usize,
-    /// V-MPO-style **hard gate**: only the top `select_frac` of the ranked
-    /// population may parent (default `0.25` = top quarter). Bottom ranks get
-    /// zero reproductive weight.
+    /// Which parent-selection scheme to run. Default [`Selection::Rank`].
+    pub selection: Selection,
+    /// **Hard gate** (rank scheme only): only the top `select_frac` of the
+    /// ranked population may parent (default `0.25` = top quarter). Bottom ranks
+    /// get zero reproductive weight.
     pub select_frac: f64,
-    /// Softmax temperature **inside** the gate, as a fraction of the gated
-    /// score range: `τ = select_temp · (s_max − s_min)`.
-    /// Small → peaky on the best gated agents; large → near-uniform on the gate.
-    /// Default `0.1` (peaky within the gate).
-    pub select_temp: f64,
+    /// Reproductive-weight decay length **in ranks**, as a fraction of the gate:
+    /// `w_r ∝ exp(−r / (select_rank_temp · pool))`.
+    ///
+    /// Scores enter only through their ordering, so the induced effective parent
+    /// count `≈ e · select_rank_temp · pool` is set here rather than being a
+    /// function of how converged the population is. Ties are the one exception
+    /// and they raise it toward `pool`, never below. The predecessor scaled τ by
+    /// the gated *score range* and collapsed `effective_n` from 507 to 2.9 within
+    /// 25 generations; see [`crate::pop::select`].
+    ///
+    /// `0` ⇒ argmax; `≥ 1` ⇒ effectively uniform on the gate. Default `0.1`.
+    pub select_rank_temp: f64,
+    /// How the train window is cut into lexicase cases. Default
+    /// [`CasePartition::Lane`].
+    pub lexicase_case_mode: crate::fitness::CasePartition,
+    /// Cases the train window is cut into for lexicase selection.
+    /// Ignored by the rank scheme; producing them costs one accumulator per
+    /// case in the eval loop. Default `16`.
+    pub lexicase_cases: usize,
+    /// Multiplier on lexicase's automatic per-case ε (the population's median
+    /// absolute deviation on that case). `1.0` is the published λ-ε-lexicase
+    /// default; `0.0` is strict lexicase, which on continuous errors selects on
+    /// noise. Default `1.0`.
+    pub lexicase_eps_scale: f64,
     /// Optional exact clones of the best (no replication). Default **0**:
-    /// with V-MPO gated softmax, freezing elites is redundant — the best
-    /// already dominate parent sampling. Keep only for ablations.
+    /// selection already prefers winners; free elites are a thick extra law.
     pub elite: usize,
     /// Train slice length in UTF-8 bytes (window ≈ this many bytes of codepoints).
     pub train_bytes: usize,
@@ -256,8 +333,11 @@ pub struct Config {
     ///
     /// Deliberately not the train `best_score`: the train window rotates, and
     /// its difficulty varies by far more than any real improvement, so a running
-    /// minimum over it tracks window luck. See the comment at the test in
-    /// `pop::evolve`.
+    /// minimum over it tracks window luck. Patience stays denominated in
+    /// generations; only the record updates on validation generations, so
+    /// `val_every = 5` with the default patience is 40 held-out readings.
+    /// Regression test: `tests/evolve_smoke.rs`,
+    /// `early_stop_keys_on_held_out_val_not_the_rotating_window`.
     pub early_stop_patience: usize,
     /// Minimum improvement in held-out val bpb to reset patience.
     pub early_stop_delta: f64,
@@ -277,7 +357,15 @@ impl Config {
     /// Rent acts only through `mem_coeff·L·n_pred / hard_ops_budget`, so this
     /// number is only meaningful next to a budget. Re-derive with
     /// `cargo run --release --example adaptive_organism` if you change either.
-    pub const DEFAULT_MEM_COEFF: f64 = 0.002;
+    ///
+    /// Raised from `0.002` by exactly `21/8` when I/O moved from the 21-lane
+    /// codepoint head to the raw bit stream. `n_pred` is the count of scored
+    /// soft-bits, which was `21·bytes` and is now `8·bytes`; leaving the
+    /// coefficient alone would have silently made every genome 2.625× cheaper
+    /// to grow. The *derived* quantity — rent in bpb per cell at the default
+    /// budget and window — is unchanged, which is the thing the derivation
+    /// above actually fixed.
+    pub const DEFAULT_MEM_COEFF: f64 = 0.00525;
 }
 
 impl Default for Config {
@@ -291,8 +379,8 @@ impl Default for Config {
             n_max: 16_384,
             pop: 10_000,
             gens: 100,
-            // 0 = auto-split hard_ops_budget across remaining prediction steps.
-            ops_per_bit: 0,
+            // 0 = auto: hard_ops_budget / train_bits units per step.
+            ops_per_step: 0,
             // The budget `DEFAULT_MEM_COEFF` and every documented run are
             // calibrated at. It used to be 128e6, which made the default config
             // internally inconsistent — rent 30× too steep for its own budget —
@@ -308,8 +396,12 @@ impl Default for Config {
             birth_length_p: 0.02,
             seed_frac: 0.5,
             seed_mut_sites: 6,
+            selection: Selection::Rank,
             select_frac: 0.25,
-            select_temp: 0.1,
+            select_rank_temp: 0.1,
+            lexicase_case_mode: crate::fitness::CasePartition::default(),
+            lexicase_cases: 16,
+            lexicase_eps_scale: 1.0,
             elite: 0,
             train_bytes: 4096,
             val_bytes: 16_384,
@@ -374,10 +466,29 @@ impl Config {
             ));
         }
         if !(0.0 < self.select_frac && self.select_frac <= 1.0) || !self.select_frac.is_finite() {
-            return Err("select_frac must be in (0, 1] (V-MPO hard gate fraction)".into());
+            return Err("select_frac must be in (0, 1] (hard gate fraction)".into());
         }
-        if self.select_temp < 0.0 || !self.select_temp.is_finite() {
-            return Err("select_temp must be finite and >= 0 (softmax τ / score range)".into());
+        if self.select_rank_temp < 0.0 || !self.select_rank_temp.is_finite() {
+            return Err(
+                "select_rank_temp must be finite and >= 0 (decay length / gate size)".into(),
+            );
+        }
+        // A lexicase run with zero cases has nothing to filter on and would
+        // silently degrade to uniform parent sampling.
+        if self.selection == Selection::Lexicase && self.lexicase_cases == 0 {
+            return Err("lexicase_cases must be > 0 under --selection lexicase".into());
+        }
+        // The CUDA kernel accumulates cases in a fixed per-thread array
+        // (`MAX_CASES` in kernels/eval_agents.cu). Exceeding it would corrupt a
+        // thread's local frame on device while the CPU path quietly agreed with
+        // itself, so it is a config error, not a backend difference.
+        if self.lexicase_cases > MAX_LEXICASE_CASES {
+            return Err(format!(
+                "lexicase_cases must be <= {MAX_LEXICASE_CASES} (CUDA per-thread accumulator)"
+            ));
+        }
+        if self.lexicase_eps_scale < 0.0 || !self.lexicase_eps_scale.is_finite() {
+            return Err("lexicase_eps_scale must be finite and >= 0".into());
         }
         if self.elite > self.pop {
             return Err("elite cannot exceed pop".into());
@@ -396,7 +507,7 @@ impl Config {
                 "efficiency_kappa must be finite and >= 0 (bpb per e-fold of compute)".into(),
             );
         }
-        // ops_per_bit == 0 means auto allocation; allowed.
+        // ops_per_step == 0 means auto allocation; allowed.
         if self.hard_ops_budget == 0 {
             return Err("hard_ops_budget must be > 0".into());
         }
@@ -460,12 +571,13 @@ impl Config {
         k.clamp(1, self.pop.max(1))
     }
 
-    /// Approximate train window size in soft-bits (codepoints × CP_BITS).
+    /// Train window size in stream bits — exactly `8 · train_bytes`, since the
+    /// thing predicted and the bpb denominator are now the same object.
     pub fn train_bits(&self) -> usize {
-        self.train_bytes.saturating_mul(CP_BITS)
+        self.train_bytes.saturating_mul(8)
     }
 
     pub fn val_bits(&self) -> usize {
-        self.val_bytes.saturating_mul(CP_BITS)
+        self.val_bytes.saturating_mul(8)
     }
 }

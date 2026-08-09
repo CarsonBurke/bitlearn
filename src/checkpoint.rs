@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::chem::{
     context_dependence, context_sensitivity, eval_genome_trace, ChemProfile, EvalStats,
 };
-use crate::data::CpSlice;
+use crate::data::BitSlice;
 
 /// How many validation snapshots to keep in the ring (also full history in jsonl).
 pub const VAL_HISTORY_KEEP: usize = 8;
@@ -58,7 +58,7 @@ pub struct ValSnapshot {
     /// Close to `val_bpb` (which pools all windows) by construction; a large gap
     /// means the windows differ, not that the preview is a different protocol.
     pub preview_bpb: f64,
-    /// Mean per-lane variance of the emitted motor probabilities across the
+    /// Mean per-slot variance of the emitted motor probabilities across the
     /// preview. `0.0` means the champion emits one fixed prediction forever —
     /// the `runs/full_cp5` collapse mode, not slow learning.
     #[serde(default)]
@@ -201,8 +201,8 @@ fn json_io(e: serde_json::Error) -> std::io::Error {
 /// Validation preview: one **full-length** val life, rendered truncated.
 ///
 /// The life must span a whole `window_bytes` window even though only the first
-/// `max_cps` characters are shown. `hard_ops_budget` is a per-life total split
-/// across the life's steps, so a 96-codepoint preview life would run at a
+/// `max_chars` characters are shown. `hard_ops_budget` is a per-life total split
+/// across the life's steps, so a 96-character preview life would run at a
 /// several-hundred-fold larger ops-per-step share than the organism was ever
 /// selected under — which is why `preview_bpb` used to bear no relation to
 /// `val_bpb`. Render a slice of the real life instead of living a slice.
@@ -212,7 +212,7 @@ pub struct ValPreview {
     pub stats: EvalStats,
     /// True characters in order.
     pub text: String,
-    /// Same-length heat digits (surprisal decile).
+    /// Same-length heat digits (surprisal decile, against 8 bits per byte).
     pub heat: String,
     pub chars: Vec<ValPreviewChar>,
     pub bpb: f64,
@@ -225,15 +225,15 @@ pub struct ValPreview {
 
 pub fn build_val_preview(
     genome: &[f32],
-    val: &CpSlice<'_>,
+    val: &BitSlice<'_>,
     window_bytes: usize,
     ops_per_step: usize,
     eps: f64,
     hard_ops_budget: usize,
-    max_cps: usize,
+    max_chars: usize,
 ) -> ValPreview {
     let mut windows = val.byte_windows(window_bytes);
-    let Some(first) = windows.next().filter(|w| w.n_cp > 0) else {
+    let Some(first) = windows.next().filter(|w| !w.is_empty()) else {
         return ValPreview {
             stats: EvalStats::default(),
             text: String::new(),
@@ -246,18 +246,52 @@ pub fn build_val_preview(
     };
     let (stats, trace) = eval_genome_trace(genome, &first, ops_per_step, eps, hard_ops_budget);
     let preview_bpb = stats.bpb();
+
+    // Fold the per-bit trace back into bytes. The organism's emission length is
+    // its own decision and need not divide 8, so records are grouped by their
+    // stream position rather than by step.
+    let n_bytes = first.n_bytes();
+    let mut nll_by_byte = vec![0.0f64; n_bytes];
+    let mut matched = vec![true; n_bytes];
+    for rec in &trace {
+        let i = rec.pos / 8;
+        if i >= n_bytes {
+            continue;
+        }
+        nll_by_byte[i] += rec.nll_bits;
+        // MAP decode of this bit against the truth. A byte "matches" only if
+        // every one of its eight bits did.
+        matched[i] &= u8::from(rec.p >= 0.5) == rec.true_bit;
+    }
+
+    // Windows cut on byte counts, so one may start mid-character; the lossy
+    // decode renders that as U+FFFD instead of dropping the prefix.
+    let text_src = String::from_utf8_lossy(first.bytes).into_owned();
     let mut text = String::new();
     let mut heat = String::new();
-    let mut chars = Vec::with_capacity(trace.len().min(max_cps));
-    for rec in trace.iter().take(max_cps) {
-        let ch = char::from_u32(rec.true_cp).unwrap_or('\u{FFFD}');
+    let mut chars = Vec::with_capacity(max_chars);
+    for (off, ch) in text_src.char_indices().take(max_chars) {
+        let len = ch.len_utf8();
+        // A replacement char stands in for bytes that are not a character at
+        // all, so its span in the source may differ from `len_utf8`; clamping
+        // keeps the accounting inside the window either way.
+        let end = (off + len).min(n_bytes);
+        let nll: f64 = nll_by_byte[off.min(n_bytes)..end].iter().sum();
+        let hit = matched[off.min(n_bytes)..end].iter().all(|&m| m);
         let disp = match ch {
             '\n' => "↵".to_string(),
             '\t' => "\\t".to_string(),
             c if c.is_control() => format!("U+{:04X}", c as u32),
             c => c.to_string(),
         };
-        let h = ((rec.nll_bits / 21.0) * 9.0).round().clamp(0.0, 9.0) as u8;
+        // Scaled against 8 bits per byte — the blank tape's price, and the top
+        // of the range anything not actively wrong can reach.
+        let per_byte = if end > off {
+            nll / (end - off) as f64
+        } else {
+            0.0
+        };
+        let h = ((per_byte / 8.0) * 9.0).round().clamp(0.0, 9.0) as u8;
         heat.push(char::from(b'0' + h));
         if ch == '\n' {
             text.push('↵');
@@ -268,14 +302,14 @@ pub fn build_val_preview(
         }
         chars.push(ValPreviewChar {
             ch: disp,
-            nll: rec.nll_bits,
+            nll,
             heat: h,
-            match_map: rec.true_cp == rec.pred_cp,
+            match_map: hit,
         });
     }
     // Second, disjoint window of the same val stream: if the champion emits the
     // identical sequence on both, its output does not depend on its input.
-    let dependence = windows.next().filter(|w| w.n_cp > 0).map(|other| {
+    let dependence = windows.next().filter(|w| !w.is_empty()).map(|other| {
         context_dependence(genome, &first, &other, ops_per_step, eps, hard_ops_budget)
     });
 

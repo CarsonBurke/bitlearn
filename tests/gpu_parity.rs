@@ -1,15 +1,61 @@
 //! CPU vs CUDA score parity (skipped softly if CUDA unavailable).
 
 use bitlearn::chem::isa::{encode_addr_at, encode_ip, encode_opcode, Opcode};
-use bitlearn::chem::{block_mac_cost, Machine};
+use bitlearn::chem::{binary_nll_bits, block_mac_cost, Machine};
 use bitlearn::config::{
-    encode_k, Config, Device, BULK_START, CP_BITS, IP_IDX, K_IN_IDX, K_OUT_IDX, K_TILE, MOTOR_BASE,
-    SENSOR_BASE,
+    encode_width, Config, Device, BULK_START, IP_IDX, K_IN_IDX, K_OUT_IDX, K_TILE, MOTOR_BASE,
+    MOTOR_BITS_MAX, SENSOR_BASE, SENSOR_BITS_MAX,
 };
-use bitlearn::data::CpStream;
-use bitlearn::eval::{evaluate_pop, evaluate_pop_cpu};
+use bitlearn::data::{BitSlice, ByteStream};
+use bitlearn::eval::{evaluate_pop, evaluate_pop_cases, evaluate_pop_cpu};
+use bitlearn::fitness::CasePartition;
 use bitlearn::genome::init_population;
 use bitlearn::rng::stream_rng;
+
+/// Lanes the hand-built fixtures wire up: one byte's worth of stream bits.
+///
+/// The substrate emits raw bits and the emission length is the program's own
+/// choice, so a fixture has to *pick* one. Eight is the width at which a step
+/// covers exactly one byte, which keeps the arithmetic checkable by hand — but
+/// nothing in the chemistry privileges it, and the fuzz fixtures below sweep
+/// widths that are not byte-aligned precisely because nothing does.
+const LANES: usize = 8;
+
+/// Is there a GPU here at all? Cheap pre-check so a CPU-only machine skips
+/// before doing any work.
+#[must_use]
+fn gpu_or_skip(what: &str) -> bool {
+    if bitlearn::eval::cuda_available() {
+        return true;
+    }
+    eprintln!("skip {what}: no CUDA device on this machine");
+    false
+}
+
+/// Unwrap a device result, skipping only when the GPU is *unavailable* rather
+/// than wrong.
+///
+/// `Device::Cuda` no longer falls back to CPU (see `eval::evaluate_pop_cases`),
+/// which is what makes these tests mean anything: under the old fallback a
+/// missing device, an OOM, a PTX arch mismatch or a launch error all produced a
+/// CPU result that the test then compared against another CPU result and passed
+/// green — silently testing nothing exactly when the GPU path was broken.
+///
+/// So the default here is `panic!`. The one carve-out is
+/// `CUDA_ERROR_OUT_OF_MEMORY`: this repo runs its GPU work through `mlq`, and a
+/// queued evolve holding the card makes every allocation here fail for reasons
+/// that say nothing about correctness. That is "come back later", not "the
+/// kernel is wrong", and it is the only error treated that way.
+fn gpu_ok<T>(what: &str, r: anyhow::Result<T>) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e) if format!("{e:#}").contains("CUDA_ERROR_OUT_OF_MEMORY") => {
+            eprintln!("skip {what}: GPU is busy ({e:#})");
+            None
+        }
+        Err(e) => panic!("{what}: CUDA failed on a present device: {e:#}"),
+    }
+}
 
 fn cfg_dev(device: Device) -> Config {
     Config {
@@ -21,7 +67,7 @@ fn cfg_dev(device: Device) -> Config {
         n_min: 1024,
         n_max: 2048,
         hard_ops_budget: 1_000_000,
-        ops_per_bit: 0,
+        ops_per_step: 0,
         device,
         parallel: false,
         analytics_every: 0,
@@ -29,22 +75,36 @@ fn cfg_dev(device: Device) -> Config {
     }
 }
 
+/// The bpb a motor whose every scored lane sits at `p` would earn on `w`.
+///
+/// The hand-built fixtures below drive all their lanes to one known value, so
+/// this is the exact score they must produce — a stronger statement than "not
+/// the value an untouched p=0.5 motor would leave", and it catches a backend
+/// that reaches the score with the *wrong* arithmetic as well as one that does
+/// not reach it at all.
+fn uniform_lane_bpb(w: &BitSlice<'_>, p: f64) -> f64 {
+    let nll: f64 = (0..w.n_bits()).map(|i| binary_nll_bits(w.bit(i), p)).sum();
+    nll / w.n_bytes() as f64
+}
+
 #[test]
 fn cuda_matches_cpu_on_small_batch() {
+    if !gpu_or_skip("cuda_matches_cpu_on_small_batch") {
+        return;
+    }
     let mut rng = stream_rng(7, 0);
     let genomes = init_population(&mut rng, 16, 512, 0.7, 4);
-    let stream = CpStream::from_str(&"The quick brown fox jumps. ".repeat(8));
+    let stream = ByteStream::from_str(&"The quick brown fox jumps. ".repeat(8));
     let sl = stream.slice(0, stream.n_cp());
     let cpu_cfg = cfg_dev(Device::Cpu);
     let gpu_cfg = cfg_dev(Device::Cuda);
 
     let cpu = evaluate_pop_cpu(&genomes, &sl, &cpu_cfg);
-    let gpu = match evaluate_pop(&genomes, &sl, &gpu_cfg) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("skip cuda parity: {e}");
-            return;
-        }
+    let Some(gpu) = gpu_ok(
+        "cuda_matches_cpu_on_small_batch",
+        evaluate_pop(&genomes, &sl, &gpu_cfg),
+    ) else {
+        return;
     };
 
     assert_eq!(cpu.len(), gpu.len());
@@ -59,6 +119,7 @@ fn cuda_matches_cpu_on_small_batch() {
             g.bpb
         );
         assert_eq!(c.ops_executed, g.ops_executed, "agent {i} ops mismatch");
+        assert_eq!(c.ops_granted, g.ops_granted, "agent {i} granted mismatch");
         assert_eq!(c.n_pred, g.n_pred, "agent {i} n_pred mismatch");
     }
     eprintln!("cuda parity max_abs_bpb_diff={max_abs:.6e}");
@@ -69,7 +130,7 @@ fn cuda_matches_cpu_on_small_batch() {
 fn auto_device_returns_finite() {
     let mut rng = stream_rng(1, 1);
     let genomes = init_population(&mut rng, 8, 512, 0.5, 3);
-    let stream = CpStream::from_str("hello world!!!!");
+    let stream = ByteStream::from_str("hello world!!!!");
     let sl = stream.slice(0, stream.n_cp());
     let cfg = cfg_dev(Device::Auto);
     let scores = evaluate_pop(&genomes, &sl, &cfg).unwrap();
@@ -81,11 +142,14 @@ fn auto_device_returns_finite() {
 /// Deterministic BLOCK_MAC: CPU vs CUDA with efficiency-weighted cost.
 #[test]
 fn block_mac_cpu_cuda_tile_parity() {
+    if !gpu_or_skip("block_mac_cpu_cuda_tile_parity") {
+        return;
+    }
     let k = K_TILE;
     let tile = k * k;
     // The MAC must write **into the motor patch**, otherwise `bpb` is identical
     // no matter what the GPU computes and this test only ever covered
-    // `block_mac_cost`. Scored motor lanes are MOTOR_BASE..MOTOR_BASE+CP_BITS,
+    // `block_mac_cost`. Scored motor lanes are MOTOR_BASE..MOTOR_BASE+LANES,
     // which sit inside this tile, so any tile-arithmetic divergence moves bpb.
     let c_base = MOTOR_BASE;
     let a_base = ((c_base + tile + k - 1) / k) * k;
@@ -98,8 +162,8 @@ fn block_mac_cpu_cuda_tile_parity() {
     assert!(c_base + tile <= a_base && a_base + tile <= b_base);
 
     let mut g = vec![0.0f32; n];
-    g[K_IN_IDX] = encode_k(1);
-    g[K_OUT_IDX] = encode_k(1);
+    g[K_IN_IDX] = encode_width(1, SENSOR_BITS_MAX);
+    g[K_OUT_IDX] = encode_width(LANES, MOTOR_BITS_MAX);
     // Centered MAC: a'=+1, b'=−0.5 → dot = −k/2 → ΔC = −0.5. Start C high enough
     // that the result lands strictly inside [0,1], so the clamp cannot mask a
     // CPU/GPU arithmetic divergence.
@@ -129,9 +193,15 @@ fn block_mac_cpu_cuda_tile_parity() {
         );
     }
 
-    let stream = CpStream::from_str("ab");
+    // One byte, one step: the whole life is a single emission, so the MAC's
+    // share is the whole budget and every scored lane reads the tile result.
+    // (Split across two steps the first would score the *pre-MAC* motor, and
+    // the expected bpb would stop being a single clean number.)
+    let stream = ByteStream::from_str("a");
     let sl = stream.slice(0, stream.n_cp());
-    let budget = cost + 32;
+    // The allowance is `hard_ops_budget / n_bits` per step, so the budget has to
+    // be scaled by the window's bit count for one step to afford the tile op.
+    let budget = (cost + 32) * sl.n_bits();
     let mut cfg_cpu = cfg_dev(Device::Cpu);
     cfg_cpu.hard_ops_budget = budget;
     cfg_cpu.n_init = n;
@@ -145,20 +215,21 @@ fn block_mac_cpu_cuda_tile_parity() {
 
     let genomes = vec![g];
     let cpu = evaluate_pop_cpu(&genomes, &sl, &cfg_cpu);
-    let gpu = match evaluate_pop(&genomes, &sl, &cfg_gpu) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("skip block_mac cuda parity: {e}");
-            return;
-        }
+    let Some(gpu) = gpu_ok(
+        "block_mac_cpu_cuda_tile_parity",
+        evaluate_pop(&genomes, &sl, &cfg_gpu),
+    ) else {
+        return;
     };
     assert_eq!(cpu[0].ops_executed, gpu[0].ops_executed);
-    // Guard that bpb is actually a function of the tile result: all 21 scored
-    // lanes end at 0.4, so bpb must be the corresponding BNLL, not the p=0.5
-    // value a no-op MAC would leave behind.
+    // Guard that bpb is actually a function of the tile result: all LANES
+    // scored lanes end at 0.4, so bpb must be exactly that BNLL — not the 8.0
+    // a no-op MAC would leave behind on an untouched p=0.5 motor.
+    let want = uniform_lane_bpb(&sl, 0.4);
     assert!(
-        cpu[0].bpb.is_finite() && (cpu[0].bpb - 21.0).abs() > 0.5,
-        "bpb={} looks like an untouched p=0.5 motor — the MAC is not reaching the score",
+        (cpu[0].bpb - want).abs() < 1e-4,
+        "bpb={} but every scored lane ends at 0.4, which is {want} — the MAC is \
+         not reaching the score",
         cpu[0].bpb
     );
     assert!(
@@ -210,18 +281,20 @@ fn lerp_cpu_cuda_parity() {
 
 fn blend_parity(op: Opcode) -> Option<f64> {
     let prog = BULK_START;
-    let jmp_at = prog + CP_BITS * 4;
+    let jmp_at = prog + LANES * 4;
     let w_base = jmp_at + 4;
-    let n = w_base + CP_BITS;
+    let n = w_base + LANES;
 
     let mut g = vec![0.5f32; n];
-    g[K_IN_IDX] = encode_k(1);
-    g[K_OUT_IDX] = encode_k(1);
+    // Sensor reach equal to the emission, so lane `b` of the patch holds a real
+    // stream bit on every step past the first.
+    g[K_IN_IDX] = encode_width(LANES, SENSOR_BITS_MAX);
+    g[K_OUT_IDX] = encode_width(LANES, MOTOR_BITS_MAX);
     g[IP_IDX] = encode_ip(prog);
-    for b in 0..CP_BITS {
+    for b in 0..LANES {
         // Distinct interior weights and starting probabilities: no clamp can
         // mask a divergence, and no two lanes share a value.
-        g[w_base + b] = (b as f32 + 1.0) / (CP_BITS as f32 + 1.0);
+        g[w_base + b] = (b as f32 + 1.0) / (LANES as f32 + 1.0);
         g[MOTOR_BASE + b] = 0.3 + 0.02 * b as f32;
         // Not 0.5: the complement of 0.5 is 0.5, so a blank source would make
         // the machine-level check below identical for the two opcodes.
@@ -240,9 +313,9 @@ fn blend_parity(op: Opcode) -> Option<f64> {
     // Machine-level check first. `Machine::from_genome` loads the tape verbatim
     // (the sensor patch is only cleared on the eval path), so each lane must
     // land on `d + (0.5 − d)·w`.
-    let mut m = Machine::from_genome(&g, CP_BITS);
-    assert_eq!(m.run_ops(CP_BITS), CP_BITS);
-    for b in 0..CP_BITS {
+    let mut m = Machine::from_genome(&g, LANES);
+    assert_eq!(m.run_ops(LANES), LANES);
+    for b in 0..LANES {
         let d = 0.3 + 0.02 * b as f32;
         let s = 0.1 + 0.03 * b as f32;
         let src = if op == Opcode::Lerp { s } else { 1.0 - s };
@@ -254,7 +327,7 @@ fn blend_parity(op: Opcode) -> Option<f64> {
         );
     }
 
-    let stream = CpStream::from_str("abcabcabcabcabcd");
+    let stream = ByteStream::from_str("abcabcabcabcabcd");
     let sl = stream.slice(0, stream.n_cp());
     let budget = 4096;
     let mut cfg_cpu = cfg_dev(Device::Cpu);
@@ -268,15 +341,15 @@ fn blend_parity(op: Opcode) -> Option<f64> {
 
     let genomes = vec![g];
     let cpu = evaluate_pop_cpu(&genomes, &sl, &cfg_cpu);
-    let gpu = match evaluate_pop(&genomes, &sl, &cfg_gpu) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("skip {op:?} cuda parity: {e}");
-            return None;
-        }
-    };
+    if !gpu_or_skip("lerp_cpu_cuda_parity") {
+        return None;
+    }
+    let gpu = gpu_ok(
+        "lerp_cpu_cuda_parity",
+        evaluate_pop(&genomes, &sl, &cfg_gpu),
+    )?;
     assert!(
-        cpu[0].bpb.is_finite() && (cpu[0].bpb - 21.0).abs() > 0.5,
+        cpu[0].bpb.is_finite() && (cpu[0].bpb - 8.0).abs() > 0.5,
         "{op:?}: bpb={} looks like an untouched p=0.5 motor — the blend is not reaching the score",
         cpu[0].bpb
     );
@@ -300,17 +373,20 @@ fn blend_parity(op: Opcode) -> Option<f64> {
 /// motor and the bpb separates by whole bits rather than by an epsilon.
 #[test]
 fn halt_cpu_cuda_parity() {
+    if !gpu_or_skip("halt_cpu_cuda_parity") {
+        return;
+    }
     let prog = BULK_START;
-    let halt_at = prog + CP_BITS * 4;
+    let halt_at = prog + LANES * 4;
     let konst = halt_at + 4;
     let n = konst + 4;
 
     let mut g = vec![0.5f32; n];
-    g[K_IN_IDX] = encode_k(1);
-    g[K_OUT_IDX] = encode_k(1);
+    g[K_IN_IDX] = encode_width(1, SENSOR_BITS_MAX);
+    g[K_OUT_IDX] = encode_width(LANES, MOTOR_BITS_MAX);
     g[IP_IDX] = encode_ip(prog);
     g[konst] = 0.03;
-    for b in 0..CP_BITS {
+    for b in 0..LANES {
         g[MOTOR_BASE + b] = 0.2 + 0.01 * b as f32;
         let at = prog + b * 4;
         g[at] = encode_opcode(Opcode::SatAdd);
@@ -323,7 +399,7 @@ fn halt_cpu_cuda_parity() {
     g[halt_at + 2] = encode_addr_at(prog, halt_at);
     g[halt_at + 3] = encode_addr_at(0, halt_at);
 
-    let stream = CpStream::from_str("abcabcabcabcabcd");
+    let stream = ByteStream::from_str("abcabcabcabcabcd");
     let sl = stream.slice(0, stream.n_cp());
     // Far more budget than the body needs: a backend that ignores HALT will
     // spend all of it and saturate every lane.
@@ -339,17 +415,19 @@ fn halt_cpu_cuda_parity() {
 
     let genomes = vec![g];
     let cpu = evaluate_pop_cpu(&genomes, &sl, &cfg_cpu);
-    let gpu = match evaluate_pop(&genomes, &sl, &cfg_gpu) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("skip halt cuda parity: {e}");
-            return;
-        }
+    let Some(gpu) = gpu_ok(
+        "halt_cpu_cuda_parity",
+        evaluate_pop(&genomes, &sl, &cfg_gpu),
+    ) else {
+        return;
     };
-    let per_step = CP_BITS + 1;
+    // One instruction per lane plus the HALT, once per emission; the emission
+    // is LANES bits wide, so the life is `n_bits / LANES` steps long.
+    let per_step = LANES + 1;
+    let n_steps = sl.n_bits().div_ceil(LANES);
     assert_eq!(
         cpu[0].ops_executed,
-        per_step * sl.n_cp,
+        per_step * n_steps,
         "CPU spent {} units, not {per_step}/step — HALT did not stop the share",
         cpu[0].ops_executed
     );
@@ -363,6 +441,26 @@ fn halt_cpu_cuda_parity() {
     );
 }
 
+/// Drive `m` over `probe` exactly the way `chem::profile_dynamic` does.
+///
+/// The profiler carries a duplicate interpreter, so the only way to know the
+/// two agree is to run them on the same schedule — including the *soft* widths,
+/// which are re-read every step and so can move mid-life if the program writes
+/// its own port cells.
+fn drive_like_the_profiler(m: &mut Machine, probe: &BitSlice<'_>) {
+    let n_bits = probe.n_bits();
+    let share = bitlearn::chem::ops_per_step(0, bitlearn::chem::profile::CHEM_PROBE_BUDGET, n_bits);
+    let mut pos = 0usize;
+    while pos < n_bits && m.ops_left > 0 {
+        let s_bits = m.sensor_bits();
+        let m_bits = m.emit_bits();
+        let remaining = n_bits - pos;
+        m.inject_sensor_bits(probe, pos, s_bits);
+        m.run_ops(share.min(m.ops_left));
+        pos += m_bits.min(remaining);
+    }
+}
+
 /// Three interpreters now implement `Halt`: `Machine::run_ops`, the profiler's
 /// duplicate in `chem/profile.rs`, and the CUDA kernel. A divergence in any of
 /// them means train and val disagree about how many times a body ran, so this
@@ -370,7 +468,11 @@ fn halt_cpu_cuda_parity() {
 /// tape alone would reach bin 10 too rarely to be evidence.
 #[test]
 fn halt_rich_fuzz_agrees_across_all_three_interpreters() {
+    if !gpu_or_skip("halt_rich_fuzz") {
+        return;
+    }
     use bitlearn::chem::isa::{decode_bin, INSN_STRIDE};
+    use bitlearn::chem::profile::CHEM_PROBE_BYTES;
     use rand::{Rng, SeedableRng};
 
     let (n, pop) = (512usize, 128usize);
@@ -379,8 +481,11 @@ fn halt_rich_fuzz_agrees_across_all_three_interpreters() {
         .map(|_| {
             let mut g: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0f32..1.0)).collect();
             g[IP_IDX] = encode_ip(BULK_START);
-            g[K_IN_IDX] = encode_k(rng.gen_range(1..=4));
-            g[K_OUT_IDX] = encode_k(rng.gen_range(1..=3));
+            // Widths that are mostly *not* byte-aligned: the emission length is
+            // the program's own choice now, and the ragged tail of the last
+            // step is where an off-by-one between backends would hide.
+            g[K_IN_IDX] = encode_width(rng.gen_range(1..=40), SENSOR_BITS_MAX);
+            g[K_OUT_IDX] = encode_width(rng.gen_range(1..=24), MOTOR_BITS_MAX);
             let mut i = BULK_START;
             while i + INSN_STRIDE <= n {
                 if rng.gen_bool(0.25) {
@@ -405,26 +510,17 @@ fn halt_rich_fuzz_agrees_across_all_three_interpreters() {
         .sum();
     assert!(halts > 1000, "fixture is not Halt-rich: {halts} words");
 
-    let stream = CpStream::from_str(
+    let stream = ByteStream::from_str(
         "the quick brown fox jumps over the lazy dog 0123456789 \u{e9}\u{1f600} more text here",
     );
     let sl = stream.slice(0, stream.n_cp());
 
     // (1) profiler's duplicate interpreter vs `Machine::run_ops`, same schedule.
-    let probe = sl.window(0, sl.n_cp.min(32));
+    let probe = sl.sub(0, CHEM_PROBE_BYTES);
     for (i, g) in genomes.iter().enumerate() {
         let prof = bitlearn::chem::profile_dynamic(g, &probe);
         let mut m = Machine::from_genome(g, bitlearn::chem::CHEM_PROBE_BUDGET);
-        let mut pos = 0usize;
-        while pos < probe.n_cp && m.ops_left > 0 {
-            let (k_in, k_out) = (m.k_in(), m.k_out());
-            let remaining = probe.n_cp - pos;
-            m.inject_sensor_patch(&probe, pos, k_in);
-            let share =
-                bitlearn::chem::ops_this_step(0, m.ops_left, remaining.div_ceil(k_out).max(1));
-            m.run_ops(share);
-            pos += k_out.min(remaining).max(1);
-        }
+        drive_like_the_profiler(&mut m, &probe);
         let profiled: u64 = prof.dynamic_cost.iter().sum();
         assert_eq!(
             profiled, m.ops_done as u64,
@@ -438,7 +534,7 @@ fn halt_rich_fuzz_agrees_across_all_three_interpreters() {
         n_min: n,
         n_max: n,
         hard_ops_budget: 65_536,
-        ops_per_bit: 0,
+        ops_per_step: 0,
         parallel: false,
         analytics_every: 0,
         ..Config::default()
@@ -446,16 +542,14 @@ fn halt_rich_fuzz_agrees_across_all_three_interpreters() {
     cfg.device = Device::Cpu;
     let cpu = evaluate_pop_cpu(&genomes, &sl, &cfg);
     cfg.device = Device::Cuda;
-    let gpu = match evaluate_pop(&genomes, &sl, &cfg) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("skip halt fuzz cuda half: {e}");
-            return;
-        }
+    let Some(gpu) = gpu_ok("halt_rich_fuzz", evaluate_pop(&genomes, &sl, &cfg)) else {
+        return;
     };
     let mut max_abs = 0.0f64;
     for (i, (c, g)) in cpu.iter().zip(gpu.iter()).enumerate() {
         assert_eq!(c.ops_executed, g.ops_executed, "agent {i} ops mismatch");
+        assert_eq!(c.ops_granted, g.ops_granted, "agent {i} granted mismatch");
+        assert_eq!(c.n_pred, g.n_pred, "agent {i} n_pred mismatch");
         let d = (c.bpb - g.bpb).abs();
         if d.is_finite() {
             max_abs = max_abs.max(d);
@@ -482,7 +576,11 @@ fn halt_rich_fuzz_agrees_across_all_three_interpreters() {
 /// whose destination is `IP_IDX`.
 #[test]
 fn computed_jumps_and_dangling_operands_agree_across_all_three_interpreters() {
+    if !gpu_or_skip("computed_jumps") {
+        return;
+    }
     use bitlearn::chem::isa::{decode_addr, INSN_STRIDE};
+    use bitlearn::chem::profile::CHEM_PROBE_BYTES;
     use rand::{Rng, SeedableRng};
 
     use bitlearn::chem::isa::{ADDR_ABS_WINDOW, ADDR_FINE_REACH, ADDR_MAX_REACH, ADDR_UNITS};
@@ -494,8 +592,8 @@ fn computed_jumps_and_dangling_operands_agree_across_all_three_interpreters() {
     for _ in 0..pop {
         let mut g: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0f32..1.0)).collect();
         g[IP_IDX] = encode_ip(BULK_START);
-        g[K_IN_IDX] = encode_k(rng.gen_range(1..=4));
-        g[K_OUT_IDX] = encode_k(rng.gen_range(1..=3));
+        g[K_IN_IDX] = encode_width(rng.gen_range(1..=40), SENSOR_BITS_MAX);
+        g[K_OUT_IDX] = encode_width(rng.gen_range(1..=24), MOTOR_BITS_MAX);
         let mut i = BULK_START;
         while i + INSN_STRIDE <= n {
             if rng.gen_bool(0.125) {
@@ -559,26 +657,17 @@ fn computed_jumps_and_dangling_operands_agree_across_all_three_interpreters() {
     );
     eprintln!("dangling fixture: {planted_jumps} planted jumps, {planted_dangles} planted dangles, {dangling} dangling words");
 
-    let stream = CpStream::from_str(
+    let stream = ByteStream::from_str(
         "the quick brown fox jumps over the lazy dog 0123456789 \u{e9}\u{1f600} more text here",
     );
     let sl = stream.slice(0, stream.n_cp());
 
     // (1) profiler's duplicate interpreter vs `Machine::run_ops`.
-    let probe = sl.window(0, sl.n_cp.min(32));
+    let probe = sl.sub(0, CHEM_PROBE_BYTES);
     for (i, g) in genomes.iter().enumerate() {
         let prof = bitlearn::chem::profile_dynamic(g, &probe);
         let mut m = Machine::from_genome(g, bitlearn::chem::CHEM_PROBE_BUDGET);
-        let mut pos = 0usize;
-        while pos < probe.n_cp && m.ops_left > 0 {
-            let (k_in, k_out) = (m.k_in(), m.k_out());
-            let remaining = probe.n_cp - pos;
-            m.inject_sensor_patch(&probe, pos, k_in);
-            let share =
-                bitlearn::chem::ops_this_step(0, m.ops_left, remaining.div_ceil(k_out).max(1));
-            m.run_ops(share);
-            pos += k_out.min(remaining).max(1);
-        }
+        drive_like_the_profiler(&mut m, &probe);
         let profiled: u64 = prof.dynamic_cost.iter().sum();
         assert_eq!(
             profiled, m.ops_done as u64,
@@ -596,7 +685,7 @@ fn computed_jumps_and_dangling_operands_agree_across_all_three_interpreters() {
         n_min: n,
         n_max: n,
         hard_ops_budget: 65_536,
-        ops_per_bit: 0,
+        ops_per_step: 0,
         parallel: false,
         analytics_every: 0,
         ..Config::default()
@@ -604,16 +693,14 @@ fn computed_jumps_and_dangling_operands_agree_across_all_three_interpreters() {
     cfg.device = Device::Cpu;
     let cpu = evaluate_pop_cpu(&genomes, &sl, &cfg);
     cfg.device = Device::Cuda;
-    let gpu = match evaluate_pop(&genomes, &sl, &cfg) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("skip computed-jump cuda half: {e}");
-            return;
-        }
+    let Some(gpu) = gpu_ok("computed_jumps", evaluate_pop(&genomes, &sl, &cfg)) else {
+        return;
     };
     let mut max_abs = 0.0f64;
     for (i, (c, g)) in cpu.iter().zip(gpu.iter()).enumerate() {
         assert_eq!(c.ops_executed, g.ops_executed, "agent {i} ops mismatch");
+        assert_eq!(c.ops_granted, g.ops_granted, "agent {i} granted mismatch");
+        assert_eq!(c.n_pred, g.n_pred, "agent {i} n_pred mismatch");
         let d = (c.bpb - g.bpb).abs();
         if d.is_finite() {
             max_abs = max_abs.max(d);
@@ -626,4 +713,94 @@ fn computed_jumps_and_dangling_operands_agree_across_all_three_interpreters() {
         );
     }
     eprintln!("computed-jump fuzz: {dangling} dangling words, max_abs_bpb_diff={max_abs:.3e}");
+}
+
+/// Per-case NLL is a second scoring output, on a second code path in both
+/// backends (a register accumulator with a flush-on-change in the kernel, an
+/// indexed array on the CPU). Parity on the aggregate `bpb` does not imply
+/// parity on the split, so check the split directly — and check that it sums
+/// back to the aggregate, which is the invariant that makes a case error
+/// comparable to a `bpb`.
+#[test]
+fn per_case_nll_agrees_across_backends_and_sums_to_bpb() {
+    if !gpu_or_skip("per_case_nll") {
+        return;
+    }
+    let mut rng = stream_rng(11, 0);
+    // Wide and mutated enough that the population spans halters, jumpers and
+    // dangling operands rather than one behaviour.
+    let genomes = init_population(&mut rng, 64, 1024, 0.6, 5);
+    let stream = ByteStream::from_str(&"Fjords vex quick waltz nymph! ".repeat(20));
+    let sl = stream.slice(0, stream.n_cp()).sub(0, 512);
+    let n_cases = 16usize;
+
+    // Both partitions: the lane mode is not monotone in position — a running
+    // accumulator flushed on case change would silently mis-bin it — and the
+    // contiguous
+    // mode is the one whose boundary arithmetic can drift between backends.
+    for mode in [CasePartition::Lane, CasePartition::Contiguous] {
+        check_case_parity(&genomes, &sl, n_cases, mode);
+    }
+}
+
+fn check_case_parity(genomes: &[Vec<f32>], sl: &BitSlice<'_>, n_cases: usize, mode: CasePartition) {
+    let cpu = evaluate_pop_cases(genomes, sl, &cfg_dev(Device::Cpu), n_cases, mode).unwrap();
+    let Some(gpu) = gpu_ok(
+        "per_case_nll",
+        evaluate_pop_cases(genomes, sl, &cfg_dev(Device::Cuda), n_cases, mode),
+    ) else {
+        return;
+    };
+
+    let pop = genomes.len();
+    assert_eq!(cpu.cases.n_cases, n_cases);
+    assert_eq!(cpu.cases.err.len(), n_cases * pop);
+    assert_eq!(gpu.cases.err.len(), n_cases * pop);
+
+    let mut max_abs = 0.0f64;
+    let mut n_empty = 0usize;
+    for a in 0..pop {
+        // Recover total NLL bits from the per-case errors and check it against
+        // the scalar bpb the same backend reported.
+        let mut nll = 0.0f64;
+        for c in 0..n_cases {
+            let (x, y) = (cpu.cases.err[c * pop + a], gpu.cases.err[c * pop + a]);
+            assert_eq!(
+                x.is_finite(),
+                y.is_finite(),
+                "agent {a} case {c}: cpu={x} gpu={y}"
+            );
+            if !x.is_finite() {
+                n_empty += 1;
+                continue;
+            }
+            let d = (x - y).abs();
+            max_abs = max_abs.max(d);
+            assert!(d < 1e-6, "agent {a} case {c}: cpu={x} gpu={y}");
+
+            let scored = bitlearn::fitness::case_bit_count(
+                c,
+                n_cases,
+                sl.n_bits(),
+                cpu.scores[a].n_pred,
+                mode,
+            );
+            let rent = cpu.scores[a].score - cpu.scores[a].bpb;
+            nll += (x - rent) * scored as f64 / 8.0;
+        }
+        let bpb = cpu.scores[a].bpb;
+        if bpb.is_finite() && cpu.scores[a].n_pred >= 8 {
+            let recovered = nll / (cpu.scores[a].n_pred / 8) as f64;
+            assert!(
+                (recovered - bpb).abs() < 1e-6,
+                "agent {a}: cases sum to {recovered}, bpb is {bpb}"
+            );
+        }
+    }
+    eprintln!("case parity {mode:?}: max_abs={max_abs:.3e}, {n_empty} empty case slots");
+    // Halting freezes the machine but does not stop scoring, so every organism
+    // codes the whole window and every case is populated. If this ever fires,
+    // the life loop gained an early exit and the case denominators stopped
+    // being shared across agents.
+    assert_eq!(n_empty, 0, "a life scored a partial window");
 }

@@ -90,8 +90,8 @@ use crate::chem::block_mac_cost_max;
 use crate::chem::isa::encode_ip;
 use crate::chem::Machine;
 use crate::config::{
-    encode_k, Config, ABSOLUTE_N_MAX, BULK_START, INSN_STRIDE, IP_IDX, K_IN_IDX, K_OUT_IDX,
-    LEN_IDX, MOTOR_BASE, SENSOR_IDX,
+    Config, ABSOLUTE_N_MAX, BULK_START, INSN_STRIDE, IP_IDX, K_IN_IDX, K_OUT_IDX, LEN_IDX,
+    MOTOR_BASE, SENSOR_IDX,
 };
 use crate::genome::seeds::{predict_entry, replicate_entry};
 
@@ -291,7 +291,7 @@ pub fn finalize_zygote(child: &mut [f32]) {
     if n > K_OUT_IDX {
         child[K_OUT_IDX] = child[K_OUT_IDX].clamp(0.0, 1.0);
     }
-    let _ = (encode_k, SENSOR_IDX);
+    let _ = SENSOR_IDX;
 }
 
 /// One length step: **tandem-duplicate a segment, or delete one.**

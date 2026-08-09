@@ -17,7 +17,7 @@ use crate::config::{BULK_START, IP_IDX, NUM_OPCODES};
 
 /// Bin that the blank/random cell value 0.5 decodes to (`floor(0.5·16)`).
 const BLANK_BIN: usize = NUM_OPCODES / 2;
-use crate::data::CpSlice;
+use crate::data::BitSlice;
 
 /// Named bins 0..7, `lerp` at 9, `halt` at 10, `block_mac` at 15; 8 and 11..14
 /// are reserved (decode as NOP).
@@ -44,7 +44,9 @@ const OPCODE_NAMES: [&str; NUM_OPCODES] = [
 
 /// Tiny probe: enough to see fires, not a full life eval.
 pub const CHEM_PROBE_BUDGET: usize = 8192;
-pub const CHEM_PROBE_CPS: usize = 32;
+/// Probe window, in bytes. The life is cut short by [`CHEM_PROBE_BUDGET`] long
+/// before this runs out at any sane emission length.
+pub const CHEM_PROBE_BYTES: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChemProfile {
@@ -140,7 +142,7 @@ pub fn profile_static(genome: &[f32]) -> Vec<u64> {
 }
 
 /// Profile champion: static density + dynamic use under a tiny probe budget.
-pub fn profile_dynamic(genome: &[f32], stream: &CpSlice<'_>) -> ChemProfile {
+pub fn profile_dynamic(genome: &[f32], stream: &BitSlice<'_>) -> ChemProfile {
     let n = genome.len();
     let mut prof = ChemProfile::empty(n);
     prof.static_counts = profile_static(genome);
@@ -164,29 +166,25 @@ pub fn profile_dynamic(genome: &[f32], stream: &CpSlice<'_>) -> ChemProfile {
         prof.static_counts[BLANK_BIN] as f64 / static_insns as f64
     };
 
-    if n < INSN_STRIDE || stream.n_cp == 0 {
+    if n < INSN_STRIDE || stream.is_empty() {
         return prof;
     }
 
-    let n_cp = stream.n_cp.min(CHEM_PROBE_CPS);
-    let probe = CpSlice {
-        bits: &stream.bits[..n_cp * crate::config::CP_BITS],
-        byte_lens: &stream.byte_lens[..n_cp],
-        n_cp,
-    };
+    let probe = stream.sub(0, CHEM_PROBE_BYTES);
+    let n_bits = probe.n_bits();
 
     let mut m = Machine::from_genome(genome, CHEM_PROBE_BUDGET);
     let opt = block_mac_cost_optimal();
+    let share = super::ops_per_step(0, CHEM_PROBE_BUDGET, n_bits);
     let mut pos = 0usize;
-    while pos < probe.n_cp && m.ops_left > 0 {
-        let k_in = m.k_in();
-        let k_out = m.k_out();
-        let remaining = probe.n_cp - pos;
-        let steps = (remaining + k_out - 1) / k_out;
-        m.inject_sensor_patch(&probe, pos, k_in);
-        let share = super::ops_this_step(0, m.ops_left, steps.max(1));
-        run_ops_counting(&mut m, share, &mut prof, opt);
-        pos += k_out.min(remaining).max(1);
+    while pos < n_bits && m.ops_left > 0 {
+        let s_bits = m.sensor_bits();
+        let m_bits = m.emit_bits();
+        let remaining = n_bits - pos;
+        m.inject_sensor_bits(&probe, pos, s_bits);
+        let this = share.min(m.ops_left);
+        run_ops_counting(&mut m, this, &mut prof, opt);
+        pos += m_bits.min(remaining);
     }
 
     let total: u64 = prof.dynamic_cost.iter().sum();
@@ -345,13 +343,8 @@ mod tests {
     fn dynamic_probe_is_bounded() {
         let n = 512;
         let g = vec![0.0f32; n]; // all NOP
-        let bits = vec![0u8; 32 * crate::config::CP_BITS];
-        let bl = vec![1u8; 32];
-        let stream = CpSlice {
-            bits: &bits,
-            byte_lens: &bl,
-            n_cp: 32,
-        };
+        let bytes = [0u8; 32];
+        let stream = BitSlice { bytes: &bytes };
         let p = profile_dynamic(&g, &stream);
         assert_eq!(p.genome_len, n);
         assert!(p.static_non_nop_frac < 0.01);

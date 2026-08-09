@@ -1,4 +1,4 @@
-//! Chemistry / ISA unit tests (codepoint-aligned patches).
+//! Chemistry / ISA unit tests over the raw bit stream.
 
 use bitlearn::chem::isa::{
     decode_addr, decode_ip, decode_opcode, encode_addr, encode_addr_at, encode_ip, encode_opcode,
@@ -6,11 +6,25 @@ use bitlearn::chem::isa::{
 };
 use bitlearn::chem::{eval_genome, Machine};
 use bitlearn::config::{
-    encode_k, BULK_START, CP_BITS, IP_IDX, K_IN_IDX, K_OUT_IDX, K_TILE, MOTOR_BASE, NUM_OPCODES,
-    SENSOR_BASE,
+    encode_width, BULK_START, IP_IDX, K_IN_IDX, K_OUT_IDX, K_TILE, MOTOR_BASE, MOTOR_BITS_MAX,
+    NUM_OPCODES, SENSOR_BASE, SENSOR_BITS_MAX,
 };
-use bitlearn::data::CpStream;
-use bitlearn::fitness::pos_bit_marginals;
+use bitlearn::data::ByteStream;
+use bitlearn::fitness::byte_pos_marginals;
+
+/// Bit positions within a byte — the lanes these tests wire.
+///
+/// Every organism here runs at an eight-bit sensor reach and an eight-bit
+/// emission, so sensor cell `b` holds bit `b` of the previous byte and motor
+/// cell `b` emits bit `b` of the next. Lag-1 structure is then a straight wire
+/// from one to the other, which is what makes these tests readable.
+const LANES: usize = 8;
+
+/// Set both soft ports to one byte in, one byte out.
+fn byte_ports(g: &mut [f32]) {
+    g[K_IN_IDX] = encode_width(LANES, SENSOR_BITS_MAX);
+    g[K_OUT_IDX] = encode_width(LANES, MOTOR_BITS_MAX);
+}
 
 #[test]
 fn opcode_roundtrip() {
@@ -208,27 +222,26 @@ fn every_cell_is_nameable_from_anywhere() {
 
 #[test]
 fn copy_sensor_to_motor_predicts_repeat() {
-    // Plant COPY of each of first CP_BITS sensor→motor cells, then JMP.
-    let n = BULK_START + (CP_BITS + 2) * 4;
+    // Plant COPY of each of first LANES sensor→motor cells, then JMP.
+    let n = BULK_START + (LANES + 2) * 4;
     let mut g = vec![0.5f32; n];
     g[IP_IDX] = encode_ip(BULK_START);
-    g[K_IN_IDX] = encode_k(1);
-    g[K_OUT_IDX] = encode_k(1);
-    for b in 0..CP_BITS {
+    byte_ports(&mut g);
+    for b in 0..LANES {
         let at = BULK_START + b * 4;
         g[at] = encode_opcode(Opcode::Copy);
         g[at + 1] = encode_addr_at(MOTOR_BASE + b, at);
         g[at + 2] = encode_addr_at(SENSOR_BASE + b, at);
         g[at + 3] = encode_addr_at(0, at);
     }
-    let jmp_at = BULK_START + CP_BITS * 4;
+    let jmp_at = BULK_START + LANES * 4;
     g[jmp_at] = encode_opcode(Opcode::Jmp);
     g[jmp_at + 1] = encode_addr_at(0, jmp_at);
     g[jmp_at + 2] = encode_addr_at(BULK_START, jmp_at);
     g[jmp_at + 3] = encode_addr_at(0, jmp_at);
 
     // Stream of identical codepoints: lag-1 copy is perfect after first step.
-    let stream = CpStream::from_str("aaaaaaaa");
+    let stream = ByteStream::from_str("aaaaaaaa");
     let sl = stream.slice(0, stream.n_cp());
     let stats = eval_genome(&g, &sl, 64, 1e-6, 1_000_000);
     // First prediction has empty/wrong context → some NLL; rest near-perfect.
@@ -260,8 +273,7 @@ fn block_mac_charges_efficiency_cost() {
     let insn_at = c_base + tile;
     let n = insn_at + 8;
     let mut g = vec![0.0f32; n];
-    g[K_IN_IDX] = encode_k(1);
-    g[K_OUT_IDX] = encode_k(1);
+    byte_ports(&mut g);
     for i in 0..k {
         for j in 0..k {
             // Centered-domain identity: a' = 2a−1 = I.
@@ -531,22 +543,21 @@ fn one_extra_instruction_pays_only_for_lerp() {
             cur
         })
         .collect();
-    let stream = CpStream::from_str(&text);
+    let stream = ByteStream::from_str(&text);
     let sl = stream.slice(0, stream.n_cp());
-    let (marg, marg_bpb) = pos_bit_marginals(&sl, 1e-6);
+    let (marg, marg_bpb) = byte_pos_marginals(&sl, 1e-6);
 
     let build = |op: Option<Opcode>, w: f32| {
         let prog = BULK_START;
-        let jmp_at = prog + CP_BITS * 8;
+        let jmp_at = prog + LANES * 8;
         let const_base = jmp_at + 4;
-        let w_at = const_base + CP_BITS;
+        let w_at = const_base + LANES;
         let n = w_at + 1;
         let mut g = vec![0.5f32; n];
         g[IP_IDX] = encode_ip(prog);
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
+        byte_ports(&mut g);
         g[w_at] = w;
-        for b in 0..CP_BITS {
+        for b in 0..LANES {
             g[const_base + b] = marg[b] as f32;
             let at = prog + b * 8;
             g[at] = encode_opcode(Opcode::Copy);
@@ -655,6 +666,11 @@ fn halt_ends_the_share_and_resumes_at_src_a() {
 ///
 /// The two variants differ in **exactly one cell** — the tail opcode — which is
 /// the mutational distance claim in `Opcode::Halt`.
+///
+/// The tight budget has to be one the body can still *afford*: the allowance is
+/// `hard_ops_budget / n_bits` per step (`chem::ops_per_step`), and below the body's
+/// own cost the program is starved rather than repeated, which is a different
+/// claim from this one. 200 stream bits × 2 units of body = 400.
 #[test]
 fn halt_makes_semantics_independent_of_the_budget() {
     let n = BULK_START + 64;
@@ -663,13 +679,14 @@ fn halt_makes_semantics_independent_of_the_budget() {
     let build = |tail: Opcode| {
         let mut g = vec![0.5f32; n];
         g[IP_IDX] = encode_ip(entry);
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
+        byte_ports(&mut g);
         g[konst] = 0.05;
-        // motor[18] += 0.05  (lane 18 is a low ASCII bit, so it is scored)
+        // motor[3] += 0.05. Lane 3 is inside the eight-bit emission, so it is
+        // actually scored — a lane past the emission length would leave both
+        // variants emitting the same thing and the control below vacuous.
         g[entry] = encode_opcode(Opcode::SatAdd);
-        g[entry + 1] = encode_addr_at(MOTOR_BASE + 18, entry);
-        g[entry + 2] = encode_addr_at(MOTOR_BASE + 18, entry);
+        g[entry + 1] = encode_addr_at(MOTOR_BASE + 3, entry);
+        g[entry + 2] = encode_addr_at(MOTOR_BASE + 3, entry);
         g[entry + 3] = encode_addr_at(konst, entry);
         g[entry + 4] = encode_opcode(tail);
         g[entry + 5] = encode_addr_at(0, entry + 4);
@@ -681,17 +698,18 @@ fn halt_makes_semantics_independent_of_the_budget() {
     let differing = (0..n).filter(|&i| halting[i] != looping[i]).count();
     assert_eq!(differing, 1, "HALT must be one cell from the tail JMP");
 
-    let stream = CpStream::from_str("the quick brown fox jumps");
+    let stream = ByteStream::from_str("the quick brown fox jumps");
     let sl = stream.slice(0, stream.n_cp());
     let bpb = |g: &[f32], budget| eval_genome(g, &sl, 0, 1e-6, budget).bpb();
 
-    let (tight, loose) = (bpb(&halting, 128), bpb(&halting, 4_000_000));
+    assert_eq!(sl.n_bits(), 200);
+    let (tight, loose) = (bpb(&halting, 400), bpb(&halting, 4_000_000));
     assert!(
         (tight - loose).abs() < 1e-12,
         "HALT semantics still move with the budget: {tight} vs {loose}"
     );
     // The control: with the tail JMP the identical program is a different one.
-    let (jt, jl) = (bpb(&looping, 128), bpb(&looping, 4_000_000));
+    let (jt, jl) = (bpb(&looping, 400), bpb(&looping, 4_000_000));
     assert!(
         (jt - jl).abs() > 0.1,
         "control failed — the loop was already budget-invariant ({jt} vs {jl})"
@@ -711,19 +729,18 @@ fn halting_at_entry_emits_the_genomes_own_motor_cells() {
     let entry = BULK_START;
     let mut g = vec![0.5f32; n];
     g[IP_IDX] = encode_ip(entry);
-    g[K_IN_IDX] = encode_k(1);
-    g[K_OUT_IDX] = encode_k(1);
+    byte_ports(&mut g);
     g[entry] = encode_opcode(Opcode::Halt);
     g[entry + 1] = encode_addr_at(0, entry);
     g[entry + 2] = encode_addr_at(entry, entry);
     g[entry + 3] = encode_addr_at(0, entry);
 
     let text = "the quick brown fox jumps over the lazy dog";
-    let stream = CpStream::from_str(text);
+    let stream = ByteStream::from_str(text);
     let sl = stream.slice(0, stream.n_cp());
     // Store the in-sample bit marginal in the motor patch by hand.
-    let (marg, marg_bpb) = pos_bit_marginals(&sl, 1e-6);
-    for b in 0..CP_BITS {
+    let (marg, marg_bpb) = byte_pos_marginals(&sl, 1e-6);
+    for b in 0..LANES {
         g[MOTOR_BASE + b] = marg[b] as f32;
     }
     let s = eval_genome(&g, &sl, 0, 1e-6, 4_000_000);
@@ -754,9 +771,9 @@ fn halting_at_entry_emits_the_genomes_own_motor_cells() {
 #[test]
 fn appending_cells_does_not_change_what_a_program_predicts() {
     let text = "the quick brown fox jumps over the lazy dog, and again and again";
-    let stream = CpStream::from_str(text);
+    let stream = ByteStream::from_str(text);
     let sl = stream.slice(0, stream.n_cp());
-    let (marg, _) = pos_bit_marginals(&sl, 1e-6);
+    let (marg, _) = byte_pos_marginals(&sl, 1e-6);
 
     // Run the *same* program twice: once low enough that every operand encodes
     // absolutely, and once above `ADDR_ABS_WINDOW` where its own state can only
@@ -764,17 +781,16 @@ fn appending_cells_does_not_change_what_a_program_predicts() {
     // a displacement, and the original version of this test had no such case —
     // it was checking that `n` does not appear in a formula that never used it.
     for prog in [BULK_START, 1200usize] {
-        let jmp_at = prog + CP_BITS * 8;
+        let jmp_at = prog + LANES * 8;
         let const_base = jmp_at + 4;
-        let w_at = const_base + CP_BITS;
+        let w_at = const_base + LANES;
         let n = w_at + 1;
 
         let mut g = vec![0.5f32; n];
         g[IP_IDX] = encode_ip(prog);
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
+        byte_ports(&mut g);
         g[w_at] = 0.15;
-        for b in 0..CP_BITS {
+        for b in 0..LANES {
             g[const_base + b] = marg[b] as f32;
             let at = prog + b * 8;
             g[at] = encode_opcode(Opcode::Copy);
@@ -795,12 +811,12 @@ fn appending_cells_does_not_change_what_a_program_predicts() {
         let relative = |cell: f32| {
             (cell.clamp(0.0, 1.0) * ADDR_UNITS as f32).floor() as usize >= ADDR_ABS_WINDOW
         };
-        let rel_ops = (0..CP_BITS)
+        let rel_ops = (0..LANES)
             .filter(|&b| relative(g[prog + b * 8 + 2]) && relative(g[prog + b * 8 + 7]))
             .count();
         if prog >= ADDR_ABS_WINDOW {
             assert_eq!(
-                rel_ops, CP_BITS,
+                rel_ops, LANES,
                 "high fixture is not using the relative branch"
             );
             assert!(
@@ -814,7 +830,7 @@ fn appending_cells_does_not_change_what_a_program_predicts() {
         let base = eval_genome(&g, &sl, 0, 1e-6, 4_194_304);
         // Sanity: the fixture must actually be doing something, or invariance is
         // the trivial invariance of a program that never runs.
-        assert!(base.ops_executed == (2 * CP_BITS + 1) * base.n_steps);
+        assert!(base.ops_executed == (2 * LANES + 1) * base.n_steps);
         assert!(base.bpb().is_finite() && base.bpb() > 0.0);
 
         for pad in [1usize, 4, 16, 512, 1024, 4096] {
@@ -852,8 +868,7 @@ fn growth_activates_a_dangling_operand_and_the_trace_shows_it() {
     let build = |len: usize| {
         let mut g = vec![0.5f32; len];
         g[IP_IDX] = encode_ip(at);
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
+        byte_ports(&mut g);
         g[at] = encode_opcode(Opcode::Copy);
         g[at + 1] = encode_addr_at(MOTOR_BASE, at);
         g[at + 2] = encode_addr_at(src, at);
@@ -897,7 +912,7 @@ fn appending_cells_does_not_change_what_a_seed_predicts() {
     use bitlearn::genome::seeds::{
         seed_predictor_identity_replicator, seed_predictor_mutating_replicator,
     };
-    let stream = CpStream::from_str("the quick brown fox jumps over the lazy dog");
+    let stream = ByteStream::from_str("the quick brown fox jumps over the lazy dog");
     let sl = stream.slice(0, stream.n_cp());
     let n = 1024usize;
     for g in [
@@ -930,8 +945,7 @@ fn a_computed_jump_is_position_independent() {
         let src = entry + 40;
         let mut g = vec![0.5f32; len];
         g[IP_IDX] = encode_ip(entry);
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
+        byte_ports(&mut g);
         // The jump target lives in a data cell, decoded in `entry`'s frame.
         g[src] = cell;
         g[entry] = encode_opcode(Opcode::Copy);
@@ -1021,8 +1035,7 @@ fn the_ip_cell_reads_the_same_at_every_length() {
     for len in [1024usize, 1025, 1040, 2048, 4096, ABSOLUTE_N_MAX] {
         let mut g = vec![0.5f32; len];
         g[IP_IDX] = encode_ip(entry);
-        g[K_IN_IDX] = encode_k(1);
-        g[K_OUT_IDX] = encode_k(1);
+        byte_ports(&mut g);
         g[entry] = encode_opcode(Opcode::Copy);
         g[entry + 1] = encode_addr_at(IP_IDX, entry);
         g[entry + 2] = encode_addr_at(IP_IDX, entry);
