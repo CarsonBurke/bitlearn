@@ -8,6 +8,7 @@ use cudarc::nvrtc::Ptx;
 
 use crate::config::Config;
 use crate::data::CpSlice;
+use crate::fitness::baseline::pos_bit_marginal_bpb;
 use crate::fitness::score::AgentScore;
 
 use super::flatten_genomes_cell_major;
@@ -113,10 +114,12 @@ pub fn evaluate_pop_cuda(
                     cfg.mem_coeff,
                     cfg.hard_ops_budget,
                     cfg.efficiency_kappa,
+                    f64::INFINITY,
                 )
             })
             .collect());
     }
+    let bpb_marg = pos_bit_marginal_bpb(stream, cfg.eps);
 
     let pop = genomes.len();
     let n_max = cfg.n_max;
@@ -129,7 +132,11 @@ pub fn evaluate_pop_cuda(
 
     if eng.cap_pop_n < need {
         eng.d_genomes = Some(eng.dev.alloc_zeros::<f32>(need).context("alloc genomes")?);
-        eng.d_workspace = Some(eng.dev.alloc_zeros::<f32>(need).context("alloc workspace")?);
+        eng.d_workspace = Some(
+            eng.dev
+                .alloc_zeros::<f32>(need)
+                .context("alloc workspace")?,
+        );
         eng.h_genomes.resize(need, 0.0);
         eng.cap_pop_n = need;
     }
@@ -170,11 +177,21 @@ pub fn evaluate_pop_cuda(
     let mut d_ops = eng.d_ops.take().unwrap();
     let mut d_nbits = eng.d_nbits.take().unwrap();
 
+    // Device buffers are sized to capacity (may exceed this call's pop/n_max).
+    // cudarc requires host and device slice lengths match — pad host views to cap.
+    let cap_n = eng.cap_pop_n;
+    let cap_p = eng.cap_pop;
+    if eng.h_genomes.len() < cap_n {
+        eng.h_genomes.resize(cap_n, 0.0);
+    }
+    if eng.h_lengths.len() < cap_p {
+        eng.h_lengths.resize(cap_p, 0);
+    }
     eng.dev
-        .htod_sync_copy_into(&eng.h_genomes[..need], &mut d_genomes)
+        .htod_sync_copy_into(&eng.h_genomes[..cap_n], &mut d_genomes)
         .context("htod genomes")?;
     eng.dev
-        .htod_sync_copy_into(&eng.h_lengths[..pop], &mut d_lengths)
+        .htod_sync_copy_into(&eng.h_lengths[..cap_p], &mut d_lengths)
         .context("htod lengths")?;
 
     let f = eng
@@ -241,6 +258,7 @@ pub fn evaluate_pop_cuda(
             cfg.mem_coeff,
             cfg.hard_ops_budget,
             cfg.efficiency_kappa,
+            bpb_marg,
         ));
     }
     Ok(out)

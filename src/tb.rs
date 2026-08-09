@@ -26,7 +26,11 @@ impl TbLogger {
         let host = hostname_fallback();
         let name = format!("events.out.tfevents.{ts}.{host}");
         let path = logdir.join(name);
-        let file = OpenOptions::new().create(true).write(true).truncate(true).open(&path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
         Ok(Self {
             file,
             dir: logdir.to_path_buf(),
@@ -60,7 +64,13 @@ fn hostname_fallback() -> String {
         .or_else(|_| std::env::var("HOST"))
         .unwrap_or_else(|_| "localhost".into())
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 

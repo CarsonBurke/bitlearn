@@ -30,10 +30,11 @@ enum Command {
     Evolve {
         #[arg(long, default_value = "../parameter-golf/data/tokenizer_corpus")]
         data: PathBuf,
-        /// Initial seed genome length.
-        #[arg(long, default_value_t = 512)]
+        /// Initial seed genome length. Must be >= ADDR_ABS_WINDOW (1024):
+        /// below it, part of the absolute address range is permanently dangling.
+        #[arg(long, default_value_t = 1024)]
         n_init: usize,
-        #[arg(long, default_value_t = 512)]
+        #[arg(long, default_value_t = 1024)]
         n_min: usize,
         #[arg(long, default_value_t = 16_384)]
         n_max: usize,
@@ -45,38 +46,49 @@ enum Command {
         /// >0 = fixed ops per step (legacy/debug only).
         #[arg(long, default_value_t = 0)]
         ops_per_bit: usize,
-        /// Hard total ISA ops per prediction life.
-        #[arg(long, default_value_t = 128_000_000)]
+        /// Hard total ISA ops per prediction life. Changes program *semantics*,
+        /// not just speed — see `Config::hard_ops_budget`. `--mem-coeff` is
+        /// calibrated against this value.
+        #[arg(long, default_value_t = 4_194_304)]
         hard_ops_budget: usize,
-        #[arg(long, default_value_t = 0.25)]
+        /// Memory rent per cell per predicted soft-bit. Acts only through
+        /// `mem_coeff·L·n_pred / hard_ops_budget`, so re-derive it if you change
+        /// the budget — see `Config::default`.
+        #[arg(long, default_value_t = bitlearn::config::Config::DEFAULT_MEM_COEFF)]
         mem_coeff: f64,
-        #[arg(long, default_value_t = 1.0)]
+        /// bpb charged per e-fold of compute: score = bpb + κ·ln(1 + compute/budget).
+        #[arg(long, default_value_t = bitlearn::fitness::score::DEFAULT_KAPPA)]
         efficiency_kappa: f64,
         #[arg(long, default_value_t = 128)]
         replication_ops: usize,
-        /// Content residual target (mean |Δ| on overlap). Default 5%.
-        #[arg(long, default_value_t = 0.05)]
-        birth_entropy_target: f64,
-        /// Length residual target |ΔL|/(n_max−n_min). Default 2%.
+        /// Harness mutation floor: expected CELLS changed per birth (absolute,
+        /// not a fraction of L — a fraction is a per-cell rate that crushes long
+        /// genomes past Eigen's error threshold). Default 2.
+        #[arg(long, default_value_t = 2.0)]
+        birth_mutation_cells: f64,
+        /// Share of harness mutations that fully re-randomize a cell instead of
+        /// taking a log-uniform step. Default 25%.
+        #[arg(long, default_value_t = 0.25)]
+        birth_mutation_jump_p: f64,
+        /// Smallest harness mutation step (magnitude is log-uniform over
+        /// [min_step, 1]); sets how many decades the step spans.
+        #[arg(long, default_value_t = 1e-4)]
+        birth_mutation_min_step: f64,
+        /// Probability of one length step -- duplicate the bulk or halve it --
+        /// when the chemistry left L alone. Addresses are position-independent,
+        /// so growth is neutral on arrival; the rate is set by its rent.
         #[arg(long, default_value_t = 0.02)]
-        birth_length_entropy_target: f64,
-        /// Max ±instruction words for harness length steps.
-        #[arg(long, default_value_t = 4)]
-        birth_length_step_words: usize,
+        birth_length_p: f64,
         #[arg(long, default_value_t = 0.5)]
         seed_frac: f64,
         #[arg(long, default_value_t = 6)]
         seed_mut_sites: usize,
-        #[arg(long, default_value_t = 2)]
-        fallback_edits: usize,
-        #[arg(long, default_value_t = 0.15)]
-        fallback_edit_p: f64,
-        /// V-MPO hard gate: only top this fraction may parent (default 0.5 = top half).
-        #[arg(long, default_value_t = 0.5)]
+        /// V-MPO hard gate: only top this fraction may parent (default 0.25 = top quarter).
+        #[arg(long, default_value_t = 0.25)]
         select_frac: f64,
         /// Softmax temperature inside the gate as a fraction of gated score range.
-        /// Small = peaky; large = near-uniform on the gate. Default 0.5.
-        #[arg(long, default_value_t = 0.5)]
+        /// Small = peaky; large = near-uniform on the gate. Default 0.1.
+        #[arg(long, default_value_t = 0.1)]
         select_temp: f64,
         /// Exact clones of best (skip replication). Default 0 — V-MPO selection
         /// already prefers winners; free elites are a thick extra law.
@@ -134,9 +146,16 @@ enum Command {
         data: PathBuf,
         #[arg(long, default_value_t = 16384)]
         bytes: usize,
+        /// Score as consecutive lives of this many UTF-8 bytes, matching the
+        /// train window an evolve run selected under. `0` scores the whole slice
+        /// as one life, which for `--bytes` above the training window means a
+        /// smaller per-step op share and a bpb that no run will reproduce.
+        #[arg(long, default_value_t = 4096)]
+        window_bytes: usize,
         #[arg(long, default_value_t = 0)]
         ops_per_bit: usize,
-        #[arg(long, default_value_t = 128_000_000)]
+        /// Match the run being inspected; the default is the documented run's.
+        #[arg(long, default_value_t = 4_194_304)]
         hard_ops_budget: usize,
         #[arg(long, default_value_t = 1e-6)]
         eps: f64,
@@ -158,7 +177,8 @@ enum Command {
         skip_bytes: usize,
         #[arg(long, default_value_t = 256)]
         bytes: usize,
-        #[arg(long, default_value_t = 512)]
+        /// Length of the fallback lag-1 COPY seed when `--genome` is omitted.
+        #[arg(long, default_value_t = 1024)]
         n: usize,
         #[arg(long, default_value_t = 0)]
         ops_per_bit: usize,
@@ -187,13 +207,12 @@ fn main() -> Result<()> {
             mem_coeff,
             efficiency_kappa,
             replication_ops,
-            birth_entropy_target,
-            birth_length_entropy_target,
-            birth_length_step_words,
+            birth_mutation_cells,
+            birth_mutation_jump_p,
+            birth_mutation_min_step,
+            birth_length_p,
             seed_frac,
             seed_mut_sites,
-            fallback_edits,
-            fallback_edit_p,
             select_frac,
             select_temp,
             elite,
@@ -230,13 +249,12 @@ fn main() -> Result<()> {
                 mem_coeff,
                 efficiency_kappa,
                 replication_ops,
-                birth_entropy_target,
-                birth_length_entropy_target,
-                birth_length_step_words,
+                birth_mutation_cells,
+                birth_mutation_jump_p,
+                birth_mutation_min_step,
+                birth_length_p,
                 seed_frac,
                 seed_mut_sites,
-                fallback_edits,
-                fallback_edit_p,
                 select_frac,
                 select_temp,
                 elite,
@@ -324,16 +342,29 @@ fn main() -> Result<()> {
             let tr = baseline_report(&train, eps);
             let va = baseline_report(&val, eps);
             println!("train constant_bpb={:.6}", tr.constant_bpb);
-            println!("train unigram_bpb={:.6} p1={:.4}", tr.unigram_bpb, tr.unigram_p1);
+            println!(
+                "train unigram_bpb={:.6} p1={:.4}",
+                tr.unigram_bpb, tr.unigram_p1
+            );
             println!("train markov1_bpb={:.6}", tr.markov1_bpb);
+            println!("train pos_marginal_bpb={:.6}", tr.pos_marginal_bpb);
+            println!("train cat_unigram_bpb={:.6}", tr.cat_unigram_bpb);
+            println!("train cat_markov1_bpb={:.6}", tr.cat_markov1_bpb);
             println!("val   constant_bpb={:.6}", va.constant_bpb);
-            println!("val   unigram_bpb={:.6} p1={:.4}", va.unigram_bpb, va.unigram_p1);
+            println!(
+                "val   unigram_bpb={:.6} p1={:.4}",
+                va.unigram_bpb, va.unigram_p1
+            );
             println!("val   markov1_bpb={:.6}", va.markov1_bpb);
+            println!("val   pos_marginal_bpb={:.6}", va.pos_marginal_bpb);
+            println!("val   cat_unigram_bpb={:.6}", va.cat_unigram_bpb);
+            println!("val   cat_markov1_bpb={:.6}", va.cat_markov1_bpb);
         }
         Command::Eval {
             genome,
             data,
             bytes,
+            window_bytes,
             ops_per_bit,
             hard_ops_budget,
             eps,
@@ -354,11 +385,30 @@ fn main() -> Result<()> {
             if slice.n_cp == 0 {
                 anyhow::bail!("empty eval slice (skip_bytes={skip_bytes}, bytes={bytes})");
             }
-            let bpb = score_genome_bpb(&g, &slice, ops_per_bit, eps, hard_ops_budget);
+            let (bpb, lives) = if window_bytes == 0 {
+                (
+                    score_genome_bpb(&g, &slice, ops_per_bit, eps, hard_ops_budget),
+                    1,
+                )
+            } else {
+                let s = bitlearn::fitness::score_genome_windowed_full(
+                    &g,
+                    &slice,
+                    window_bytes,
+                    ops_per_bit,
+                    eps,
+                    hard_ops_budget,
+                    0.0,
+                    0.0,
+                );
+                (s.bpb, slice.byte_windows(window_bytes).count())
+            };
             println!(
-                "bpb={:.8} n={} ops_per_step={} hard_budget={} cps={} utf8_bytes={}",
+                "bpb={:.8} n={} lives={} window_bytes={} ops_per_step={} hard_budget={} cps={} utf8_bytes={}",
                 bpb,
                 g.len(),
+                lives,
+                window_bytes,
                 ops_per_bit,
                 hard_ops_budget,
                 slice.n_cp,
@@ -418,8 +468,7 @@ fn main() -> Result<()> {
                 )
             };
             let sl = stream.slice(0, stream.n_cp());
-            let (stats, trace) =
-                eval_genome_trace(&g, &sl, ops_per_bit, eps, hard_ops_budget);
+            let (stats, trace) = eval_genome_trace(&g, &sl, ops_per_bit, eps, hard_ops_budget);
             let base = baseline_report(&sl, eps);
             println!(
                 "genome_len={}  cps={}  utf8_bytes={}  bpb={:.4}  nll_bits={:.1}  ops={}  steps={}",
@@ -436,12 +485,19 @@ fn main() -> Result<()> {
                 base.constant_bpb, base.unigram_bpb, base.markov1_bpb
             );
             println!();
-            println!("{:>4}  {:6}  {:6}  {:>7}  {:>5}  heat", "i", "true", "pred", "nll", "ok");
+            println!(
+                "{:>4}  {:6}  {:6}  {:>7}  {:>5}  heat",
+                "i", "true", "pred", "nll", "ok"
+            );
             let show = trace.len().min(max_print);
             for rec in trace.iter().take(show) {
                 let tch = char_from_cp(rec.true_cp);
                 let pch = char_from_cp(rec.pred_cp);
-                let ok = if rec.true_cp == rec.pred_cp { "✓" } else { "·" };
+                let ok = if rec.true_cp == rec.pred_cp {
+                    "✓"
+                } else {
+                    "·"
+                };
                 // Heat: 0 bits green-ish short bar, high nll long bar (max ~21).
                 let bar_n = ((rec.nll_bits / 21.0) * 12.0).round().clamp(0.0, 12.0) as usize;
                 let bar: String = std::iter::repeat('█').take(bar_n).collect();

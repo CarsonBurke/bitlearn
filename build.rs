@@ -42,10 +42,7 @@ fn main() {
         match cmd.output() {
             Ok(out) if out.status.success() => {
                 println!("cargo:rustc-env=BITLEARN_PTX={}", ptx_path.display());
-                println!(
-                    "cargo:warning=bitlearn: compiled CUDA PTX with {:?}",
-                    arch
-                );
+                println!("cargo:warning=bitlearn: compiled CUDA PTX with {:?}", arch);
                 ok = true;
                 break;
             }

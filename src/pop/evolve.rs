@@ -10,13 +10,17 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::checkpoint::{
-    build_val_preview, RunCheckpoints, ValSnapshot, VAL_PREVIEW_CPS,
+    build_val_preview, ChemSnapshot, RunCheckpoints, ValSnapshot, VAL_PREVIEW_CPS,
 };
+use crate::chem::profile_dynamic;
 use crate::config::Config;
 use crate::data::{CpSlice, CpStream};
 use crate::eval::evaluate_pop;
-use crate::fitness::{baseline_report, score_genome_full, AgentScore, BaselineReport};
-use crate::genome::{crossover, init_population, replicate_with_stats};
+use crate::fitness::{
+    baseline_report, baseline_report_windowed, score_genome_windowed_full, AgentScore,
+    BaselineReport,
+};
+use crate::genome::{crossover, init_population};
 use crate::rng::stream_rng;
 use crate::tb::TbLogger;
 
@@ -35,6 +39,11 @@ pub struct GenMetrics {
     pub best_val_score: Option<f64>,
     pub gap_best_vs_unigram_train: f64,
     pub gap_best_vs_markov1_train: f64,
+    /// Best raw bpb − position-wise bit-marginal oracle (selection quality; <0 beats prior).
+    pub gap_best_vs_pos_marg_train: f64,
+    pub median_gap_vs_pos_marg_train: f64,
+    pub pos_marginal_train_bpb: f64,
+    pub pos_marginal_val_bpb: f64,
     pub constant_train_bpb: f64,
     pub unigram_train_bpb: f64,
     pub markov1_train_bpb: f64,
@@ -54,13 +63,36 @@ pub struct GenMetrics {
     pub birth_n: usize,
     pub birth_entropy_before: f64,
     pub birth_entropy_after: f64,
-    pub birth_frac_residual: f64,
+    /// Mean harness background mutation events per birth.
+    pub birth_mean_mutation_events: f64,
     pub birth_content_before: f64,
     pub birth_content_after: f64,
+    /// Mean cells the genome-level operators changed — the parent's own
+    /// chemistry, plus crossover on the births where it fired. This is the
+    /// quantity Eigen's error threshold bounds; `content_*` (mean |Δ|)
+    /// conflates how many cells moved with how far, and hid a lethal mutation
+    /// load for that reason.
+    pub birth_cells_before: f64,
+    /// Mean cells changed after the harness background.
+    pub birth_cells_after: f64,
+    /// Mean length change the genome-level operators made, in rungs
+    /// (`log2(child/parent)`). Signed, so a drift shows its direction.
     pub birth_length_before: f64,
+    /// The same after the harness length channel had its roll.
     pub birth_length_after: f64,
-    pub birth_frac_content_residual: f64,
-    pub birth_frac_length_residual: f64,
+    /// Fraction of births that took a harness length step.
+    pub birth_frac_length_step: f64,
+    /// Mean fraction of its offered instructions the parent's replication
+    /// program actually executed (1.0 = walked the whole phase).
+    pub birth_chem_insn_frac: f64,
+    /// Fraction of births whose replication phase stopped early because it
+    /// could not afford the next word.
+    ///
+    /// Separates "the chemistry copied faithfully and changed nothing" from
+    /// "the chemistry ran out of compute", which `birth_cells_before` alone
+    /// reports identically. A rising number means replicators are reaching for
+    /// tile ops they cannot pay for.
+    pub birth_frac_chem_exhausted: f64,
     /// Train window start codepoint offset (rotating).
     pub train_offset_bits: usize,
     /// Softmax τ inside the V-MPO gate (score units) this gen.
@@ -70,8 +102,17 @@ pub struct GenMetrics {
     /// Effective parent count exp(H) under gated softmax weights.
     pub select_effective_n: f64,
     pub prog_mean_eff_len: Option<f64>,
+    /// Mean cells read before ever written — the parameter-count complexity
+    /// readout. See [`crate::pop::analytics::ProgramStats::mean_params`].
+    pub prog_mean_params: Option<f64>,
+    /// Executed ops that changed nothing because their destination dangled.
+    pub prog_mean_null_frac: Option<f64>,
+    /// Executed ops with at least one dangling operand — the measured price of
+    /// position-independent addressing.
+    pub prog_mean_dangling_frac: Option<f64>,
     pub prog_best_motor: Option<f64>,
     pub prog_frac_copy_at_predict: Option<f64>,
+    pub prog_frac_sensor_to_motor_lerp: Option<f64>,
     pub eval_ms: u128,
     pub birth_ms: u128,
 }
@@ -97,11 +138,15 @@ fn median_of(values: &mut [f64]) -> f64 {
     let mid = n / 2;
     if n % 2 == 1 {
         *values
-            .select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .select_nth_unstable_by(mid, |a, b| {
+                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+            })
             .1
     } else {
         // Need two central elements; select mid then scan left for max of lower half.
-        values.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        values.select_nth_unstable_by(mid, |a, b| {
+            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+        });
         let hi = values[mid];
         let lo = values[..mid]
             .iter()
@@ -152,7 +197,10 @@ pub fn evolve(
     let max_start = stream.max_window_start(pool_n_cp, cfg.train_bytes);
     let first_window = stream.slice_bytes_in_range(0, pool_n_cp, cfg.train_bytes);
     if first_window.n_cp < 1 {
-        anyhow::bail!("could not form a train window of ~{} bytes", cfg.train_bytes);
+        anyhow::bail!(
+            "could not form a train window of ~{} bytes",
+            cfg.train_bytes
+        );
     }
 
     let mut rng = stream_rng(cfg.seed, 0);
@@ -164,13 +212,16 @@ pub fn evolve(
         cfg.seed_mut_sites,
     );
 
-    let baselines_val = baseline_report(&val, cfg.eps);
+    // Same windowing as the organism, or the reference line is on a different
+    // protocol from the thing it is a reference for.
+    let baselines_val = baseline_report_windowed(&val, cfg.train_bytes, cfg.eps);
     let mut baselines_train = baseline_report(&first_window, cfg.eps);
 
     let metrics_path = cfg.metrics_jsonl.clone();
-    let tb_dir = cfg.tb_logdir.clone().unwrap_or_else(|| {
-        std::path::PathBuf::from(format!("runs/tb/seed{}", cfg.seed))
-    });
+    let tb_dir = cfg
+        .tb_logdir
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from(format!("runs/tb/seed{}", cfg.seed)));
     let ckpt = match RunCheckpoints::from_tb_logdir(&tb_dir) {
         Ok(c) => {
             eprintln!(
@@ -225,11 +276,27 @@ pub fn evolve(
         elite_n,
     );
     eprintln!(
-        "baselines val: const={:.4} unigram={:.4} markov1={:.4} | train window ~{} utf8 bytes (rotating, codepoint-aligned)",
+        "selection: rank by bpb + {:.3}·ln(1 + compute/budget); pos_bit_marginal is a reported reference line, not part of the score",
+        cfg.efficiency_kappa
+    );
+    eprintln!(
+        "baselines val: const={:.4} unigram={:.4} markov1={:.4} pos_marg={:.4} | train window ~{} utf8 bytes (rotating, codepoint-aligned)",
         baselines_val.constant_bpb,
         baselines_val.unigram_bpb,
         baselines_val.markov1_bpb,
+        baselines_val.pos_marginal_bpb,
         cfg.train_bytes
+    );
+    // The two lines above the head's ceiling. `pos_marg` is the best a product
+    // of independent Bernoullis over a codepoint's bit expansion can do; these
+    // treat a codepoint as an atom. No organism can reach them under the shipped
+    // head, and the gap is the size of that design choice — see
+    // `fitness::baseline::categorical_bpb`.
+    eprintln!(
+        "head ceiling val: cat_unigram={:.4} cat_markov1={:.4} (in-sample, unreachable under bit-factorised I/O; pos_marg - cat_unigram = {:.4} bpb discarded. cat_markov1 is an optimistic bound: no escape mass, V^2 bigrams)",
+        baselines_val.cat_unigram_bpb,
+        baselines_val.cat_markov1_bpb,
+        baselines_val.pos_marginal_bpb - baselines_val.cat_unigram_bpb,
     );
     if let Some(p) = &metrics_path {
         eprintln!("metrics jsonl → {} (optional)", p.display());
@@ -240,25 +307,57 @@ pub fn evolve(
     }
 
     if let Some(tb) = tb.as_mut() {
-        let _ = tb.add_scalar("baseline/constant_train_bpb", baselines_train.constant_bpb, 0);
+        let _ = tb.add_scalar(
+            "baseline/constant_train_bpb",
+            baselines_train.constant_bpb,
+            0,
+        );
         let _ = tb.add_scalar("baseline/unigram_train_bpb", baselines_train.unigram_bpb, 0);
         let _ = tb.add_scalar("baseline/markov1_train_bpb", baselines_train.markov1_bpb, 0);
+        let _ = tb.add_scalar(
+            "baseline/pos_marginal_train_bpb",
+            baselines_train.pos_marginal_bpb,
+            0,
+        );
         let _ = tb.add_scalar("baseline/unigram_val_bpb", baselines_val.unigram_bpb, 0);
         let _ = tb.add_scalar("baseline/markov1_val_bpb", baselines_val.markov1_bpb, 0);
+        let _ = tb.add_scalar(
+            "baseline/pos_marginal_val_bpb",
+            baselines_val.pos_marginal_bpb,
+            0,
+        );
+        let _ = tb.add_scalar(
+            "baseline/cat_unigram_val_bpb",
+            baselines_val.cat_unigram_bpb,
+            0,
+        );
+        let _ = tb.add_scalar(
+            "baseline/cat_markov1_val_bpb",
+            baselines_val.cat_markov1_bpb,
+            0,
+        );
+        let _ = tb.add_scalar(
+            "baseline/cat_unigram_train_bpb",
+            baselines_train.cat_unigram_bpb,
+            0,
+        );
         let _ = tb.add_scalar("baseline/unigram_p1", baselines_train.unigram_p1, 0);
         let _ = tb.flush();
     }
 
     let mut last_entropy_before = 0.0f64;
     let mut last_entropy_after = 0.0f64;
-    let mut last_frac_residual = 0.0f64;
+    let mut last_mean_mut_events = 0.0f64;
     let mut last_content_before = 0.0f64;
     let mut last_content_after = 0.0f64;
+    let mut last_cells_before = 0.0f64;
+    let mut last_cells_after = 0.0f64;
     let mut last_length_before = 0.0f64;
     let mut last_length_after = 0.0f64;
-    let mut last_frac_content_res = 0.0f64;
-    let mut last_frac_length_res = 0.0f64;
-    let mut best_score_plateau = f64::INFINITY;
+    let mut last_frac_length_step = 0.0f64;
+    let mut last_chem_insn_frac = 0.0f64;
+    let mut last_frac_chem_exhausted = 0.0f64;
+    let mut best_val_plateau = f64::INFINITY;
     let mut gens_without_improve = 0usize;
     let mut stopped_early = false;
 
@@ -277,32 +376,42 @@ pub fn evolve(
 
         let scores: Vec<f64> = agent_scores.iter().map(|a| a.score).collect();
         let bpbs: Vec<f64> = agent_scores.iter().map(|a| a.bpb).collect();
+        let gaps: Vec<f64> = agent_scores.iter().map(|a| a.gap_marg).collect();
         let ranked = rank_indices(&scores);
         let best_i = ranked[0];
         let best_score = scores[best_i];
         let best_bpb = bpbs[best_i];
+        let best_gap_marg = gaps[best_i];
         // V-MPO: hard top gate + score softmax inside. Once per gen for metrics + birth.
         let sampler = RankExpSampler::vmpo(&scores, &ranked, cfg.select_frac, cfg.select_temp);
 
         let mut sorted_bpb = bpbs.clone();
         let mut sorted_score = scores.clone();
+        let mut sorted_gap = gaps.clone();
         let median_train_bpb = median_of(&mut sorted_bpb);
         let median_score = median_of(&mut sorted_score);
+        let median_gap_marg = median_of(&mut sorted_gap);
 
         let mean_bpb = bpbs.iter().sum::<f64>() / bpbs.len() as f64;
-        let mean_ops =
-            agent_scores.iter().map(|a| a.ops_executed as f64).sum::<f64>() / agent_scores.len() as f64;
-        let mean_len =
-            genomes.iter().map(|g| g.len() as f64).sum::<f64>() / genomes.len() as f64;
+        let mean_ops = agent_scores
+            .iter()
+            .map(|a| a.ops_executed as f64)
+            .sum::<f64>()
+            / agent_scores.len() as f64;
+        let mean_len = genomes.iter().map(|g| g.len() as f64).sum::<f64>() / genomes.len() as f64;
         let max_len = genomes.iter().map(|g| g.len()).max().unwrap_or(0);
         let min_len = genomes.iter().map(|g| g.len()).min().unwrap_or(0);
 
-        let do_val = cfg.val_every > 0
-            && (generation % cfg.val_every == 0 || generation + 1 == cfg.gens);
+        let do_val =
+            cfg.val_every > 0 && (generation % cfg.val_every == 0 || generation + 1 == cfg.gens);
         let (best_val_bpb, best_val_score, val_ops) = if do_val {
-            let v = score_genome_full(
+            // Val is scored as consecutive train-length lives, not one long life:
+            // the ops budget is a per-life total, so a 4×-longer life would run at
+            // a 4×-smaller per-step share. See `score_genome_windowed_full`.
+            let v = score_genome_windowed_full(
                 &genomes[best_i],
                 &val,
+                cfg.train_bytes,
                 cfg.ops_per_bit,
                 cfg.eps,
                 cfg.hard_ops_budget,
@@ -321,6 +430,7 @@ pub fn evolve(
                 &genomes,
                 &train,
                 cfg.ops_per_bit,
+                cfg.hard_ops_budget,
                 best_i,
                 cfg.analytics_sample.min(cfg.pop),
                 &mut rng,
@@ -334,6 +444,24 @@ pub fn evolve(
             let _ = c.save_gen_best(&genomes[best_i]);
         }
 
+        // Cheap chemistry census on train best (static density + short dynamic probe).
+        // O(L/4) static + ≤CHEM_PROBE_BUDGET ops — negligible vs full pop eval.
+        let chem = profile_dynamic(&genomes[best_i], &train);
+        if let Some(c) = ckpt.as_ref() {
+            let snap = ChemSnapshot {
+                generation,
+                train_bpb: best_bpb,
+                train_score: best_score,
+                chem: chem.clone(),
+            };
+            if let Err(e) = c.record_chem(&snap) {
+                eprintln!("chem checkpoint write failed: {e}");
+            }
+        }
+        if let Some(tb) = tb.as_mut() {
+            log_chem_tb(tb, generation as i64, &chem);
+        }
+
         if best_score < global_best_train_score {
             global_best_train_score = best_score;
             global_best_train_bpb = best_bpb;
@@ -342,12 +470,34 @@ pub fn evolve(
                 let _ = c.save_best_genome(&global_best_g);
             }
         }
-        if cfg.early_stop_patience > 0 {
-            if best_score < best_score_plateau - cfg.early_stop_delta {
-                best_score_plateau = best_score;
-                gens_without_improve = 0;
-            } else {
-                gens_without_improve += 1;
+        // Plateau on **held-out val bpb**, not on this generation's `best_score`.
+        //
+        // The train window rotates every generation, and its difficulty varies by
+        // far more than any improvement worth detecting — sd ~0.81 bpb across
+        // 4096-byte windows, against a whole learnable prize of ~0.11 (see
+        // `examples/selection_snr.rs`). So a running minimum over `best_score` is
+        // a running minimum over *window luck*: records arrive like records in an
+        // iid sequence, roughly logarithmically, and the gap between them outgrows
+        // any fixed patience regardless of what the population is doing.
+        //
+        // That is not hypothetical. `runs/full10k_v2` was configured for 10 000
+        // generations and quit at 441, reporting best_score 7.33 — while the
+        // do-nothing constant emitter scores ~5.87. It stopped 1.4 bpb short of
+        // the trivial baseline because the window got harder, not because
+        // anything converged.
+        //
+        // `val` is a fixed slice, so val-to-val comparisons are apples to apples.
+        // Patience stays denominated in generations; only the *record* updates on
+        // validation generations. With `val_every = 0` there is no held-out
+        // number at all, so early stopping is simply off rather than falling back
+        // to the statistic that does not work.
+        if cfg.early_stop_patience > 0 && cfg.val_every > 0 {
+            match best_val_bpb {
+                Some(v) if v < best_val_plateau - cfg.early_stop_delta => {
+                    best_val_plateau = v;
+                    gens_without_improve = 0;
+                }
+                _ => gens_without_improve += 1,
             }
         }
         if let Some(v) = best_val_bpb {
@@ -356,14 +506,25 @@ pub fn evolve(
             }
             // Handful of val results: full val score + short predict preview on disk.
             if let Some(c) = ckpt.as_ref() {
-                let (_pst, text, heat, chars, preview_bpb) = build_val_preview(
+                let preview = build_val_preview(
                     &genomes[best_i],
                     &val,
+                    cfg.train_bytes,
                     cfg.ops_per_bit,
                     cfg.eps,
                     cfg.hard_ops_budget,
                     VAL_PREVIEW_CPS,
                 );
+                let preview_bpb = preview.bpb;
+                let ctx_sens = preview.context_sensitivity;
+                let ctx_dep = preview.context_dependence;
+                if let Some(t) = tb.as_mut() {
+                    let _ =
+                        t.add_scalar("fitness/context_sensitivity", ctx_sens, generation as i64);
+                    if let Some(d) = ctx_dep {
+                        let _ = t.add_scalar("fitness/context_dependence", d, generation as i64);
+                    }
+                }
                 let snap = ValSnapshot {
                     generation,
                     genome_len: genomes[best_i].len(),
@@ -374,16 +535,26 @@ pub fn evolve(
                     val_ops,
                     unigram_val_bpb: baselines_val.unigram_bpb,
                     gap_vs_unigram: v - baselines_val.unigram_bpb,
-                    preview_text: text,
-                    preview_heat: heat,
-                    preview_chars: chars,
+                    preview_text: preview.text,
+                    preview_heat: preview.heat,
+                    preview_chars: preview.chars,
                     preview_bpb,
+                    context_sensitivity: ctx_sens,
+                    context_dependence: ctx_dep,
+                    chem: Some(chem.clone()),
                 };
                 if let Err(e) = c.record_val(&snap) {
                     eprintln!("val checkpoint write failed: {e}");
                 } else {
                     eprintln!(
-                        "val snapshot gen {generation}: val_bpb={v:.4} preview_bpb={preview_bpb:.4} → {}",
+                        "val snapshot gen {generation}: val_bpb={v:.4} preview_bpb={preview_bpb:.4} ctx_sens={ctx_sens:.3e} ctx_dep={}{} → {}",
+                        ctx_dep.map(|d| format!("{d:.3e}")).unwrap_or_else(|| "n/a".into()),
+                        match (ctx_sens == 0.0, ctx_dep) {
+                            (true, Some(0.0)) => "  ⚠ CONSTANT MOTOR (emits one fixed prediction)",
+                            (false, Some(0.0)) =>
+                                "  ⚠ CLOCK (motor moves but never reads the sensor)",
+                            _ => "",
+                        },
                         c.val_latest_path().display()
                     );
                 }
@@ -401,6 +572,10 @@ pub fn evolve(
             best_val_score,
             gap_best_vs_unigram_train: best_bpb - baselines_train.unigram_bpb,
             gap_best_vs_markov1_train: best_bpb - baselines_train.markov1_bpb,
+            gap_best_vs_pos_marg_train: best_gap_marg,
+            median_gap_vs_pos_marg_train: median_gap_marg,
+            pos_marginal_train_bpb: baselines_train.pos_marginal_bpb,
+            pos_marginal_val_bpb: baselines_val.pos_marginal_bpb,
             constant_train_bpb: baselines_train.constant_bpb,
             unigram_train_bpb: baselines_train.unigram_bpb,
             markov1_train_bpb: baselines_train.markov1_bpb,
@@ -420,42 +595,70 @@ pub fn evolve(
             birth_n: last_birth.n_births,
             birth_entropy_before: last_entropy_before,
             birth_entropy_after: last_entropy_after,
-            birth_frac_residual: last_frac_residual,
+            birth_mean_mutation_events: last_mean_mut_events,
             birth_content_before: last_content_before,
             birth_content_after: last_content_after,
+            birth_cells_before: last_cells_before,
+            birth_cells_after: last_cells_after,
             birth_length_before: last_length_before,
             birth_length_after: last_length_after,
-            birth_frac_content_residual: last_frac_content_res,
-            birth_frac_length_residual: last_frac_length_res,
+            birth_frac_length_step: last_frac_length_step,
+            birth_chem_insn_frac: last_chem_insn_frac,
+            birth_frac_chem_exhausted: last_frac_chem_exhausted,
             train_offset_bits: off,
             select_temperature: sampler.temperature,
             select_pool: sampler.pool,
             select_effective_n: sampler.effective_n,
             prog_mean_eff_len: prog.as_ref().map(|p| p.mean_eff_prog_len),
+            prog_mean_params: prog.as_ref().map(|p| p.mean_params),
+            prog_mean_null_frac: prog.as_ref().map(|p| p.mean_null_frac),
+            prog_mean_dangling_frac: prog.as_ref().map(|p| p.mean_dangling_frac),
             prog_best_motor: prog.as_ref().map(|p| p.best_motor),
             prog_frac_copy_at_predict: prog.as_ref().map(|p| p.frac_copy_at_predict),
+            prog_frac_sensor_to_motor_lerp: prog.as_ref().map(|p| p.frac_sensor_to_motor_lerp),
             eval_ms,
             birth_ms: 0,
         };
 
         eprintln!(
-            "gen {generation:4} score={:.4} bpb={:.4} med={:.4} L={:.0}[{}..{}] gap_uni={:+.4} HΔ={:.3}→{:.3} res={:.0}% off_cp={} eval_ms={} val={}",
+            "gen {generation:4} score={:.4} bpb={:.4} gap_marg={:+.4} med_gap={:+.4} L={:.0}[{}..{}] cells={:.1}→{:.1} mut={:.2} dL={:.0}% chem={:.2}/{:.0}% off_cp={} eval_ms={} val={}",
             metrics.best_score,
             metrics.best_train_bpb,
-            metrics.median_train_bpb,
+            metrics.gap_best_vs_pos_marg_train,
+            metrics.median_gap_vs_pos_marg_train,
             metrics.mean_genome_len,
             metrics.min_genome_len,
             metrics.max_genome_len,
-            metrics.gap_best_vs_unigram_train,
-            metrics.birth_entropy_before,
-            metrics.birth_entropy_after,
-            100.0 * metrics.birth_frac_residual,
+            metrics.birth_cells_before,
+            metrics.birth_cells_after,
+            metrics.birth_mean_mutation_events,
+            100.0 * metrics.birth_frac_length_step,
+            metrics.birth_chem_insn_frac,
+            100.0 * metrics.birth_frac_chem_exhausted,
             off,
             eval_ms,
             best_val_bpb
                 .map(|v| format!("{v:.4}"))
                 .unwrap_or_else(|| "-".into()),
         );
+        // Always log chem census for gen-best (cheap; presence vs use).
+        eprintln!("  chem: {}", chem.summary_line());
+        if let Some(p) = prog.as_ref() {
+            // `eff_len` is the ratchet: `L` grows by duplication whether or not
+            // the copy ever runs, so watching length alone cannot tell growth
+            // from bloat. `dang` is the standing cost of position-independent
+            // addressing; `null` is the part of it that is pure waste.
+            eprintln!(
+                "  prog: eff_len={:.1} params={:.1} dang={:.3} null={:.3} nop={:.3} jmp={:.3} cond={:.3}",
+                p.mean_eff_prog_len,
+                p.mean_params,
+                p.mean_dangling_frac,
+                p.mean_null_frac,
+                p.mean_nop_frac,
+                p.mean_jmp_frac,
+                p.frac_sensor_to_motor_lerp,
+            );
+        }
 
         if let Some(path) = &metrics_path {
             append_metrics(path, &metrics)?;
@@ -463,12 +666,16 @@ pub fn evolve(
         // TB gen scalars deferred until after birth so we flush once per gen.
         history.push(metrics);
 
-        if cfg.early_stop_patience > 0 && gens_without_improve >= cfg.early_stop_patience {
+        if cfg.early_stop_patience > 0
+            && cfg.val_every > 0
+            && gens_without_improve >= cfg.early_stop_patience
+        {
             eprintln!(
-                "early stop at gen {generation}: no best_score improve ≥ {} for {} gens (best_score={:.6} bpb={:.6})",
+                "early stop at gen {generation}: no held-out val_bpb improve ≥ {} for {} gens \
+                 (best val_bpb={:.6}, best train bpb={:.6})",
                 cfg.early_stop_delta,
                 cfg.early_stop_patience,
-                global_best_train_score,
+                best_val_plateau,
                 global_best_train_bpb
             );
             stopped_early = true;
@@ -506,33 +713,48 @@ pub fn evolve(
                 .par_iter()
                 .enumerate()
                 .map(|(child_id, &(pa, pb))| {
-                    let mut crng =
-                        stream_rng(seed, 1_000_000 + gen_u * 10_000 + child_id as u64);
+                    let mut crng = stream_rng(seed, 1_000_000 + gen_u * 10_000 + child_id as u64);
                     let parent = &genomes[pa];
-                    let (mut child, estats) = replicate_with_stats(&mut crng, parent, cfg);
+                    // Crossover splices **between** the organism's chemistry and
+                    // the harness background, so every birth gets exactly one
+                    // dose of each channel. Running the whole birth and then
+                    // topping it up again gave crossover children two content
+                    // doses and (before that was patched) two length rolls —
+                    // 25% of the population living under different physics from
+                    // the rest. Ordering matters too: a dose applied before the
+                    // transplant is partly overwritten by it, so the harness
+                    // goes last.
+                    let (mut child, chem) =
+                        crate::genome::replicate_chemistry(&mut crng, parent, cfg);
                     if crossover_p > 0.0 && crng.gen_bool(crossover_p) {
                         child = crossover(&mut crng, &child, &genomes[pb], 1.0);
-                        let before = crate::genome::pair_distance(parent, &child);
-                        let _ = crate::genome::apply_residual_entropy(
-                            &mut crng,
-                            &mut child,
-                            parent,
-                            cfg.birth_entropy_target,
-                            cfg.birth_length_entropy_target,
-                            cfg.n_min,
-                            cfg.n_max,
-                            cfg.birth_length_step_words,
-                            before,
-                        );
-                        crate::genome::finalize_zygote(&mut child, cfg.n_min, cfg.n_max);
                     }
+                    let before = crate::genome::pair_distance(parent, &child);
+                    let mut estats = crate::genome::apply_residual_entropy(
+                        &mut crng,
+                        &mut child,
+                        parent,
+                        cfg.mutation_physics(),
+                        cfg.n_min,
+                        cfg.n_max,
+                        before,
+                    );
+                    estats.chem = chem;
+                    // Clamps *before* `finalize_zygote`: it stamps `LEN_IDX`
+                    // from `child.len()`, so trimming afterwards would leave the
+                    // cell describing a length the tape no longer has. Both are
+                    // belt-and-braces — chemistry clamps through
+                    // `decode_length`, crossover keeps `parent_a`'s length, and
+                    // `length_step` refuses steps outside the band — so neither
+                    // is expected to fire.
                     if child.len() > cfg.n_max {
                         child.truncate(cfg.n_max);
                     }
                     while child.len() < cfg.n_min {
                         child.push(0.5);
                     }
-                    let delta = birth_delta(parent, &child);
+                    crate::genome::finalize_zygote(&mut child);
+                    let delta = birth_delta(parent, &child, estats.length_edit);
                     (child, delta, estats)
                 })
                 .collect::<Vec<_>>()
@@ -549,38 +771,47 @@ pub fn evolve(
         let mut sum_ca = 0.0;
         let mut sum_lb = 0.0;
         let mut sum_la = 0.0;
-        let mut n_res = 0usize;
-        let mut n_cres = 0usize;
-        let mut n_lres = 0usize;
+        let mut sum_cellb = 0.0;
+        let mut sum_cella = 0.0;
+        let mut sum_events = 0.0;
+        let mut n_lstep = 0usize;
+        let mut sum_chem_frac = 0.0;
+        let mut n_chem_exhausted = 0usize;
         for (child, delta, estats) in birth_results {
             birth_samples.push(delta);
             sum_before += estats.change_before_topup;
             sum_after += estats.change_after_topup;
             sum_cb += estats.content_before;
             sum_ca += estats.content_after;
+            sum_cellb += estats.cells_before as f64;
+            sum_cella += estats.cells_after as f64;
             sum_lb += estats.length_before;
             sum_la += estats.length_after;
-            if estats.residual_applied {
-                n_res += 1;
+            sum_events += estats.mutation_events as f64;
+            if estats.length_step_applied {
+                n_lstep += 1;
             }
-            if estats.content_residual_applied {
-                n_cres += 1;
+            if estats.chem.requested > 0 {
+                sum_chem_frac += estats.chem.insns as f64 / estats.chem.requested as f64;
             }
-            if estats.length_residual_applied {
-                n_lres += 1;
+            if estats.chem.exhausted {
+                n_chem_exhausted += 1;
             }
             next.push(child);
         }
         let nc = n_children.max(1) as f64;
         last_entropy_before = sum_before / nc;
         last_entropy_after = sum_after / nc;
-        last_frac_residual = n_res as f64 / nc;
+        last_mean_mut_events = sum_events / nc;
         last_content_before = sum_cb / nc;
         last_content_after = sum_ca / nc;
+        last_cells_before = sum_cellb / nc;
+        last_cells_after = sum_cella / nc;
         last_length_before = sum_lb / nc;
         last_length_after = sum_la / nc;
-        last_frac_content_res = n_cres as f64 / nc;
-        last_frac_length_res = n_lres as f64 / nc;
+        last_frac_length_step = n_lstep as f64 / nc;
+        last_chem_insn_frac = sum_chem_frac / nc;
+        last_frac_chem_exhausted = n_chem_exhausted as f64 / nc;
 
         let birth_ms = t_birth.elapsed().as_millis();
         last_birth = aggregate_births(&birth_samples);
@@ -593,13 +824,16 @@ pub fn evolve(
             last.birth_n = last_birth.n_births;
             last.birth_entropy_before = last_entropy_before;
             last.birth_entropy_after = last_entropy_after;
-            last.birth_frac_residual = last_frac_residual;
+            last.birth_mean_mutation_events = last_mean_mut_events;
             last.birth_content_before = last_content_before;
             last.birth_content_after = last_content_after;
+            last.birth_cells_before = last_cells_before;
+            last.birth_cells_after = last_cells_after;
             last.birth_length_before = last_length_before;
             last.birth_length_after = last_length_after;
-            last.birth_frac_content_residual = last_frac_content_res;
-            last.birth_frac_length_residual = last_frac_length_res;
+            last.birth_frac_length_step = last_frac_length_step;
+            last.birth_chem_insn_frac = last_chem_insn_frac;
+            last.birth_frac_chem_exhausted = last_frac_chem_exhausted;
         }
         if let Some(path) = &metrics_path {
             if let Some(last) = history.last() {
@@ -610,27 +844,91 @@ pub fn evolve(
             // Single TB write+flush per gen (gen metrics + birth wall times).
             log_gen_tb(tb, generation as i64, last);
             let _ = tb.add_scalar("wall/birth_ms", last.birth_ms as f64, generation as i64);
-            let _ = tb.add_scalar("birth/mean_mutation_rate", last.birth_mean_mutation_rate, generation as i64);
-            let _ = tb.add_scalar("birth/frac_identical", last.birth_frac_identical, generation as i64);
-            let _ = tb.add_scalar("birth/entropy_before", last.birth_entropy_before, generation as i64);
-            let _ = tb.add_scalar("birth/entropy_after", last.birth_entropy_after, generation as i64);
-            let _ = tb.add_scalar("birth/frac_residual", last.birth_frac_residual, generation as i64);
-            let _ = tb.add_scalar("birth/content_before", last.birth_content_before, generation as i64);
-            let _ = tb.add_scalar("birth/content_after", last.birth_content_after, generation as i64);
-            let _ = tb.add_scalar("birth/length_before", last.birth_length_before, generation as i64);
-            let _ = tb.add_scalar("birth/length_after", last.birth_length_after, generation as i64);
-            let _ = tb.add_scalar("birth/frac_content_residual", last.birth_frac_content_residual, generation as i64);
-            let _ = tb.add_scalar("birth/frac_length_residual", last.birth_frac_length_residual, generation as i64);
-            let _ = tb.add_scalar("data/train_offset_cp", last.train_offset_bits as f64, generation as i64);
+            let _ = tb.add_scalar(
+                "birth/mean_mutation_rate",
+                last.birth_mean_mutation_rate,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/frac_identical",
+                last.birth_frac_identical,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/entropy_before",
+                last.birth_entropy_before,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/entropy_after",
+                last.birth_entropy_after,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/mean_mutation_events",
+                last.birth_mean_mutation_events,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/content_before",
+                last.birth_content_before,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/content_after",
+                last.birth_content_after,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/cells_before",
+                last.birth_cells_before,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/cells_after",
+                last.birth_cells_after,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/length_log2_before",
+                last.birth_length_before,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/length_log2_after",
+                last.birth_length_after,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/frac_length_step",
+                last.birth_frac_length_step,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/chem_insn_frac",
+                last.birth_chem_insn_frac,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/frac_chem_exhausted",
+                last.birth_frac_chem_exhausted,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "data/train_offset_cp",
+                last.train_offset_bits as f64,
+                generation as i64,
+            );
             let _ = tb.flush();
         }
 
         genomes = next;
     }
 
-    let final_val = score_genome_full(
+    let final_val = score_genome_windowed_full(
         &global_best_g,
         &val,
+        cfg.train_bytes,
         cfg.ops_per_bit,
         cfg.eps,
         cfg.hard_ops_budget,
@@ -658,6 +956,45 @@ pub fn evolve(
     })
 }
 
+fn log_chem_tb(tb: &mut TbLogger, step: i64, chem: &crate::chem::ChemProfile) {
+    let _ = tb.add_scalar("chem/static_non_nop_frac", chem.static_non_nop_frac, step);
+    let _ = tb.add_scalar(
+        "chem/block_mac_cost_frac",
+        chem.dynamic_block_mac_cost_frac,
+        step,
+    );
+    let _ = tb.add_scalar(
+        "chem/block_mac_optimal_fires",
+        chem.block_mac_optimal_fires as f64,
+        step,
+    );
+    let _ = tb.add_scalar(
+        "chem/block_mac_suboptimal_fires",
+        chem.block_mac_suboptimal_fires as f64,
+        step,
+    );
+    let dyn_total: u64 = chem.dynamic_counts.iter().sum();
+    let _ = tb.add_scalar("chem/dynamic_ops", dyn_total as f64, step);
+    for (i, &c) in chem.dynamic_counts.iter().enumerate() {
+        // Keep the named bins (scalar 0..7 and block_mac at 15) even at zero;
+        // drop only the genuinely reserved ones.
+        if c == 0 && (8..15).contains(&i) {
+            continue;
+        }
+        let name = chem.opcode_names.get(i).map(|s| s.as_str()).unwrap_or("?");
+        let _ = tb.add_scalar(&format!("chem/dyn/{name}"), c as f64, step);
+    }
+    for (i, &c) in chem
+        .static_counts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !(8..15).contains(i))
+    {
+        let name = chem.opcode_names.get(i).map(|s| s.as_str()).unwrap_or("?");
+        let _ = tb.add_scalar(&format!("chem/static/{name}"), c as f64, step);
+    }
+}
+
 fn log_gen_tb(tb: &mut TbLogger, step: i64, m: &GenMetrics) {
     let pairs: Vec<(&str, f64)> = vec![
         ("fitness/best_score", m.best_score),
@@ -665,8 +1002,22 @@ fn log_gen_tb(tb: &mut TbLogger, step: i64, m: &GenMetrics) {
         ("fitness/median_train_bpb", m.median_train_bpb),
         ("fitness/mean_train_bpb", m.mean_train_bpb),
         ("fitness/median_score", m.median_score),
-        ("fitness/gap_best_vs_unigram_train", m.gap_best_vs_unigram_train),
-        ("fitness/gap_best_vs_markov1_train", m.gap_best_vs_markov1_train),
+        (
+            "fitness/gap_best_vs_unigram_train",
+            m.gap_best_vs_unigram_train,
+        ),
+        (
+            "fitness/gap_best_vs_markov1_train",
+            m.gap_best_vs_markov1_train,
+        ),
+        (
+            "fitness/gap_best_vs_pos_marg_train",
+            m.gap_best_vs_pos_marg_train,
+        ),
+        (
+            "fitness/median_gap_vs_pos_marg_train",
+            m.median_gap_vs_pos_marg_train,
+        ),
         ("compute/best_ops", m.best_ops as f64),
         ("compute/mean_ops", m.mean_ops),
         ("compute/best_compute", m.best_compute),
@@ -676,6 +1027,8 @@ fn log_gen_tb(tb: &mut TbLogger, step: i64, m: &GenMetrics) {
         ("wall/eval_ms", m.eval_ms as f64),
         ("baseline/unigram_train_bpb", m.unigram_train_bpb),
         ("baseline/markov1_train_bpb", m.markov1_train_bpb),
+        ("baseline/pos_marginal_train_bpb", m.pos_marginal_train_bpb),
+        ("baseline/pos_marginal_val_bpb", m.pos_marginal_val_bpb),
         ("select/temperature", m.select_temperature),
         ("select/pool", m.select_pool as f64),
         ("select/effective_n", m.select_effective_n),
@@ -689,8 +1042,24 @@ fn log_gen_tb(tb: &mut TbLogger, step: i64, m: &GenMetrics) {
     if let Some(v) = m.best_val_score {
         let _ = tb.add_scalar("fitness/best_val_score", v, step);
     }
-    if let Some(v) = m.prog_mean_eff_len {
-        let _ = tb.add_scalar("program/mean_eff_len", v, step);
+    // Every optional program metric, not just the first one: these exist to
+    // make a stalled run interpretable, and a metric that never reaches
+    // TensorBoard cannot do that.
+    for (tag, v) in [
+        ("program/mean_eff_len", m.prog_mean_eff_len),
+        ("program/mean_params", m.prog_mean_params),
+        ("program/mean_null_frac", m.prog_mean_null_frac),
+        ("program/mean_dangling_frac", m.prog_mean_dangling_frac),
+        ("program/best_motor", m.prog_best_motor),
+        ("program/frac_copy_at_predict", m.prog_frac_copy_at_predict),
+        (
+            "program/frac_sensor_to_motor_lerp",
+            m.prog_frac_sensor_to_motor_lerp,
+        ),
+    ] {
+        if let Some(v) = v {
+            let _ = tb.add_scalar(tag, v, step);
+        }
     }
     // Caller flushes once after birth tags (or immediately if no birth this gen).
 }

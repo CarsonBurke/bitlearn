@@ -10,7 +10,7 @@
 //!    ```
 //!    If all gated scores are equal, weights are uniform on the gate.
 //!
-//! Default `select_frac=0.5` is the classic “top half, then soft weights” setup.
+//! Default `select_frac=0.25`, `select_temp=0.1`: top quarter gate, peaky softmax.
 
 use rand::Rng;
 
@@ -58,7 +58,10 @@ impl RankExpSampler {
         }
 
         let s_min = gate_scores.iter().cloned().fold(f64::INFINITY, f64::min);
-        let s_max = gate_scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let s_max = gate_scores
+            .iter()
+            .cloned()
+            .fold(f64::NEG_INFINITY, f64::max);
         let range = (s_max - s_min).max(0.0);
 
         // Softmax on pref = -score. τ scales with score range so the knob is scale-free.
@@ -133,7 +136,10 @@ impl RankExpSampler {
     pub fn sample_parent<R: Rng + ?Sized>(&self, rng: &mut R, ranked: &[usize]) -> usize {
         let r = self.sample_rank(rng);
         // Only the gated prefix is valid.
-        ranked.get(r.min(self.pool.saturating_sub(1))).copied().unwrap_or(0)
+        ranked
+            .get(r.min(self.pool.saturating_sub(1)))
+            .copied()
+            .unwrap_or(0)
     }
 }
 

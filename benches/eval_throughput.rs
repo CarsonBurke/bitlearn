@@ -11,7 +11,7 @@ use bitlearn::rng::stream_rng;
 fn cfg(pop: usize, n: usize, n_max: usize, hard: usize, device: Device) -> Config {
     Config {
         n_init: n,
-        n_min: n.min(512),
+        n_min: n.min(1024),
         n_max,
         pop,
         ops_per_bit: 0,
@@ -23,7 +23,13 @@ fn cfg(pop: usize, n: usize, n_max: usize, hard: usize, device: Device) -> Confi
     }
 }
 
-fn time_cuda(label: &str, genomes: &[Vec<f32>], stream: &bitlearn::data::CpSlice<'_>, c: &Config, trials: usize) {
+fn time_cuda(
+    label: &str,
+    genomes: &[Vec<f32>],
+    stream: &bitlearn::data::CpSlice<'_>,
+    c: &Config,
+    trials: usize,
+) {
     // warmup
     let _ = evaluate_pop(genomes, stream, c);
     let mut ms = Vec::new();
@@ -62,16 +68,18 @@ fn main() {
     println!("=== bitlearn eval throughput (post-perf) ===");
     println!("stream_cps={train_cps} hard_ops={hard}");
 
-    // Match full_cp2 early gens: L≈512, pop=16384, n_max was 8192
+    // Shipped early-gen shape: L = n_min = 1024 (an absolute address names any
+    // cell in `ADDR_ABS_WINDOW`, so `Config::validate` rejects shorter tapes),
+    // pop=16384.
     for &(pop, n, n_max, label) in &[
-        (1024usize, 512usize, 8192usize, "small_smoke"),
-        (4096, 512, 8192, "mid_4k"),
-        (16384, 512, 8192, "full_cp2_like_n8192"),
-        (16384, 512, 16384, "full_n16384_pad"),
+        (1024usize, 1024usize, 8192usize, "small_smoke"),
+        (4096, 1024, 8192, "mid_4k"),
+        (16384, 1024, 8192, "full_cp2_like_n8192"),
+        (16384, 1024, 16384, "full_n16384_pad"),
     ] {
         let mut rng = stream_rng(1, 0);
         let genomes = init_population(&mut rng, pop, n, 0.5, 6);
-        let mut c = cfg(pop, n, n_max, hard, Device::Cuda);
+        let c = cfg(pop, n, n_max, hard, Device::Cuda);
         c.validate().unwrap();
         match evaluate_pop(&genomes, &sl, &c) {
             Ok(_) => time_cuda(label, &genomes, &sl, &c, 3),
@@ -81,12 +89,12 @@ fn main() {
 
     // CPU single-agent val-like: one genome, 4M ops, longer stream
     let mut rng = stream_rng(2, 0);
-    let g = init_population(&mut rng, 1, 512, 1.0, 6);
+    let g = init_population(&mut rng, 1, 1024, 1.0, 6);
     let val_cps = 16384.min(stream.n_cp());
     // extend stream for val length
     let long = CpStream::from_str(&"abcdefghij".repeat(2000));
     let val = long.slice(0, 16384.min(long.n_cp()));
-    let cpu_cfg = cfg(1, 512, 16384, hard, Device::Cpu);
+    let cpu_cfg = cfg(1, 1024, 16384, hard, Device::Cpu);
     let t0 = Instant::now();
     let s = evaluate_pop_cpu(&g, &val, &cpu_cfg);
     let dt = t0.elapsed();

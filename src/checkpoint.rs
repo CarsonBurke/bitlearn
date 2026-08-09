@@ -4,6 +4,8 @@
 //! ```text
 //! best_genome.json       # global best (train score); always current champion
 //! last_gen_best.json     # best of the most recent generation (overwritten)
+//! chem_latest.json       # chemistry census for last gen's train best
+//! chem_history.jsonl     # append-only chemistry per gen
 //! val_history.jsonl      # one JSON object per validation episode
 //! val_latest.json        # last validation snapshot (easy to open)
 //! ```
@@ -14,7 +16,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::chem::{eval_genome_trace, EvalStats};
+use crate::chem::{
+    context_dependence, context_sensitivity, eval_genome_trace, ChemProfile, EvalStats,
+};
 use crate::data::CpSlice;
 
 /// How many validation snapshots to keep in the ring (also full history in jsonl).
@@ -40,6 +44,8 @@ pub struct ValSnapshot {
     pub train_score: f64,
     pub val_bpb: f64,
     pub val_score: f64,
+    /// Ops executed **per life**, averaged over the val windows — not the total
+    /// across the episode. Directly comparable to a train score's `best_ops`.
     pub val_ops: usize,
     pub unigram_val_bpb: f64,
     pub gap_vs_unigram: f64,
@@ -48,7 +54,35 @@ pub struct ValSnapshot {
     /// Same length heat digits (surprisal decile).
     pub preview_heat: String,
     pub preview_chars: Vec<ValPreviewChar>,
+    /// bpb of the **first val window life in full**, not of the rendered prefix.
+    /// Close to `val_bpb` (which pools all windows) by construction; a large gap
+    /// means the windows differ, not that the preview is a different protocol.
     pub preview_bpb: f64,
+    /// Mean per-lane variance of the emitted motor probabilities across the
+    /// preview. `0.0` means the champion emits one fixed prediction forever —
+    /// the `runs/full_cp5` collapse mode, not slow learning.
+    #[serde(default)]
+    pub context_sensitivity: f64,
+    /// Mean |Δp| between two disjoint val windows. `Some(0.0)` means the output
+    /// is a function of time alone: the organism never reads its sensor. This is
+    /// the metric that separates a real predictor from a clock. `None` when the
+    /// val stream is too short to supply a second disjoint window.
+    ///
+    /// `Option` rather than a NaN sentinel: `serde_json` writes NaN as `null`,
+    /// which `#[serde(default)]` does *not* rescue — deserializing `null` into
+    /// `f64` fails, making the whole history file unreadable.
+    #[serde(default)]
+    pub context_dependence: Option<f64>,
+    #[serde(default)]
+    pub chem: Option<ChemProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChemSnapshot {
+    pub generation: usize,
+    pub train_bpb: f64,
+    pub train_score: f64,
+    pub chem: ChemProfile,
 }
 
 pub struct RunCheckpoints {
@@ -111,6 +145,27 @@ impl RunCheckpoints {
         serde_json::to_writer_pretty(latest, snap).map_err(json_io)?;
         Ok(())
     }
+
+    pub fn chem_latest_path(&self) -> PathBuf {
+        self.run_dir.join("chem_latest.json")
+    }
+
+    pub fn chem_history_path(&self) -> PathBuf {
+        self.run_dir.join("chem_history.jsonl")
+    }
+
+    /// Overwrite chem_latest + append chem_history (tiny JSON).
+    pub fn record_chem(&self, snap: &ChemSnapshot) -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.chem_history_path())?;
+        serde_json::to_writer(&mut f, snap).map_err(json_io)?;
+        f.write_all(b"\n")?;
+        let latest = File::create(self.chem_latest_path())?;
+        serde_json::to_writer_pretty(latest, snap).map_err(json_io)?;
+        Ok(())
+    }
 }
 
 fn save_genome_json(path: &Path, genome: &[f32]) -> std::io::Result<()> {
@@ -143,36 +198,58 @@ fn json_io(e: serde_json::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, e)
 }
 
-/// Build a cheap validation preview from a short prefix of the val stream.
+/// Validation preview: one **full-length** val life, rendered truncated.
+///
+/// The life must span a whole `window_bytes` window even though only the first
+/// `max_cps` characters are shown. `hard_ops_budget` is a per-life total split
+/// across the life's steps, so a 96-codepoint preview life would run at a
+/// several-hundred-fold larger ops-per-step share than the organism was ever
+/// selected under — which is why `preview_bpb` used to bear no relation to
+/// `val_bpb`. Render a slice of the real life instead of living a slice.
+#[derive(Debug, Clone)]
+pub struct ValPreview {
+    /// Stats for the whole window life, not just the rendered prefix.
+    pub stats: EvalStats,
+    /// True characters in order.
+    pub text: String,
+    /// Same-length heat digits (surprisal decile).
+    pub heat: String,
+    pub chars: Vec<ValPreviewChar>,
+    pub bpb: f64,
+    /// See [`context_sensitivity`]: 0.0 ⇒ the motor never moves at all.
+    pub context_sensitivity: f64,
+    /// See [`context_dependence`]: `Some(0.0)` ⇒ output is a function of time,
+    /// not input. `None` when the val stream has no second disjoint window.
+    pub context_dependence: Option<f64>,
+}
+
 pub fn build_val_preview(
     genome: &[f32],
     val: &CpSlice<'_>,
+    window_bytes: usize,
     ops_per_step: usize,
     eps: f64,
     hard_ops_budget: usize,
     max_cps: usize,
-) -> (EvalStats, String, String, Vec<ValPreviewChar>, f64) {
-    let n = val.n_cp.min(max_cps);
-    if n == 0 {
-        return (
-            EvalStats::default(),
-            String::new(),
-            String::new(),
-            Vec::new(),
-            f64::INFINITY,
-        );
-    }
-    let preview = CpSlice {
-        bits: &val.bits[..n * crate::config::CP_BITS],
-        byte_lens: &val.byte_lens[..n],
-        n_cp: n,
+) -> ValPreview {
+    let mut windows = val.byte_windows(window_bytes);
+    let Some(first) = windows.next().filter(|w| w.n_cp > 0) else {
+        return ValPreview {
+            stats: EvalStats::default(),
+            text: String::new(),
+            heat: String::new(),
+            chars: Vec::new(),
+            bpb: f64::INFINITY,
+            context_sensitivity: 0.0,
+            context_dependence: None,
+        };
     };
-    let (stats, trace) = eval_genome_trace(genome, &preview, ops_per_step, eps, hard_ops_budget);
+    let (stats, trace) = eval_genome_trace(genome, &first, ops_per_step, eps, hard_ops_budget);
     let preview_bpb = stats.bpb();
     let mut text = String::new();
     let mut heat = String::new();
-    let mut chars = Vec::with_capacity(trace.len());
-    for rec in &trace {
+    let mut chars = Vec::with_capacity(trace.len().min(max_cps));
+    for rec in trace.iter().take(max_cps) {
         let ch = char::from_u32(rec.true_cp).unwrap_or('\u{FFFD}');
         let disp = match ch {
             '\n' => "↵".to_string(),
@@ -196,5 +273,69 @@ pub fn build_val_preview(
             match_map: rec.true_cp == rec.pred_cp,
         });
     }
-    (stats, text, heat, chars, preview_bpb)
+    // Second, disjoint window of the same val stream: if the champion emits the
+    // identical sequence on both, its output does not depend on its input.
+    let dependence = windows.next().filter(|w| w.n_cp > 0).map(|other| {
+        context_dependence(genome, &first, &other, ops_per_step, eps, hard_ops_budget)
+    });
+
+    ValPreview {
+        context_sensitivity: context_sensitivity(&trace),
+        context_dependence: dependence,
+        stats,
+        text,
+        heat,
+        chars,
+        bpb: preview_bpb,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(dep: Option<f64>) -> ValSnapshot {
+        ValSnapshot {
+            generation: 3,
+            genome_len: 512,
+            train_bpb: 5.8,
+            train_score: 6.1,
+            val_bpb: 5.79,
+            val_score: 6.0,
+            val_ops: 12,
+            unigram_val_bpb: 13.8,
+            gap_vs_unigram: -8.0,
+            preview_text: "abc".into(),
+            preview_heat: "234".into(),
+            preview_chars: Vec::new(),
+            preview_bpb: 5.5,
+            context_sensitivity: 0.0,
+            context_dependence: dep,
+            chem: None,
+        }
+    }
+
+    /// `val_history.jsonl` must survive a round-trip. A NaN sentinel here would
+    /// serialize to `null`, which `#[serde(default)]` does not rescue for a bare
+    /// `f64` — one short val stream would make the whole history unreadable.
+    #[test]
+    fn val_snapshot_round_trips_with_and_without_dependence() {
+        for dep in [None, Some(0.0), Some(0.125)] {
+            let s = serde_json::to_string(&snap(dep)).expect("serialize");
+            let back: ValSnapshot = serde_json::from_str(&s).expect("deserialize");
+            assert_eq!(back.context_dependence, dep, "json was: {s}");
+        }
+    }
+
+    /// Old snapshots written before these fields existed must still load.
+    #[test]
+    fn val_snapshot_tolerates_missing_new_fields() {
+        let mut v = serde_json::to_value(snap(Some(0.5))).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("context_dependence");
+        obj.remove("context_sensitivity");
+        let back: ValSnapshot = serde_json::from_value(v).expect("deserialize legacy");
+        assert_eq!(back.context_dependence, None);
+        assert_eq!(back.context_sensitivity, 0.0);
+    }
 }

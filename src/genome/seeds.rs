@@ -9,7 +9,8 @@
 
 use rand::Rng;
 
-use crate::chem::{encode_addr, encode_opcode, Opcode};
+use crate::chem::isa::{ADDR_ABS_WINDOW, ADDR_FINE_REACH};
+use crate::chem::{encode_addr, encode_addr_at, encode_ip, encode_opcode, Opcode};
 use crate::config::{
     encode_k, BULK_START, CP_BITS, INSN_STRIDE, IP_IDX, K_IN_IDX, K_OUT_IDX, LEN_IDX, MOTOR_BASE,
     SENSOR_BASE, SENSOR_IDX,
@@ -30,12 +31,19 @@ pub fn predictor_words() -> usize {
 ///
 /// Placed **after** the predictor island so mutator sites never overwrite
 /// the lag-1 COPY program. Aligned to `INSN_STRIDE` within free bulk.
+///
+/// **A fixed address, not `n/2`.** It used to be the latter, which made the
+/// replication entry point literally a fraction of genome length — the same
+/// disease as the old `decode_addr`, on the control-flow axis: every length
+/// change moved where replication began. It also has to sit inside
+/// [`crate::chem::isa::ADDR_ABS_WINDOW`] so a jump to it is absolute and
+/// therefore position-independent. `n` is kept in the signature only to clamp
+/// on tapes shorter than the entry, which `n_min` already precludes.
 pub fn replicate_entry(n: usize) -> usize {
     let after_pred = BULK_START + predictor_words() * INSN_STRIDE;
-    let raw = (n / 2).max(after_pred + INSN_STRIDE);
-    let aligned = raw - (raw.saturating_sub(BULK_START) % INSN_STRIDE);
-    let max_at = n.saturating_sub(INSN_STRIDE);
-    aligned.min(max_at).max(after_pred.min(max_at))
+    let at = after_pred + INSN_STRIDE;
+    debug_assert!(at < crate::chem::isa::ADDR_ABS_WINDOW);
+    at.min(n.saturating_sub(INSN_STRIDE))
 }
 
 /// Blank bulk with ports initialized (k_in=k_out=1, length proposal = n).
@@ -52,7 +60,7 @@ pub fn blank_genome(n: usize) -> Vec<f32> {
         g[i] = 0.5;
     }
     if n > IP_IDX {
-        g[IP_IDX] = encode_addr(predict_entry(n), n);
+        g[IP_IDX] = encode_ip(predict_entry(n));
     }
     if n > K_IN_IDX {
         g[K_IN_IDX] = encode_k(1);
@@ -61,19 +69,25 @@ pub fn blank_genome(n: usize) -> Vec<f32> {
         g[K_OUT_IDX] = encode_k(1);
     }
     if n > LEN_IDX {
-        g[LEN_IDX] = encode_length(n, n, n.max(n));
+        g[LEN_IDX] = encode_length(n);
     }
     g
 }
 
+/// Plant one instruction word at `at`.
+///
+/// Operands are encoded **relative to `at`**, which is what makes a planted
+/// program relocatable. `encode_addr_at` panics on an unreachable target: for a
+/// seed that is a layout bug (state placed further than `ADDR_FINE_REACH` from
+/// the code that uses it), not a runtime condition.
 fn plant_insn(g: &mut [f32], n: usize, at: usize, op: Opcode, d: usize, a: usize, b: usize) {
     if at + INSN_STRIDE > n {
         return;
     }
     g[at] = encode_opcode(op);
-    g[at + 1] = encode_addr(d, n);
-    g[at + 2] = encode_addr(a, n);
-    g[at + 3] = encode_addr(b, n);
+    g[at + 1] = encode_addr_at(d, at);
+    g[at + 2] = encode_addr_at(a, at);
+    g[at + 3] = encode_addr_at(b, at);
 }
 
 /// Predictor stub: COPY each of the first codepoint's sensor bits → motor bits,
@@ -115,12 +129,23 @@ pub fn plant_mutating_replicator(g: &mut [f32], n: usize, n_sites: usize) {
     let prog_len = prog_words * INSN_STRIDE;
     let targets_start = (re + prog_len + INSN_STRIDE).min(n.saturating_sub(1));
 
+    // Mutator targets must be *nameable* from the instruction that writes them:
+    // either inside [`ADDR_ABS_WINDOW`], which any instruction can name from
+    // anywhere, or within `ADDR_FINE_REACH` of it. Spreading them across the
+    // whole tape (the old `n - targets_start`) was fine when an address was a
+    // fraction of `L`; it is a layout bug now, and `encode_addr_at` panics on
+    // it.
+    //
+    // The window is the `max` of the two, not the relative reach alone: the old
+    // form gave `min(n, re + 512) = 944`, which threw away the 80 cells between
+    // there and the absolute window that every site can name for free.
+    let reach_end = n.min((re + ADDR_FINE_REACH).max(ADDR_ABS_WINDOW));
+    let span = reach_end.saturating_sub(targets_start);
     for i in 0..n_sites {
         let at = re + i * INSN_STRIDE;
-        if at + INSN_STRIDE > n {
+        if at + INSN_STRIDE > n || span == 0 {
             break;
         }
-        let span = n.saturating_sub(targets_start).max(1);
         let dest = targets_start + ((i * 7 + 3) % span);
         // Never write over ports/patches or the predictor entry island.
         let dest = if dest < BULK_START || (dest >= pe && dest < pe + (CP_BITS + 1) * INSN_STRIDE) {
@@ -128,6 +153,13 @@ pub fn plant_mutating_replicator(g: &mut [f32], n: usize, n_sites: usize) {
         } else {
             dest
         };
+        // A seed that cannot name its own target plants nothing there rather
+        // than panicking: `n_sites` is a config knob (`--seed-mut-sites`), and a
+        // request the layout cannot honour is a quiet no-op, not a crash. The
+        // reachable maximum is pinned in `Config::validate`.
+        if encode_addr(dest, at).is_none() {
+            continue;
+        }
         plant_insn(g, n, at, Opcode::Copy, dest, SENSOR_IDX, SENSOR_IDX);
     }
     let halt_at = re + n_sites * INSN_STRIDE;
@@ -145,7 +177,7 @@ pub fn seed_predictor_mutating_replicator(n: usize, n_mut_sites: usize) -> Vec<f
     plant_predictor(&mut g, n);
     plant_mutating_replicator(&mut g, n, n_mut_sites);
     if n > LEN_IDX {
-        g[LEN_IDX] = encode_length(n, 512.min(n), n.max(512));
+        g[LEN_IDX] = encode_length(n);
     }
     if n > K_IN_IDX {
         g[K_IN_IDX] = encode_k(1);
@@ -163,7 +195,7 @@ pub fn seed_predictor_identity_replicator(n: usize) -> Vec<f32> {
     let re = replicate_entry(n);
     plant_insn(&mut g, n, re, Opcode::Jmp, 0, re, re);
     if n > LEN_IDX {
-        g[LEN_IDX] = encode_length(n, 512.min(n), n.max(512));
+        g[LEN_IDX] = encode_length(n);
     }
     if n > K_IN_IDX {
         g[K_IN_IDX] = encode_k(1);
@@ -227,29 +259,28 @@ pub fn init_population<R: Rng + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::genome::replicate::replicate;
     use crate::config::Config;
+    use crate::genome::replicate::replicate;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
     #[test]
     fn seed_shapes() {
-        let g = seed_predictor_mutating_replicator(512, 4);
-        assert_eq!(g.len(), 512);
+        let g = seed_predictor_mutating_replicator(1024, 4);
+        assert_eq!(g.len(), 1024);
         assert!(g.iter().all(|&x| (0.0..=1.0).contains(&x)));
     }
 
     #[test]
     fn mutating_seed_varies_under_replication() {
         let mut rng = ChaCha8Rng::seed_from_u64(1);
-        let parent = seed_predictor_mutating_replicator(512, 6);
+        let parent = seed_predictor_mutating_replicator(1024, 6);
         let cfg = Config {
-            n_init: 512,
-            n_min: 512,
-            n_max: 1024,
+            n_init: 1024,
+            n_min: 1024,
+            n_max: 2048,
             replication_ops: 64,
-            fallback_edits: 0,
-            birth_entropy_target: 0.05,
+            birth_mutation_cells: 2.0,
             ..Config::default()
         };
         let mut differed = false;
@@ -265,12 +296,15 @@ mod tests {
                 break;
             }
         }
-        assert!(differed, "mutating replicator seed should change under thermal noise");
+        assert!(
+            differed,
+            "mutating replicator seed should change under thermal noise"
+        );
     }
 
     #[test]
     fn replicate_entry_after_predictor() {
-        let n = 512;
+        let n = 1024;
         let pe = predict_entry(n);
         let re = replicate_entry(n);
         let pred_end = pe + predictor_words() * INSN_STRIDE;
@@ -281,8 +315,8 @@ mod tests {
     fn dual_seed_keeps_predictor_copies() {
         use crate::chem::isa::decode_opcode;
         use crate::chem::Opcode;
-        let g = seed_predictor_mutating_replicator(512, 6);
-        let pe = predict_entry(512);
+        let g = seed_predictor_mutating_replicator(1024, 6);
+        let pe = predict_entry(1024);
         // First few predictor words must still be COPY (not overwritten by mutator).
         for b in 0..CP_BITS {
             let at = pe + b * INSN_STRIDE;
@@ -292,5 +326,53 @@ mod tests {
                 "predictor word {b} clobbered"
             );
         }
+    }
+    /// Every mutator site the seed is asked for must actually be planted, and
+    /// `Config::validate` must reject a count the layout cannot name. Silently
+    /// dropping sites gives a seed with fewer mutators than the config says.
+    #[test]
+    fn every_requested_mutator_site_is_planted_up_to_the_validated_bound() {
+        use crate::chem::isa::{decode_addr, decode_opcode, ADDR_ABS_WINDOW};
+        use crate::chem::Opcode;
+
+        let n = 1024usize;
+        let re = replicate_entry(n);
+        let max_sites = (ADDR_ABS_WINDOW - (re + 2 * INSN_STRIDE)) / INSN_STRIDE;
+        for sites in [1usize, 6, 32, max_sites] {
+            let g = seed_predictor_mutating_replicator(n, sites);
+            for i in 0..sites {
+                let at = re + i * INSN_STRIDE;
+                assert_eq!(
+                    decode_opcode(g[at]),
+                    Opcode::Copy,
+                    "sites={sites} site {i} missing"
+                );
+                let dest = decode_addr(g[at + 1], at, n);
+                assert!(dest.is_some(), "sites={sites} site {i} target dangles");
+                assert!(
+                    dest.unwrap() >= BULK_START,
+                    "sites={sites} site {i} writes a port"
+                );
+            }
+            // Terminal spin.
+            let halt_at = re + sites * INSN_STRIDE;
+            assert_eq!(decode_opcode(g[halt_at]), Opcode::Jmp, "sites={sites}");
+        }
+
+        let ok = Config {
+            n_init: n,
+            n_min: n,
+            seed_mut_sites: max_sites,
+            ..Config::default()
+        };
+        assert!(ok.validate().is_ok(), "{:?}", ok.validate());
+        let too_many = Config {
+            seed_mut_sites: max_sites + 1,
+            ..ok.clone()
+        };
+        assert!(
+            too_many.validate().is_err(),
+            "unnameable site count was accepted"
+        );
     }
 }

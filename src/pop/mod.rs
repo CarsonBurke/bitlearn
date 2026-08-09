@@ -1,6 +1,6 @@
 //! Population evaluation, selection, and evolution loop.
 
-mod analytics;
+pub mod analytics;
 mod evolve;
 mod select;
 

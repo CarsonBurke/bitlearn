@@ -77,7 +77,9 @@ impl Corpus {
         let train = self.stream.slice_bytes_from(0, train_bytes);
         let val = self.stream.slice_bytes_from(train.n_cp, val_bytes);
         if train.is_empty() || val.is_empty() {
-            return Err(DataError::Msg("empty train or val after codepoint split".into()));
+            return Err(DataError::Msg(
+                "empty train or val after codepoint split".into(),
+            ));
         }
         Ok((train, val))
     }
@@ -190,7 +192,11 @@ fn load_dir(dir: &Path) -> Result<Corpus, DataError> {
         .filter(|p| p.is_file())
         .filter(|p| {
             matches!(
-                p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+                p.extension()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
                 "txt" | "bin" | "utf8" | "text" | "md"
             )
         })

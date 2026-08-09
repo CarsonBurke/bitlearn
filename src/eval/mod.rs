@@ -54,11 +54,7 @@ pub fn evaluate_pop(
 ///
 /// Only true-length cells are written (no full pad fill). Caller must size
 /// `out` to `pop * n_max`. Returns per-agent lengths.
-pub fn flatten_genomes_cell_major(
-    genomes: &[Vec<f32>],
-    n_max: usize,
-    out: &mut [f32],
-) -> Vec<u32> {
+pub fn flatten_genomes_cell_major(genomes: &[Vec<f32>], n_max: usize, out: &mut [f32]) -> Vec<u32> {
     let pop = genomes.len();
     debug_assert_eq!(out.len(), pop.saturating_mul(n_max));
     let mut lengths = vec![0u32; pop];

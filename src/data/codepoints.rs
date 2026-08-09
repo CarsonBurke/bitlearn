@@ -185,6 +185,56 @@ impl<'a> CpSlice<'a> {
         self.n_cp == 0
     }
 
+    /// Sub-window of codepoints `[start, start+len)` (clamped to this slice).
+    pub fn window(&self, start: usize, len: usize) -> CpSlice<'a> {
+        let start = start.min(self.n_cp);
+        let end = (start + len).min(self.n_cp);
+        CpSlice {
+            bits: &self.bits[start * CP_BITS..end * CP_BITS],
+            byte_lens: &self.byte_lens[start..end],
+            n_cp: end - start,
+        }
+    }
+
+    /// Split into `round(n_bytes / target_bytes)` consecutive windows of as near
+    /// as possible the same byte length, so each is a life in the *same* regime
+    /// as a `target_bytes` train window (within ~`1/(2k)` of it; exact at the
+    /// default 4:1 `val_bytes`:`train_bytes` ratio).
+    ///
+    /// This matters because `hard_ops_budget` is a **per-life total** that the
+    /// machine auto-splits across the life's prediction steps: a 4× longer slice
+    /// scored as one life runs at a 4× smaller ops-per-step share, i.e. it is a
+    /// different machine from the one selection ranked. Scoring held-out data as
+    /// several train-length lives keeps the share identical.
+    ///
+    /// Windows are sized `n_bytes / k` rather than exactly `target_bytes` so that
+    /// **nothing is dropped**. Cutting fixed `target_bytes` windows and
+    /// discarding the short tail loses up to a full window, and codepoints
+    /// overshoot the byte target by up to 3 bytes each, so wide-codepoint data
+    /// loses far more than the shortfall suggests: a 16386-byte all-CJK slice at
+    /// `target_bytes = 4096` cuts three 4098-byte windows and discards 25% of the
+    /// val set. Equal splitting keeps every window within a few tenths of a
+    /// percent of the target and scores all of it.
+    ///
+    /// A slice shorter than one window is yielded whole, so the iterator is never
+    /// empty on non-empty input.
+    pub fn byte_windows(&self, target_bytes: usize) -> ByteWindows<'a> {
+        let total = self.n_bytes();
+        // Round, not floor: `k = floor` leaves windows up to `target/(k−1)` too
+        // long (a 10.7× slice would cut ten 1.07× windows). Rounding minimises
+        // `|total/k − target|`, bounding the deviation by ~1/(2k).
+        let target_bytes = target_bytes.max(1);
+        let k = ((total as f64 / target_bytes as f64).round() as usize).max(1);
+        ByteWindows {
+            slice: *self,
+            // ceil so k windows always cover the slice; the last absorbs the
+            // rounding remainder.
+            target_bytes: total.div_ceil(k).max(1),
+            pos: 0,
+            left: k,
+        }
+    }
+
     pub fn n_bits(&self) -> usize {
         self.n_cp * CP_BITS
     }
@@ -198,6 +248,54 @@ impl<'a> CpSlice<'a> {
     pub fn cp_bits(&self, i: usize) -> &'a [u8] {
         let off = i * CP_BITS;
         &self.bits[off..off + CP_BITS]
+    }
+
+    /// Codepoint `i` as a scalar value, recomposed from its soft-bit plane.
+    ///
+    /// The inverse of [`cp_to_bits_array`]. Needed by any model that treats a
+    /// codepoint as an *atom* rather than as 21 independent bits — see the
+    /// categorical baselines in [`crate::fitness::baseline`].
+    #[inline]
+    pub fn cp(&self, i: usize) -> u32 {
+        self.cp_bits(i)
+            .iter()
+            .fold(0u32, |acc, &b| (acc << 1) | (b != 0) as u32)
+    }
+}
+
+/// Iterator returned by [`CpSlice::byte_windows`].
+#[derive(Debug, Clone)]
+pub struct ByteWindows<'a> {
+    slice: CpSlice<'a>,
+    target_bytes: usize,
+    pos: usize,
+    /// Windows still to yield. The last one absorbs everything left, so no
+    /// codepoint is ever dropped.
+    left: usize,
+}
+
+impl<'a> Iterator for ByteWindows<'a> {
+    type Item = CpSlice<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.pos;
+        if start >= self.slice.n_cp || self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let end = if self.left == 0 {
+            self.slice.n_cp
+        } else {
+            let mut end = start;
+            let mut bytes = 0usize;
+            while end < self.slice.n_cp && bytes < self.target_bytes {
+                bytes += self.slice.byte_lens[end] as usize;
+                end += 1;
+            }
+            end
+        };
+        self.pos = end;
+        Some(self.slice.window(start, end - start))
     }
 }
 
@@ -272,6 +370,114 @@ mod tests {
         let w = s.slice_bytes_from(2, 4); // "cdef" ≈ 4 bytes
         assert_eq!(w.n_cp, 4);
         assert_eq!(w.n_bytes(), 4);
+    }
+
+    #[test]
+    fn byte_windows_cover_everything_in_near_equal_pieces() {
+        let s = CpStream::from_str(&"abcdefghij".repeat(3)); // 30 ASCII bytes
+        let all = s.slice(0, s.n_cp());
+        let w: Vec<_> = all.byte_windows(7).collect();
+        assert_eq!(w.len(), 4, "30 bytes / 7 ≈ 4 lives");
+        assert_eq!(
+            w.iter().map(|x| x.n_cp).sum::<usize>(),
+            all.n_cp,
+            "dropped codepoints"
+        );
+        assert_eq!(w.iter().map(|x| x.n_bytes()).sum::<usize>(), all.n_bytes());
+    }
+
+    /// Wide codepoints overshoot the byte target, so cutting fixed-size windows
+    /// and discarding the short tail loses far more than the shortfall suggests.
+    /// A 16386-byte all-CJK val slice at 4096 used to drop 25% of the val set.
+    #[test]
+    fn wide_codepoints_do_not_lose_a_quarter_of_the_slice() {
+        let s = CpStream::from_str(&"中".repeat(5462)); // 3 bytes each = 16386
+        let all = s.slice(0, s.n_cp());
+        assert_eq!(all.n_bytes(), 16386);
+        let w: Vec<_> = all.byte_windows(4096).collect();
+        assert_eq!(w.len(), 4);
+        assert_eq!(
+            w.iter().map(|x| x.n_bytes()).sum::<usize>(),
+            16386,
+            "bytes dropped"
+        );
+        for x in &w {
+            let off = (x.n_bytes() as f64 / 4096.0 - 1.0).abs();
+            assert!(
+                off < 0.05,
+                "window {} bytes is {:.1}% off target",
+                x.n_bytes(),
+                100.0 * off
+            );
+        }
+    }
+
+    /// Every window must be a life in the same ops-per-step regime, i.e. within
+    /// a hair of the train window's byte size.
+    #[test]
+    fn windows_are_within_a_percent_of_the_train_window() {
+        // "aé😀b" is 8 bytes, so 2048 repeats is exactly 4 × 4096 — the default
+        // val:train ratio, where the split is exact.
+        let s = CpStream::from_str(&"aé😀b".repeat(2048));
+        let all = s.slice(0, s.n_cp());
+        let target = 4096;
+        assert_eq!(all.n_bytes(), 4 * target);
+        let w: Vec<_> = all.byte_windows(target).collect();
+        assert_eq!(w.len(), 4);
+        assert_eq!(w.iter().map(|x| x.n_cp).sum::<usize>(), all.n_cp);
+        for x in &w {
+            let off = (x.n_bytes() as f64 / target as f64 - 1.0).abs();
+            assert!(
+                off < 0.01,
+                "window {} bytes is {:.2}% off {target}",
+                x.n_bytes(),
+                100.0 * off
+            );
+        }
+    }
+
+    /// Worst case for the split is a half-integer ratio. The deviation must stay
+    /// bounded by ~1/(2k) — a fraction of a window, never a multiple like the
+    /// 4× regime gap that made val a different machine from train.
+    #[test]
+    fn half_integer_ratio_stays_within_the_bound() {
+        let target = 4096;
+        for k_half in [3usize, 5, 7, 9, 11] {
+            let bytes = k_half * target / 2;
+            let s = CpStream::from_str(&"a".repeat(bytes));
+            let all = s.slice(0, s.n_cp());
+            let w: Vec<_> = all.byte_windows(target).collect();
+            assert_eq!(w.iter().map(|x| x.n_cp).sum::<usize>(), all.n_cp, "dropped");
+            // 1/(2k) from the rounding, plus slack for the integer split (the
+            // last window absorbs up to k−1 bytes of remainder).
+            let bound = 1.0 / (2.0 * w.len() as f64) + 0.01;
+            for x in &w {
+                let off = (x.n_bytes() as f64 / target as f64 - 1.0).abs();
+                assert!(
+                    off <= bound,
+                    "k={} window {} off by {off:.4} > {bound:.4}",
+                    w.len(),
+                    x.n_bytes()
+                );
+            }
+        }
+    }
+
+    /// A slice shorter than one window is still yielded once — the iterator must
+    /// never be empty on non-empty input, or short val streams score as ∞.
+    #[test]
+    fn short_slice_yields_itself_once() {
+        let s = CpStream::from_str("abc");
+        let all = s.slice(0, s.n_cp());
+        let w: Vec<_> = all.byte_windows(4096).collect();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].n_cp, 3);
+    }
+
+    #[test]
+    fn empty_slice_yields_nothing() {
+        let s = CpStream::from_str("");
+        assert_eq!(s.slice(0, 0).byte_windows(16).count(), 0);
     }
 
     #[test]
