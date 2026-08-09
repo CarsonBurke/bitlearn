@@ -27,34 +27,40 @@ Evolutionary discovery of **bit programs** that compress a language bitstream un
 | Bulk | Single writable array; program = data |
 | Germline | \(G \in [0,1]^N\); \(C \leftarrow G\) at life start |
 | Inheritance | Darwinian: only \(G\) mutates across generations |
-| Unit of I/O | **Unicode codepoint** (never mid-UTF-8); each scalar = `CP_BITS=21` soft-bits |
-| Patch sizes | Soft `K_IN` / `K_OUT` → \(k \in 1..K_{\max}\) (\(K_{\max}=8\)); learned |
-| Sensor | Patch of last \(k_{\mathrm{in}}\) codepoints (padded left with 0) |
-| Motor | Patch of next \(k_{\mathrm{out}}\) codepoints (partial last patch OK) |
-| Stream | UTF-8 → codepoint stream; soft-bit planes are MSB-first scalars |
-| Predict | Teacher-forced codepoint patches; advance by \(k_{\mathrm{out}}\) |
-| Fitness | \(\mathrm{bpb} = \mathrm{NLL}_{\mathrm{bits}} / n_{\mathrm{utf8\_bytes}}\) of **scored** codepoints |
-| Budget | Hard total ISA ops per life; auto-split across remaining patch steps |
+| Unit of I/O | **Raw UTF-8 bit**, MSB-first. Nothing marks a character boundary |
+| Port widths | Soft `K_IN` / `K_OUT` → \(1..168\) **stream bits**, re-read every step |
+| Sensor | The last \(k_{\mathrm{in}}\) stream bits before the cursor (left-padded 0) |
+| Motor | The next \(k_{\mathrm{out}}\) stream bits, as independent Bernoullis |
+| Stream | UTF-8 bytes → bit stream; \(n_{\mathrm{bits}} = 8\,n_{\mathrm{bytes}}\) exactly |
+| Predict | Teacher-forced; advance by \(k_{\mathrm{out}}\) bits (partial tail OK) |
+| Fitness | \(\mathrm{bpb} = \mathrm{NLL}_{\mathrm{bits}} / n_{\mathrm{utf8\_bytes}}\) of **scored** bits |
+| Budget | Fixed per-step allowance `hard_ops_budget / n_bits`; a life is granted `allowance × steps` |
 | Selection | Rank by efficiency score; V-MPO-style top-half gate + score softmax; no elite clones by default |
 | Recurrence | Emergent: \(C\) is **not** wiped between steps |
 | Code/data split | Emergent only (locality + cost pressure) |
 
 ## Chemistry (fixed VM)
 
-### Layout (codepoint-aligned patches)
+### Layout (fixed ports, free bulk)
 
 ```
 C[0]              IP
 C[1]              LEN      (soft length proposal at birth)
-C[2]              K_IN     (soft → 1..=K_MAX context codepoints)
-C[3]              K_OUT    (soft → 1..=K_MAX predicted codepoints)
-C[4 .. 172)       SENSOR   (K_MAX * CP_BITS = 168 soft-bits)
-C[172 .. 340)     MOTOR    (K_MAX * CP_BITS = 168 soft-bits)
+C[2]              K_IN     (soft → 1..=168 context stream bits)
+C[3]              K_OUT    (soft → 1..=168 emitted stream bits)
+C[4 .. 172)       SENSOR   (168 soft-bits of revealed history)
+C[172 .. 340)     MOTOR    (168 soft-bits of prediction)
 C[340 ..]         bulk     (free)
 ```
 
 All cells writable. Protecting motor/sensor/code is the organism’s problem.
-Default seeds plant \(k_{\mathrm{in}}=k_{\mathrm{out}}=1\) and COPY sensor-plane → motor-plane (lag-1 codepoint).
+Default seeds plant \(k_{\mathrm{in}}=k_{\mathrm{out}}=8\) and COPY sensor lane → motor lane (lag-1 byte).
+
+**The 168-bit patch width is inherited, not derived.** It was `K_MAX × CP_BITS`
+under the codepoint head; it is kept so `BULK_START` stays at 340 and every
+`ADDR_ABS_WINDOW` argument, tile-alignment number and checkpoint in the tree
+keeps its meaning. Nothing in the physics privileges it now — it is simply how
+far back an organism may look and how far ahead it may commit.
 
 ### Instruction word
 
@@ -74,7 +80,10 @@ After a non-jump op, `IP ← (IP + INSN_STRIDE) % N`.
 ```
 u = floor(c * 2048)                    clamped to 2047
 u <  1024   ->  absolute   addr = u
-u >= 1024   ->  relative   addr = IP + (u - 1024) - 512      offsets [-512, +511]
+u >= 1024   ->  relative   addr = IP + rel_offset(u - 1024 - 512)
+                                       signed index in [-512, +511], mapped
+                                       linearly to +-384 and quadratically
+                                       beyond, out to +-16768 (see below)
 live iff 0 <= addr < N, else *dangling*
 ```
 
@@ -212,7 +221,7 @@ and never leaves. Four measurements locate why.
 
 *The prize is real and incremental.* Prequential (predict → score → update, so
 every figure is an honest compressed size) on held-out val at the shipping
-4096-byte life, conditioning on the low `m` bits of the previous codepoint:
+4096-byte life, conditioning on the low `m` bits of the previous byte:
 
 | m | 1 | 2 | 3 | 4 | 5 | 6 | 7+ |
 |---|---|---|---|---|---|---|-----|
@@ -349,25 +358,68 @@ every output cell clamps to 1.0. Non-saturating required mean cell < 1/4. The op
 was not a GEMM but a "fill tile with ones", incapable of representing any
 function of its inputs. Centered, a blank tape gives `x' ≈ 0` → the op is a
 no-op rather than a flood, and structured tiles mix and cancel in both directions.
-- If remaining step share or life budget `< cost`, the op is **skipped** (no write, charge 0, IP unchanged) so a later larger share can retry.
+- If the remaining step share or life budget `< cost`, the op is **skipped** (no write, charge 0, IP unchanged). Under the fixed per-step allowance no later share is larger, so an IP parked on an unaffordable word freezes the organism for its whole life — a real lethality, and the intended one: tile ops have to be *placed* affordably, not merely reached.
 
 All scalar results clamped to \([0,1]\).
 
-### Step cycle (one codepoint patch)
+### Step cycle (one emission)
 
-1. Read soft `K_IN` / `K_OUT` → \(k_{\mathrm{in}}, k_{\mathrm{out}} \in 1..K_{\max}\).
-2. Inject last \(k_{\mathrm{in}}\) codepoints (21 soft-bits each) into the sensor patch; left-pad with 0.
-3. Run ops share (fixed `ops_per_bit` or auto-split remaining hard budget over remaining steps).
-4. Read motor patch; accumulate BNLL vs true next \(k_{\mathrm{out}}\) codepoints (or partial tail).
-5. Advance stream position by \(k_{\mathrm{out}}\).
-6. bpb = total NLL bits / UTF-8 byte length of scored codepoints.
+1. Read soft `K_IN` / `K_OUT` → \(k_{\mathrm{in}}, k_{\mathrm{out}} \in 1..168\) **stream bits**.
+2. Inject the \(k_{\mathrm{in}}\) stream bits before the cursor into the sensor patch; left-pad with 0.
+3. Run the step's ops allowance (fixed `ops_per_step`, or auto = `hard_ops_budget / n_bits`).
+4. Read motor patch; accumulate BNLL vs the next \(k_{\mathrm{out}}\) stream bits (or partial tail).
+5. Advance the cursor by \(k_{\mathrm{out}}\) bits.
+6. bpb = total NLL bits / UTF-8 byte length of scored bits (`n_bits / 8`, exact).
+
+**Both widths are re-read every step**, so how far back the organism looks and
+how far ahead it commits are its own decisions *at each position*, not constants
+of the harness. At \(k_{\mathrm{out}} = 1\) the sensor holds the true prefix, the
+product over steps is the chain rule — an identity — and any distribution over
+the stream is expressible. Larger \(k_{\mathrm{out}}\) asserts the emitted bits
+are independent given the context that ended \(k_{\mathrm{out}}\) bits ago, and
+buys back steps. That trade is the design; it is priced in the cost model below
+and measured in `examples/representation_tax.rs`.
 
 ### Cost model
+
+**The allowance is per step, not per life.** `ops_per_step = hard_ops_budget /
+n_bits` (auto), the same number every step of the life, so an organism emitting
+`m` bits at a time runs `1/m` as many steps and is granted `1/m` of the compute:
+
+```text
+compute   = ops_per_step * n_steps + mem_coeff * L * n_pred
+score     = bpb + kappa * ln(1 + compute / hard_ops_budget)
+```
+
+This is the **only** place in the objective where `K_OUT` appears, and it is
+what makes emission length a decision rather than a free parameter. It used to
+ceil-split the remaining budget over the remaining steps, so every organism
+retired the same total however wide it emitted; nothing in the score could tell
+a one-bit emitter from a 168-bit one and `K_OUT` drifted.
+
+At `L = 1024`, `train_bytes = 4096` and the shipping constants the rent is
+0.1785 bpb at `m = 1`, 0.0386 at `m = 8`, 0.0117 at `m = 168` — a span of
+~0.17 bpb. Against it, committing 8 bits at once costs ~1.14 bpb of accuracy
+with a byte of context (`examples/representation_tax.rs`). So the trade is real
+and accuracy wins it *wherever accuracy is available*; early on, before any
+context is used, a constant emitter gains 1.9 bpb by moving from `m = 1` to
+`m = 8` (byte-phase parameters), so the pressure points at byte alignment first
+and back down only as prediction develops. Modulating `m` by position is how an
+organism gets both, and it can, because both widths are re-read every step.
+
+Wall clock is bounded, not raised: total ops are `allowance × steps ≤
+hard_ops_budget`, with equality only at `m = 1`. Read `hard_ops_budget` as the
+total for a one-bit emitter.
+
+Length pressure *strengthens* under this: both terms sit inside one `ln`, so a
+smaller ops term makes the mem term a larger share of the argument. The
+`n_min → n_max` gradient was 0.067 bpb when every life was granted the whole
+budget and is 0.108 bpb at `m = 8`.
 
 - Scalar ops (including NOP/JMP/reserved): **1** charged unit per executed instruction.
 - **BLOCK_MAC**: `cost = max(1, ceil(k³ / η · waste))` with **η=64** (bf16/TC efficiency assumption). Optimal aligned contiguous non-overlapping tiles → **64** (not raw 4096). Waste > 1 for unaligned bases, wrap tiles, or C∩A|B.
 - `run_ops(share)` spends **budget units** (not merely instruction count); expensive ops need a large enough share. An unaffordable instruction is refused **with the IP unchanged**, so a fixed share smaller than the pending word parks the machine permanently. Any driver that must advance exactly one instruction per external event (the replication chemistry, one word per injected noise bit) therefore prices the word first via `Machine::pending_cost()` — no constant works, since a live tile op's cost depends on operand alignment and contiguity (a misaligned base already costs 96, not the optimal 64).
-- Worst case for a single instruction is **`block_mac_cost_max()` = 2160** (33.75× waste: three misaligned bases, three tiles off the end, C∩A|B). Any budget that must be able to *finish* is floored at that, or it holds words it can never afford and aborts at instruction 0 with the tank full — which reads, in the metrics, exactly like a program that ran and did nothing. The prediction path needs no floor: auto-split raises the share as steps remain, so an expensive op retries rather than aborting.
+- Worst case for a single instruction is **`block_mac_cost_max()` = 2160** (33.75× waste: three misaligned bases, three tiles off the end, C∩A|B). Any budget that must be able to *finish* is floored at that, or it holds words it can never afford and aborts at instruction 0 with the tank full — which reads, in the metrics, exactly like a program that ran and did nothing. The **prediction path is deliberately not floored**: at the shipping config the per-step allowance is 128 units, which affords two optimally aligned tile ops (64 each) and the reference learner's whole body seven times over, but not a badly misaligned tile. That cliff is the point — `gemm_waste` exists to price geometry, and pricing it out of reach at the top end is the strongest form of that.
 - Locality is not mandatory in v1 addressing (full modulo-N), but waste charges suboptimal geometry.
 
 ### Chemistry census (gen best)
@@ -375,7 +427,7 @@ All scalar results clamped to \([0,1]\).
 Each generation profiles the train champion cheaply:
 
 - **Static** O(L/4): opcode bins at instruction-aligned bulk cells (presence).
-- **Dynamic** O(probe): ≤8k ops on a 32-cp prefix (use + cost + BLOCK_MAC opt/suboptimal fires).
+- **Dynamic** O(probe): ≤8k ops on a short byte prefix (use + cost + BLOCK_MAC opt/suboptimal fires).
 
 Written to `chem_latest.json` + `chem_history.jsonl`, TensorBoard `chem/*`, and a one-line gen log.
 
@@ -693,34 +745,128 @@ this: `cargo run --release --example mutation_load`.
 
 ### Held-out scoring runs train-length lives
 
-`hard_ops_budget` is a per-life total that the machine auto-splits over the life's
-prediction steps, so scoring a 4×-longer val stream as one life runs the organism
-at a 4×-smaller ops-per-step share — a different machine from the one selection
+The per-step allowance is `hard_ops_budget / n_bits`, read off the window being
+evaluated, so scoring a 4×-longer val stream as one life runs the organism at a
+4×-smaller ops-per-step share — a different machine from the one selection
 ranked. Val and the val preview are therefore scored as consecutive
 `train_bytes`-length lives, each with a fresh machine and the full budget. A
-trailing remainder too short for a full window is dropped for the same reason.
+trailing remainder too short for a full window is dropped for the same reason,
+and `baseline::report_windowed` drops the identical bytes so both sides of every
+comparison see the same stream.
+
+**Exactly train-length, not near-equal.** Splitting the whole slice into
+`round(total/target)` equal pieces loses nothing but leaves every window up to
+`1 + 1/(2k)` times `target` — 25% at the `val_bytes = 2·train_bytes` floor
+`Config::validate` allows, i.e. 20% off the training allowance, reintroducing
+the confound in the one place the design says there must not be one. The cost of
+dropping instead is at most `target − 1` bytes and exactly zero at the shipping
+16384/4096.
 
 ## Population dynamics
 
 1. Evaluate all individuals on a **shared** train bit slice (same bytes → fair ranks).
-2. Rank by train bpb ascending.
-3. Elite preserved.
-4. Fill remainder: V-MPO-style parent sample — hard top-`select_frac` gate, then
-   score-softmax inside with `τ = select_temp · (s_max−s_min)`; optional crossover; replicate.
+2. Rank by selection score ascending (`bpb` plus compute rent).
+3. Elites preserved — **off by default** (`--elite 0`); the gate already keeps
+   the best quarter eligible, so freezing individuals only removes variation.
+4. Fill remainder: parent sample (below); optional crossover; replicate.
 5. Periodic **val** eval of elites / best on held-out bits; report `val_bpb`.
 6. Stop: generations, target bpb, or wall clock.
+
+### Parent selection is order-based
+
+Selection reads the *ordering* of scores, never their numeric spacing. Two
+schemes, chosen with `--selection`:
+
+- **`rank`** (default) — hard top-`select_frac` gate, then exponential ranking
+  inside it with the decay length in ranks:
+  `w_r ∝ exp(−r / (select_rank_temp · pool))`. The effective parent count is
+  `≈ e · select_rank_temp · pool` — set by the configuration, with ties the only
+  thing that moves it and moving it *up* (a fully tied gate reads `pool`). Tied
+  scores share weight, because a converged population ties constantly and the
+  sort order is the genome index.
+- **`lexicase`** — ε-lexicase over `lexicase_cases` cases of the train window,
+  cut by `lexicase_case_mode`. No gate and no aggregate: each draw shuffles the
+  cases and filters until one candidate is left, so a specialist that is best on
+  one case parents even with a mediocre `bpb`. `ε` per case is the population's
+  median absolute deviation times `lexicase_eps_scale`. Compute rent is added to
+  every case error, so it still discriminates where `bpb` ties.
+
+  **The partition is the whole experiment.** Lexicase resolves organisms only as
+  far as its cases disagree about them. `contiguous` — stretches of text, the GP
+  reading — does not work here: the population is mostly constant emitters and
+  every stretch of English prefers the same constant, so the cases rank the
+  population identically and the first shuffled case already picks the aggregate
+  winner. `lane` (the default) puts bit `p` in case `p mod C`, which at `C = 8`
+  is exactly the eight bit-lanes of a UTF-8 byte — the axis the ladder
+  8.0 → 6.0846 → 5.0427 → 3.9789 actually runs along, and along which lane 0 is
+  ~0 bits on ASCII while lane 5 is ~1.
+
+  This is not a guess. Two 40-generation smokes at pop 16384 (jobs 1625/1626),
+  reading `select/effective_n_realized`:
+
+  | gen | rank | lexicase, contiguous |
+  |---|---|---|
+  | 0 | 2334.8 | 1.3 |
+  | 8 | 1267.8 | 161.9 |
+  | 16 | 1255.5 | 9.5 |
+  | 24 | 1520.1 | 6.3 |
+  | 32 | 1312.4 | 1947.5 |
+  | 38 | 2501.5 | 9.2 |
+
+  Contiguous-case lexicase reproduces the collapse the rank scheme was built to
+  remove, and does it *erratically* — the generations reading 1.3 and 9.2 are
+  argmax by another name. `examples/lexicase_cases.rs` measures the partitions
+  side by side on identical, truncation-advanced populations, reporting how often
+  two cases order the same pair of organisms oppositely.
+
+#### Why the score softmax was removed
+
+Selection used to be Boltzmann with `τ = select_temp · (s_max − s_min)` inside
+the gate. Because τ tracked the score *range*, the sampler sharpened exactly as
+the population converged. Measured on `runs/btcheck`:
+
+| | gen 0 | gen 24 | min |
+|---|---|---|---|
+| `select/pool` | 512 | 512 | 512 |
+| `select/effective_n` | 507.5 | **2.90** | **1.28** |
+| `select/temperature` | 3.905 | 0.0019 | 0.0006 |
+
+The schedule was inverted — near-uniform sampling while everything was equally
+bad, near-argmax exactly when the differences were subtle and noisy. That is
+fatal on this ladder specifically: the first rung out of the constant emitter is
+worth 0.026 bpb (`examples/online_prize`) against generation-to-generation window
+noise of sd 0.077 (`examples/selection_snr`). With ~2 effective parents a
+63%-accurate signal is a lineage lottery re-rolled every generation and no
+standing variation survives to accumulate. `runs/full_bit1` (job 1587, 16384
+agents, the last run under the old sampler) early-stopped at gen 270 with
+`val_bpb` 5.7785 — the byte-position marginal — flagged `CLOCK (motor moves but
+never reads the sensor)`, `ctx_dep` 0.0.
+
+`select/effective_n_realized` — `exp(H)` over the generation's actual parent
+draws — is the statistic to watch, and is reported for both schemes. It counts
+`pa` only (the lineage the child continues; `pb` donates material to the
+`crossover_p` share of births), and it carries a Miller-Madow correction, without
+which one draw per child over a whole gate reads a permanent ~8% low against the
+design value at `pop = 16384` — and ~22% low at a 512-agent pool.
 
 Default knobs (CLI-overridable):
 
 | Knob | Default |
 |------|---------|
-| `N` (bulk size) | 256 |
-| `pop` | 10_000 (smoke 512; full 100_000) |
-| `ops_per_bit` | 64 |
+| `n_init` / `n_min` (tape cells) | 1024 (= `ADDR_ABS_WINDOW`) |
+| `n_max` | 16_384 (= `ABSOLUTE_N_MAX`) |
+| `pop` | 10_000 (smoke 512; full 16_384) |
+| `hard_ops_budget` | 4_194_304 (per life, and the rent denominator) |
+| `ops_per_step` | 0 = **auto** → `hard_ops_budget / (8·train_bytes)`; 128 units/step at the defaults |
+| `mem_coeff` | 0.00525 |
 | `replication_ops` | 128 |
 | `seed_frac` | 0.5 |
-| `select_frac` | 0.25 (hard top-quarter gate, V-MPO-style) |
-| `select_temp` | 0.1 (softmax τ / gated score range; peaky) |
+| `selection` | `rank` (alternative: `lexicase`) |
+| `select_frac` | 0.25 (hard top-quarter gate; rank scheme only) |
+| `select_rank_temp` | 0.1 (decay length / gate size, in ranks → τ_r = 409.6 ranks, ~1113 effective parents at pop 16384; ties raise it, ceiling 4096) |
+| `lexicase_case_mode` | `lane` (bit `p` → case `p mod C`; alternative: `contiguous`) |
+| `lexicase_cases` | 16 |
+| `lexicase_eps_scale` | 1.0 (× per-case MAD; λ-ε-lexicase default) |
 | selection score | `bpb + κ·ln(1 + compute/B_ref)`, κ = 0.25 (additive compute rent, priced in bpb) |
 | `elite` | 0 (off; optional ablation only) |
 | `train_bytes` | 4096 |
@@ -767,77 +913,68 @@ Report also:
 2. **Unigram** empirical \(P(bit=1)\) on train slice (or per-byte-position later).  
 3. Optional **order-k Markov** on bits (k≤8) for a stronger floor.
 
-4. **Position-wise bit marginal** — Laplace `p[b]` per each of the 21 codepoint
-   lanes. This is the *strongest static predictor available for free*, and the
-   attractor evolution falls into.
+4. **Byte-position marginal** — Laplace `p[b]` for each of the 8 bit positions
+   within a byte. This is the *strongest static predictor available for free*
+   once an organism is byte-aligned, and the attractor evolution falls into.
 
-5. **Categorical unigram / order-1** over *whole codepoints* (`cat_unigram`,
-   `cat_markov1`). Unlike every line above, these are **not reachable by any
-   organism under the shipped head**, and that is why they are logged. See
+5. **Categorical unigram / order-1** over *whole bytes* (`cat_unigram`,
+   `cat_markov1`). These are logged as the rungs above the emitter — and on the
+   raw bit substrate they are **expressible**, which they were not before. See
    below.
 
 Baselines use **zero** organism ops; they bound “structure found.”
 
-### The head's ceiling (measured, unresolved)
+### The ladder (measured)
 
-Every predictor in this system — baselines 1–4 and every organism — is a product
-of 21 independent Bernoullis over a codepoint's binary expansion, because that
-is the shape of the motor patch. Such a product **cannot represent a categorical
-distribution**: it has no way to say "either `a` (0x61) or `b` (0x62)" without
-also putting mass on 0x60 and 0x63. The bits of a Unicode scalar value are an
-arbitrary positional code, not independent features, and the mutual information
-between lanes is discarded by construction.
+Under the codepoint head, every predictor in this system — baselines and
+organisms alike — was a product of 21 independent Bernoullis over a codepoint's
+binary expansion, because that was the shape of the motor patch. Such a product
+**cannot represent a categorical distribution**: no way to say "either `a`
+(0x61) or `b` (0x62)" without also putting mass on 0x60 and 0x63. The whole
+learnable prize inside that head measured **~0.11 bpb**, near-flat in window
+size, while a one-table categorical unigram paying full two-part freight cleared
+the best expressible organism by 0.71–0.90 bpb. The structure was in the data
+and unreachable through the I/O contract. That was a ceiling, and it is what the
+raw-bit substrate exists to remove.
 
-Measured with `bitlearn baseline` (in-sample per window, the same protocol as
-every other baseline):
+**It is removed by the chain rule, not by a bigger head.** At an emission width
+of one bit (`K_OUT` decoding to 1) the
+sensor holds the already-revealed prefix of the current byte, so the product
+over steps telescopes into the exact joint: a program mapping that prefix to a
+probability *is* a byte-level categorical model. `examples/representation_tax.rs`
+confirms the identity numerically — the `m = 1` row of its tax table reads
+0.0000 in every block, in-sample and held-out. Nothing about the contract stands
+between an organism and `cat_unigram` now; only the cost of building the
+multiplexer tree does. That is the difference between a ceiling and a climb.
 
-| | `pos_marginal` (head's oracle) | `cat_unigram` | `cat_markov1` |
-|---|---|---|---|
-| train | 5.8741 | **4.9378** | **3.8760** |
-| val   | 5.7885 | **4.7230** | **3.7709** |
+The ladder, end to end on one 65536-byte window (`examples/bit_ladder.rs`, every
+emitter row a real tape through `eval_genome`):
 
-This is not an artifact of leaving the categorical model's description unpaid.
-`examples/description_length.rs` charges both sides in full — the alphabet at 21
-bits per symbol plus a fitted magnitude per symbol, far more than a real coder
-would spend on sorted ASCII — and the unigram still clears the best expressible
-organism:
+| rung | bpb | how it is reached |
+|------|-----|-------------------|
+| blank tape | 8.0000 | nothing |
+| constant emitter, unaligned | 7.88 | tune the motor cells at any `m` |
+| **byte-aligned** constant emitter | **6.0846** | land `K_OUT` on a multiple of 8 — *one cell mutation* |
+| byte unigram (chain within the byte) | 5.0427 | `m = 1` plus a prefix→probability map |
+| byte order-1 (bigram over bytes) | 3.9789 | the above, conditioned on the previous byte |
 
-Each row averages 64 windows drawn at random from the train pool, `±` being the
-standard error of the mean:
+The first two rungs are worth 1.9 bpb between them and are reachable by the
+mutation operator with no program at all (`examples/reach_horizon.rs`) — against
+a 0.11 bpb *total* prize before. Every pressure in the score is now small
+against the ladder rather than comparable to it, which is the property the
+migration was for.
 
-| window | best organism (two-part total) | `cat_unigram` (two-part total) | gap |
-|--------|------|------|------|
-| 4096 B  | 5.9110 ± 0.0300 | **5.2009 ± 0.0356** | 0.71 |
-| 8192 B  | 5.9038 ± 0.0258 | **5.0686 ± 0.0279** | 0.84 |
-| 16384 B | 5.8516 ± 0.0198 | **4.9950 ± 0.0240** | 0.86 |
-| 65536 B | 5.8169 ± 0.0124 | **4.9127 ± 0.0151** | 0.90 |
+What has *not* changed is that the shipped reference organisms do not climb it
+yet: `learner/lag1_lerp` sits at 5.76–5.89 in `examples/description_length.rs`,
+short of the 5.04 unigram rung. The gap is now a construction problem, which
+evolution can work on, rather than a representational one, which it cannot.
 
-("best organism" is the better of the constant emitter and the lag-1 learner at
-that window — which one wins is itself the subject of the next section.)
-
-Two things follow, and they are why the population collapses:
-
-- The **entire learnable prize inside this head is ~0.11 bpb** (static marginal →
-  best expressible learner, refit per window), and it is near-flat in window
-  size: 0.120 / 0.117 / 0.106 / 0.110 across the four rows. That is a ~2%
-  improvement, and it costs ~90 correctly-addressed cells to assemble. The
-  degenerate emitter is within 2% of the frontier, so there is almost nothing
-  for selection to climb, and every other pressure in the score is comparable in
-  size to the entire prize.
-- A one-table categorical unigram, paying full freight, clears the best organism
-  by 0.75–0.90 bpb — seven to eight times the entire prize inside the head.
-  The structure is in the data; it is unreachable through the I/O contract.
-
-Caveat on how far to read these: both categorical lines are in-sample, like
-every baseline here, but `cat_markov1` is the optimistic one — `V^2` bigrams on
-a `V ~ 82` alphabet over a few thousand codepoints, so its held-out value is
-materially worse (not measured here). Neither reserves escape mass for unseen
-symbols, so neither is a valid code out of sample. **`cat_unigram` is the solid
-line**; `cat_markov1` is an in-sample bound. Evolve prints both as a
-`head ceiling val:` line every run.
-
-This is a design lock (`codepoint I/O`, 21 soft-bits) and changing it is a
-deliberate decision, not a bug fix.
+Caveat on how far to read the categorical lines: both are in-sample, and
+`cat_markov1` is the optimistic one — `V²` bigrams on a `V ~ 82` alphabet over a
+few thousand bytes, so its held-out value is materially worse (not measured
+here). Neither reserves escape mass for unseen symbols, so neither is a valid
+code out of sample. **`cat_unigram` is the solid line**; `cat_markov1` is an
+in-sample bound. Evolve prints both every run.
 
 ### Description length is measured, not charged
 
@@ -859,8 +996,8 @@ resolution the physics decodes it at (`chem::CellRole`):
 | opcode cell | 4 | `log2(NUM_OPCODES)` |
 | address cell | 11 | `log2(ADDR_UNITS)` |
 | IP | `log2(n)` | one of `n` tape positions |
-| soft port width | 3 | `log2(K_MAX)` |
-| fitted magnitude | `0.5·log2(steps)` | resolves to `1/sqrt(steps)`; one observation per **prediction step**, not per scored soft-bit |
+| soft port width | 7.39 | `log2(MOTOR_BITS_MAX)` — one of 168 stream widths |
+| fitted magnitude | `0.5·log2(steps)` | resolves to `1/sqrt(steps)`; one observation per **emission step**, not per scored stream bit |
 
 Every discrete role is charged at `log2(distinct decoded outcomes)`: behaviour
 depends on what a cell decodes **to**, never on the cell's own float resolution,
@@ -879,14 +1016,21 @@ wins:
 
 | train window | static − learner | verdict |
 |--------------|------------------|---------|
-| 4096 B  | −0.0413 ± 0.0095 | static emitter wins |
-| 8192 B  | +0.0255 ± 0.0117 | learner wins |
-| 16384 B | +0.0580 ± 0.0077 | learner wins |
-| 65536 B | +0.0936 ± 0.0066 | learner wins |
+| 4096 B  | −0.0114 ± 0.0102 | unresolved (within 2 SE of zero) |
+| 8192 B  | +0.0584 ± 0.0124 | learner wins |
+| 16384 B | +0.0827 ± 0.0080 | learner wins |
+| 65536 B | +0.0367 ± 0.0066 | learner wins |
 
 So the term is not wrong — it is **window-dependent**, and the shipping
-`train_bytes = 4096` is the one setting on the wrong side. The crossover is
-between 4096 and 8192.
+`train_bytes = 4096` is the one setting that cannot pay for the learner. The
+crossover is between 4096 and 8192.
+
+The 65536 row is *smaller* than 16384, which it was not on the codepoint
+substrate. That is the per-step allowance, not the code length: at 65536 bytes
+the auto share is `4194304 / 524288` = **8 units per step**, and the reference
+learner's 17-instruction body does not fit in eight. The row measures a starved
+organism. It is the sharpest available statement of why `train_bytes` and
+`hard_ops_budget` must move together — see below.
 
 **Correction.** This table used to be read off a single window per row and
 placed the crossover between 16384 and 65536, calling the 16384 row "0.002 bpb,
@@ -899,45 +1043,55 @@ Every conclusion that rested on the old table — in particular "raise
 **So: to turn it on, raise `train_bytes` to at least 8192.** The two changes have
 to land together, exactly like `mem_coeff` and the retired-ops switch.
 `fitness::description_rent` is implemented and tested for that day. Raise
-`hard_ops_budget` by the same factor at the same time: it is a per-life total,
-so a longer life at a fixed budget shrinks each step's share proportionally, and
-at 65536 the share falls to ~64 units — one perfectly aligned `BlockMac` and
-nothing else. Scaling both together leaves the compute rent exactly invariant
+`hard_ops_budget` by the same factor at the same time: it is a per-life total
+and the per-step allowance is `hard_ops_budget / n_bits`, so a longer life at a
+fixed budget shrinks each step's share proportionally — at 65536 the share falls
+to **8 units**, which does not even hold one aligned `BlockMac` (64), and the
+measured 65536 row above is that starvation showing up as a smaller margin.
+Scaling both together leaves the compute rent exactly invariant
 (`fitness::score`, `scaling_the_window_and_the_ops_budget_together_leaves_rent_untouched`),
 so window size and objective stay separable knobs.
 
-Cost, measured at `--pop 16384` on this box: ~15 s/gen at 4096 and ~250 s/gen at
-65536, linear in window. 10 000 generations is ~42 h at 4096, ~3.5 d at 8192,
-~7 d at 16384, and ~29 d at 65536.
+Cost, measured at `--pop 16384` on this box (mlq jobs 1520/1523): median **17 s/gen
+of eval** at 4096 and **255 s/gen** at 65536 — ratio 15.0 against a 16× window, so
+linear. Eval only; birth is on top. 10 000 generations is therefore ≥2 days at
+4096, and roughly ×2 / ×4 / ×15 that at 8192 / 16384 / 65536.
 
 ### Can selection see the prize at all? (`examples/selection_snr.rs`)
 
 Separate question from how big the prize is, and the one that decides whether a
-long run is worth starting. Both organisms fitted **once** on a held-out 400 k
-codepoints, then scored on 400 rotated windows. Window difficulty is common-mode
-within a generation, so what matters is the spread of the *gap*:
+long run is worth starting. Both organisms fitted **once** on a held-out slice,
+then scored on rotated windows. Window difficulty is common-mode within a
+generation, so what matters is the spread of the *gap*:
 
-| train window | 1-lane rung: mean ± sd | win% | all 16 lanes: win% |
+| train window | 1-lane rung: mean ± sd | win% | all 8 lanes: win% |
 |---|---|---|---|
-| 4096 B  | 0.0500 ± 0.0767 | 69.5% | 95.5% |
-| 8192 B  | 0.0476 ± 0.0638 | 78.2% | 95.8% |
-| 16384 B | 0.0463 ± 0.0522 | 87.2% | 98.5% |
-| 65536 B | 0.0447 ± 0.0257 | 99.0% | 100% |
+| 4096 B  | 0.0480 ± 0.0765 | 69.2% | 97.5% |
+| 8192 B  | 0.0452 ± 0.0638 | 76.8% | 97.5% |
+| 16384 B | 0.0442 ± 0.0526 | 87.0% | 99.2% |
+| 65536 B | 0.0436 ± 0.0253 | 98.8% | 96.0% |
 
-At the shipping 4096, a **newly arisen single-lane improvement is ranked below
-the degenerate emitter in ~30% of generations**, and with `--elite 0` there is
-nothing holding a rare lineage through a bad draw. By 16384 that is 13%, and by
-65536 1%. The mean gap barely moves; only the noise does, which is exactly the
-signature of a sample-size problem rather than a signal problem.
+**Read this as the SNR of a *late* rung, not the first one.** The subject here is
+the lag-1 `Lerp` across bytes — worth 0.16 bpb wired in full — and at the
+shipping 4096 a newly arisen single-lane version of it is ranked below the
+degenerate emitter in ~30% of generations, with `--elite 0` holding nothing
+through a bad draw. By 16384 that is 13%, by 65536 1%. The mean gap barely
+moves; only the noise does, which is the signature of a sample-size problem
+rather than a signal problem.
+
+The *actual* first rung on this substrate is byte alignment, and its SNR is not
+in question: it is worth **1.9 bpb** against a between-window emitter spread of
+0.5, and one cell mutation reaches it. The table above is what selection faces
+*after* that, which is why 4096 remains defensible as a shipping window and why
+the argument for raising it is about the rungs above alignment.
 
 One non-obvious result: `mean/sd` is **not** monotone in lanes wired. The tail
-lanes fire on rare codepoints, so they add mean more slowly than variance, and
-the most selectable organism in the table is a 4-lane partial one (`mean/sd`
-1.12 at 4096, against 0.40 for the full 16-lane organism). Wiring everything is
-not the most visible thing to be.
+lanes fire on rare bytes, so they add mean more slowly than variance, and the
+most selectable organism in the table is a partial one. Wiring everything is not
+the most visible thing to be.
 
 (Window-*specific* memorisation is already priced and never needed this term: the
-train window rotates every generation over a ~1.9e8-codepoint pool, so no genome
+train window rotates every generation over a ~1.9e8-byte pool, so no genome
 sees a window twice.)
 
 The count ships now as a readout, `program/mean_params`, next to
@@ -945,6 +1099,36 @@ The count ships now as a readout, `program/mean_params`, next to
 the sites the IP *runs*, parameters count the cells the organism *depends on and
 does not produce*. A static table has no effective length at all and is pure
 parameter; a loop that recomputes it is the reverse.
+
+### Early stopping keys on held-out val, not the rotating window
+
+Same root cause as the section above, on the operational axis. `early_stop_*`
+used to plateau on `best_score` — the best score in *this* generation, on *this*
+generation's freshly drawn train window. Window difficulty varies by sd ~0.81 bpb
+at 4096 bytes, against a whole learnable prize of ~0.11, so a running minimum
+over `best_score` is a running minimum over window luck. Records in an iid
+sequence arrive roughly logarithmically, so the gap between them outgrows any
+fixed patience and the run quits for reasons unrelated to the population.
+
+This was not hypothetical. `runs/full10k_v2` was configured for 10 000
+generations and stopped at **441**:
+
+```
+early stop at gen 441: no best_score improve ≥ 0.0001 for 200 gens
+  (best_score=7.326953 bpb=7.270796)
+```
+
+7.27 bpb, while the do-nothing constant emitter scores ~5.87 — it gave up 1.4 bpb
+*short of the trivial baseline*, because a window got harder. Every "10 000-gen"
+run in `runs/` is really a few hundred generations for this reason
+(`full_cp7` ends at 235).
+
+`val` is a fixed slice, so val-to-val comparisons are apples to apples. Patience
+stays denominated in generations; only the record updates on validation
+generations. With `val_every = 0` there is no held-out number, so early stopping
+is off rather than falling back to the statistic that does not work. Locked by
+`tests/evolve_smoke.rs::early_stop_keys_on_held_out_val_not_the_rotating_window`,
+which the old rule fails at gen 18 of 40.
 
 ### Baselines are reported, never ranked
 
@@ -1048,16 +1232,19 @@ bitlearn/
 # Smoke evolution
 cargo run --release -- evolve \
   --data ../parameter-golf/data/tokenizer_corpus \
-  --pop 512 --n 128 --gens 50 \
+  --pop 512 --gens 40 \
+  --n-init 1024 --n-min 1024 --n-max 1024 \
   --train-bytes 1024 --val-bytes 4096 \
-  --ops-per-bit 32 --seed 1
+  --hard-ops-budget 4194304 --seed 1
 
-# Full-scale
+# Full-scale (queue with mlq, --max-parallel-runs 1)
 cargo run --release -- evolve \
   --data ../parameter-golf/data/tokenizer_corpus \
-  --pop 100000 --n 256 --gens 200 \
+  --pop 16384 --gens 10000 \
+  --n-init 1024 --n-min 1024 --n-max 16384 \
   --train-bytes 4096 --val-bytes 16384 \
-  --ops-per-bit 64 --seed 1
+  --hard-ops-budget 4194304 --select-frac 0.25 --select-rank-temp 0.1 --elite 0 \
+  --seed 1
 
 # Baselines only
 cargo run --release -- baseline --data ... --train-bytes 4096 --val-bytes 16384
@@ -1104,7 +1291,7 @@ Logs (stdout + optional JSONL): gen, best_train_bpb, median_train_bpb, best_val_
 
 - **Port geometry vs tile geometry.** `K_TILE = 16` (256-cell tiles, 16-aligned)
   does not commensurate with the I/O ports (`SENSOR_BASE = 4`, `MOTOR_BASE = 172`,
-  168 cells = 8 codepoints × 21 lanes). No tile fits inside a port, no port base
+  168 cells wide). No tile fits inside a port, no port base
   is 16-aligned, and the tile row stride (16) is not the lane stride (21). Every
   `BLOCK_MAC` touching a port therefore pays waste it cannot evolve away. Making
   the bases 16-aligned is cheap but invalidates saved genomes and is unmeasured;
