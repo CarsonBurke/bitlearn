@@ -27,11 +27,16 @@ pub enum Opcode {
     ///
     /// * **multiplexer.** With a hard context bit in `src_b`, this emits `dest`
     ///   or `src_a` exactly — i.e. it selects which of two stored estimates to
-    ///   speak. `decode_addr` reads the *instruction word*, never a value, so
-    ///   the machine has no computed addressing; selection is the only way to
-    ///   index state by the input. No pre-existing opcode is a multiplexer; the
-    ///   cheapest equivalent is four (`Nand`, `Mul`, `Mul`, `SatAdd`) plus three
-    ///   scratch cells.
+    ///   speak. It is the only *single-instruction* way to index state by the
+    ///   input: `decode_addr` reads the instruction word, not a register — but
+    ///   the instruction word is ordinary writable tape, so a program that
+    ///   computes an operand value and stores it into a later instruction's
+    ///   operand cell gets a genuine indirect load (absolute slots decode as
+    ///   `floor(c · 2048)`, making cell arithmetic address arithmetic).
+    ///   `genome::reference::chain_rule_unigram` indexes a 255-cell table that
+    ///   way in three instructions. No pre-existing opcode is a multiplexer;
+    ///   the cheapest opcode-level equivalent is four (`Nand`, `Mul`, `Mul`,
+    ///   `SatAdd`) plus three scratch cells.
     /// * **rate-controlled update.** `Lerp est, observed, rate` is an EMA step,
     ///   the learning half of the same loop.
     /// * **a 1/t clock**, from the same instruction with `src_b` aliased to
@@ -157,6 +162,25 @@ pub enum Opcode {
     /// Not bin 8: that is where blank `0.5` lands, and a tape that halts on its
     /// first unstructured cell executes ~3 instructions per step.
     Halt = 10,
+    /// Load through a fixed-frame non-negative index:
+    /// `dest = tape[src_a + index(tape[src_b])]`. Cost 1.
+    ///
+    /// `src_a` is an ordinary resolved base **address**, while `src_b` names a
+    /// cell whose value decodes as `floor(clamp01(v) * ABSOLUTE_N_MAX)`. The
+    /// final sum does not wrap; an out-of-range target is a dangling read and
+    /// therefore yields [`NULL_READ`]. This is generic indirect addressing,
+    /// not a table-specific primitive. Because the base follows the normal
+    /// absolute/relative operand law and the index frame is the fixed 16K tape
+    /// ceiling, appending cells never retargets it.
+    IndexedLoad = 12,
+    /// Store through the same fixed-frame index as [`Opcode::IndexedLoad`]:
+    /// `tape[dest + index(tape[src_b])] = tape[src_a]`. Cost 1.
+    ///
+    /// `dest` is a base address rather than the direct write target. The final
+    /// sum does not wrap and an out-of-range target drops the write. Together
+    /// with `IndexedLoad`, ordinary scalar ops can implement mutable online
+    /// tables anywhere on the tape without extending the absolute window.
+    IndexedStore = 13,
     /// k×k tile GEMM-accumulate: `C_tile += (A'_tile @ B'_tile)/k` on centered
     /// cells `x' = 2x−1` (see `chem/gemm.rs`).
     /// Cost = efficiency-weighted [`crate::chem::block_mac_cost`] (optimal 64).
@@ -187,11 +211,32 @@ impl Opcode {
             9 => Self::Lerp,
             10 => Self::Halt,
             11 => Self::NLerp,
+            12 => Self::IndexedLoad,
+            13 => Self::IndexedStore,
             15 => Self::BlockMac,
-            // Reserved bins 8, 12..14 decode as NOP (8 is where blank 0.5 lands).
+            // Reserved bins 8 and 14 decode as NOP (8 is where blank 0.5 lands).
             _ => Self::Nop,
         }
     }
+}
+
+/// Decode a program-visible non-negative tape index in the fixed 16K frame.
+///
+/// This deliberately does not depend on the live genome length. Length enters
+/// indexed operations only through their final liveness check, exactly as it
+/// does for ordinary operand addressing.
+#[inline]
+pub fn decode_index(cell: f32) -> usize {
+    let c = clamp01(cell);
+    ((c * crate::config::ABSOLUTE_N_MAX as f32).floor() as usize)
+        .min(crate::config::ABSOLUTE_N_MAX - 1)
+}
+
+/// Bin-centre inverse of [`decode_index`].
+#[inline]
+pub fn encode_index(index: usize) -> f32 {
+    let i = index.min(crate::config::ABSOLUTE_N_MAX - 1);
+    (i as f32 + 0.5) / crate::config::ABSOLUTE_N_MAX as f32
 }
 
 /// Budget units charged for one decoded instruction.
@@ -271,7 +316,7 @@ pub fn decode_bin(cell: f32) -> usize {
     ((c * NUM_OPCODES as f32).floor() as usize).min(NUM_OPCODES - 1)
 }
 
-/// Decode opcode from a soft cell in [0,1].
+/// Decode opcode from a soft cell in `[0, 1]`.
 ///
 /// `floor(c * NUM_OPCODES)` clamped to `0..NUM_OPCODES-1`. Reserved bins fold
 /// onto `Nop`; use [`decode_bin`] when you need to tell them apart.
@@ -314,8 +359,13 @@ pub const ADDR_FINE_REACH: usize = 384;
 
 /// Cells spanned by the largest representable relative offset.
 ///
-/// `384 + (512 − 384)^2 = 16768 > ABSOLUTE_N_MAX`, so from any instruction, at
-/// any genome length, *some* cell value names any cell of the tape.
+/// `384 + (512 − 384)^2 = 16768 > ABSOLUTE_N_MAX`, so the relative map's
+/// *span* covers the whole tape at any genome length. Span is not density:
+/// beyond [`ADDR_FINE_REACH`] only the quadratic rungs `384 + j^2` are
+/// representable, so a far cell is nameable to within the local rung spacing
+/// (which grows to 255 cells at the extreme), not exactly. Exact addressing of
+/// an arbitrary cell needs the absolute window or an instruction within fine
+/// reach of it.
 pub const ADDR_MAX_REACH: usize =
     ADDR_FINE_REACH + (ADDR_REL_REACH - ADDR_FINE_REACH) * (ADDR_REL_REACH - ADDR_FINE_REACH);
 

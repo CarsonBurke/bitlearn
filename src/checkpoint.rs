@@ -2,13 +2,18 @@
 //!
 //! Layout under `run_dir` (usually parent of `tb/`):
 //! ```text
-//! best_genome.json       # global best (train score); always current champion
+//! best_genome.json       # global champion (held-out val bpb; train score when val is off)
 //! last_gen_best.json     # best of the most recent generation (overwritten)
 //! chem_latest.json       # chemistry census for last gen's train best
-//! chem_history.jsonl     # append-only chemistry per gen
-//! val_history.jsonl      # one JSON object per validation episode
+//! chem_history.jsonl     # append-only chemistry per gen, this run only
+//! val_history.jsonl      # one JSON object per validation episode, this run only
 //! val_latest.json        # last validation snapshot (easy to open)
 //! ```
+//!
+//! The history files are truncated in [`RunCheckpoints::create`]: appending is
+//! what makes a single run cheap to record, but a *second* run pointed at the
+//! same directory would silently concatenate two runs' generations into one
+//! file, with the generation counter resetting mid-stream.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -93,7 +98,17 @@ impl RunCheckpoints {
     pub fn create(run_dir: impl Into<PathBuf>) -> std::io::Result<Self> {
         let run_dir = run_dir.into();
         fs::create_dir_all(&run_dir)?;
-        Ok(Self { run_dir })
+        let ckpt = Self { run_dir };
+        // Fresh run, fresh histories: the per-gen writers append, so without
+        // this a rerun into the same dir concatenates two runs' histories.
+        for path in [ckpt.chem_history_path(), ckpt.val_history_path()] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(ckpt)
     }
 
     pub fn from_tb_logdir(tb: &Path) -> std::io::Result<Self> {

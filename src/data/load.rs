@@ -34,6 +34,11 @@ pub struct Corpus {
     pub bytes: Vec<u8>,
     pub stream: ByteStream,
     pub source: PathBuf,
+    /// `(train_end_cp, val_start_cp)` when a directory supplied explicit
+    /// `train.jsonl` and `val.jsonl`. The separator between them belongs to
+    /// neither split. Keeping this provenance prevents unused validation bytes
+    /// from silently joining the rotating training pool.
+    named_split: Option<(usize, usize)>,
 }
 
 impl Corpus {
@@ -41,6 +46,25 @@ impl Corpus {
         let stream = ByteStream::from_utf8_bytes(&bytes);
         Self {
             bytes,
+            stream,
+            source,
+            named_split: None,
+        }
+    }
+
+    fn from_named_split(train: Vec<u8>, val: Vec<u8>, source: PathBuf) -> Self {
+        let train_len = train.len();
+        let mut bytes = train;
+        bytes.push(b'\n');
+        let val_start = bytes.len();
+        bytes.extend(val);
+        let stream = ByteStream::from_utf8_bytes(&bytes);
+        let cp_at = |byte: usize| match stream.cp_starts.binary_search(&byte) {
+            Ok(i) | Err(i) => i.min(stream.n_cp()),
+        };
+        Self {
+            bytes,
+            named_split: Some((cp_at(train_len), cp_at(val_start))),
             stream,
             source,
         }
@@ -104,13 +128,15 @@ impl Corpus {
         }
     }
 
-    /// Large train pool + fixed val: pool is everything before the last `val_bytes`.
-    /// Evolve samples rotating windows of `train_bytes` from the pool each gen.
+    /// Large train pool + fixed val, returning the pool's end codepoint for the
+    /// evolution loop. With named `train.jsonl` / `val.jsonl`, the pool never
+    /// crosses that boundary even when only part of validation is requested.
+    /// For a single undifferentiated file, the legacy tail split applies.
     pub fn train_pool_and_val(
         &self,
         train_bytes: usize,
         val_bytes: usize,
-    ) -> Result<(BitSlice<'_>, BitSlice<'_>), DataError> {
+    ) -> Result<(usize, BitSlice<'_>, BitSlice<'_>), DataError> {
         let need = train_bytes.saturating_add(val_bytes);
         if self.stream.n_bytes() < need {
             return Err(DataError::Msg(format!(
@@ -121,11 +147,37 @@ impl Corpus {
                 val_bytes
             )));
         }
-        let (val_start, _) = self.stream.split_val_bytes(val_bytes);
-        if val_start == 0 {
+        let (pool_end, val_start) = if let Some((train_end, named_val_start)) = self.named_split {
+            let named_val = self
+                .stream
+                .slice(named_val_start, self.stream.n_cp() - named_val_start);
+            if named_val.n_bytes() < val_bytes {
+                return Err(DataError::Msg(format!(
+                    "named validation split has {} decoded bytes; requested {val_bytes}",
+                    named_val.n_bytes()
+                )));
+            }
+            // `split_val_bytes` rounds a cutoff inside a UTF-8 codepoint
+            // forward, which can realize fewer bytes than requested. For
+            // windowed validation that can discard a whole train-length life
+            // when `val_bytes` is an exact multiple. Round backward instead:
+            // validation may exceed the request by at most three bytes and can
+            // never contain fewer complete lives than promised.
+            let cut = self.stream.n_bytes().saturating_sub(val_bytes);
+            let tail_start = match self.stream.cp_starts.binary_search(&cut) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            debug_assert!(tail_start >= named_val_start);
+            (train_end, tail_start)
+        } else {
+            let (tail_start, _) = self.stream.split_val_bytes(val_bytes);
+            (tail_start, tail_start)
+        };
+        if pool_end == 0 {
             return Err(DataError::Msg("val region consumes entire corpus".into()));
         }
-        let pool = self.stream.slice(0, val_start);
+        let pool = self.stream.slice(0, pool_end);
         let val = self.stream.slice(val_start, self.stream.n_cp() - val_start);
         if pool.n_bytes() < train_bytes {
             return Err(DataError::Msg(format!(
@@ -133,7 +185,7 @@ impl Corpus {
                 pool.n_bytes()
             )));
         }
-        Ok((pool, val))
+        Ok((pool_end, pool, val))
     }
 }
 
@@ -164,12 +216,15 @@ fn load_dir(dir: &Path) -> Result<Corpus, DataError> {
 
     let mut bytes = Vec::new();
     if train_jsonl.is_file() {
-        bytes.extend(load_jsonl_bytes(&train_jsonl)?);
+        let train = load_jsonl_bytes(&train_jsonl)?;
         if val_jsonl.is_file() {
-            // Separator between train and val docs so splits stay clean.
-            bytes.push(b'\n');
-            bytes.extend(load_jsonl_bytes(&val_jsonl)?);
+            let val = load_jsonl_bytes(&val_jsonl)?;
+            if train.is_empty() || val.is_empty() {
+                return Err(DataError::Empty(dir.to_path_buf()));
+            }
+            return Ok(Corpus::from_named_split(train, val, dir.to_path_buf()));
         }
+        bytes.extend(train);
         if bytes.is_empty() {
             return Err(DataError::Empty(dir.to_path_buf()));
         }
@@ -304,5 +359,22 @@ mod tests {
         assert!(c.n_bytes() >= 6);
         assert!(c.n_cp() >= 5);
         assert_eq!(c.n_bits(), c.n_bytes() * 8);
+        let (pool_end, pool, val) = c.train_pool_and_val(2, 2).unwrap();
+        assert_eq!(pool.bytes, b"ab\ncd");
+        assert_eq!(val.bytes, b"ef");
+        assert_eq!(pool_end, pool.bytes.len());
+    }
+
+    #[test]
+    fn named_validation_rounds_outward_at_a_multibyte_cutoff() {
+        let train = "training".as_bytes().to_vec();
+        // Requesting the last 4 bytes cuts inside the three-byte euro sign.
+        // The named split must round backward and return >= 4 bytes, not the
+        // shorter forward-rounded tail.
+        let val_bytes = "€abc".as_bytes().to_vec();
+        let c = Corpus::from_named_split(train, val_bytes, PathBuf::from("fixture"));
+        let (_, _, val) = c.train_pool_and_val(4, 4).unwrap();
+        assert!(val.n_bytes() >= 4);
+        assert_eq!(std::str::from_utf8(val.bytes).unwrap(), "€abc");
     }
 }

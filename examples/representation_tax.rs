@@ -1,23 +1,50 @@
-//! What does the *output parameterisation* cost, before any evolution happens?
+//! What does committing to an `m`-bit emission cost, before any evolution
+//! happens?
 //!
-//! The scorer is `score_motor_patch`: 21 independent Bernoullis, one per bit of
-//! the codepoint, multiplied together. A codepoint is a categorical variable
-//! and its binary expansion is an arbitrary numbering of that alphabet, so a
-//! product of independent per-bit Bernoullis cannot represent any dependence
-//! between the bits. The gap between the true joint and its factorised
-//! approximation is the multi-information (total correlation), and it is paid
-//! by *every* organism, at *every* level of context, no matter how much it
-//! computes. It is a property of the head, not of the search.
+//! The motor patch is a row of independent Bernoullis. Emitting `m` bits in one
+//! step therefore asserts that those `m` bits are **conditionally independent
+//! given the context that ended `m` bits ago** — the organism cannot see the
+//! chunk's own prefix while predicting the rest of it. The gap between that
+//! product and the true joint over the chunk is the multi-information (total
+//! correlation) of the chunk, and it is paid by every organism at that emission
+//! length, no matter how much it computes.
 //!
-//! This measures that gap at three context orders, comparing each factorised
-//! model against the categorical model that sees exactly the same information.
-//! All numbers are in-sample oracles — upper bounds on what anything can reach.
+//! This is the counter-pressure that makes emission length a real decision:
+//!
+//! * **Long emissions are cheap.** A step is one execution episode, so an
+//!   organism emitting `m` bits per step runs `1/m` as many steps over the same
+//!   window.
+//! * **Long emissions are inaccurate.** The tax below is what that costs.
+//!
+//! Under the old codepoint head this file measured a *fixed* tax: 21 Bernoullis
+//! over one codepoint's bit expansion, not a choice, and unpayable. On the raw
+//! bit stream **the tax at `m = 1` is exactly zero** — the sensor holds the true
+//! prefix, so the chain rule makes the product an identity and any distribution
+//! is expressible. Everything below is what an organism gives up to buy steps
+//! back. That trade is the design.
+//!
+//! Two model columns at each `(context, m)`, both fitted the same way and both
+//! seeing exactly the same information:
+//!
+//! * **factorised** — `P(bit_j | ctx)` per chunk offset `j`, multiplied. What a
+//!   one-step emission of width `m` can express.
+//! * **chain** — `P(bit_j | ctx, bits 0..j of this chunk)`, multiplied. The
+//!   exact joint, and equivalently what the *same* organism reaches by emitting
+//!   one bit at a time under the same outer context.
 //!
 //! Run: `cargo run --release --example representation_tax`
 
-use bitlearn::config::CP_BITS;
-use bitlearn::data::{CpSlice, CpStream};
+use bitlearn::data::{BitSlice, ByteStream};
 use std::collections::HashMap;
+
+/// Emission lengths swept. Capped at 16 because the chain column stores one
+/// count per observed `(ctx, prefix)` and a 4096-byte window cannot populate a
+/// wider chunk alphabet densely enough for the comparison to mean anything —
+/// past that the "exact joint" is just memorising the window.
+const WIDTHS: [usize; 6] = [1, 2, 4, 8, 12, 16];
+
+/// Context lengths, in bits: none, the preceding byte, the preceding two.
+const CONTEXTS: [usize; 3] = [0, 8, 16];
 
 fn nll(x: u8, p: f64) -> f64 {
     let p = p.clamp(1e-6, 1.0 - 1e-6);
@@ -28,54 +55,58 @@ fn nll(x: u8, p: f64) -> f64 {
     }
 }
 
-fn key(bits: &[u8]) -> u64 {
-    bits.iter().fold(0u64, |a, &b| a * 2 + b as u64)
+/// The `len` bits ending just before `i`, packed MSB-first. `None` if they run
+/// off the front of the window — no context is not the same as zero context.
+fn ctx_key(w: &BitSlice<'_>, i: usize, len: usize) -> Option<u64> {
+    if i < len {
+        return None;
+    }
+    Some((i - len..i).fold(0u64, |a, k| a * 2 + w.bit(k) as u64))
 }
 
-/// Cost in bits of a factorised per-lane model, conditioned on `ctx`.
-/// Counts are gathered per (context, lane) and read back Laplace-smoothed.
-fn factorised_bits(fit: &CpSlice<'_>, w: &CpSlice<'_>, order: usize) -> f64 {
-    let mut cnt: HashMap<Vec<u64>, [f64; 2 * CP_BITS]> = HashMap::new();
-    for i in order..fit.n_cp {
-        let ctx: Vec<u64> = (1..=order).map(|d| key(fit.cp_bits(i - d))).collect();
-        let cur = fit.cp_bits(i);
-        let e = cnt.entry(ctx).or_insert([0.0; 2 * CP_BITS]);
-        for b in 0..CP_BITS {
-            e[2 * b + cur[b] as usize] += 1.0;
+/// Chunk starts of width `m` that have `ctx` bits of history and `m` bits left.
+fn chunks(w: &BitSlice<'_>, m: usize, ctx: usize) -> impl Iterator<Item = usize> {
+    let n = w.n_bits();
+    (0..n).step_by(m).filter(move |&i| i >= ctx && i + m <= n)
+}
+
+/// Bits to send `w`'s chunks under a model fitted on `fit`.
+///
+/// `chain` selects which of the two columns is being built: with it, the
+/// per-offset count is keyed by the chunk's own already-sent prefix as well as
+/// the outer context, which makes the product telescope into the exact joint.
+/// Without it, the prefix is dropped and the offsets are independent.
+fn model_bits(fit: &BitSlice<'_>, w: &BitSlice<'_>, m: usize, ctx: usize, chain: bool) -> f64 {
+    // key = (outer context, offset, prefix) -> [n0, n1].
+    let mut cnt: HashMap<(u64, usize, u64), [f64; 2]> = HashMap::new();
+    for i in chunks(fit, m, ctx) {
+        let Some(c) = ctx_key(fit, i, ctx) else {
+            continue;
+        };
+        let mut prefix = 0u64;
+        for j in 0..m {
+            let bit = fit.bit(i + j);
+            let e = cnt.entry((c, j, prefix)).or_insert([0.0; 2]);
+            e[bit as usize] += 1.0;
+            if chain {
+                prefix = prefix * 2 + bit as u64;
+            }
         }
     }
     let mut bits = 0.0;
-    let zero = [0.0; 2 * CP_BITS];
-    for i in order..w.n_cp {
-        let ctx: Vec<u64> = (1..=order).map(|d| key(w.cp_bits(i - d))).collect();
-        let e = cnt.get(&ctx).unwrap_or(&zero);
-        let cur = w.cp_bits(i);
-        for b in 0..CP_BITS {
-            let (n0, n1) = (e[2 * b], e[2 * b + 1]);
-            bits += nll(cur[b], (n1 + 1.0) / (n0 + n1 + 2.0));
+    for i in chunks(w, m, ctx) {
+        let Some(c) = ctx_key(w, i, ctx) else {
+            continue;
+        };
+        let mut prefix = 0u64;
+        for j in 0..m {
+            let bit = w.bit(i + j);
+            let [n0, n1] = cnt.get(&(c, j, prefix)).copied().unwrap_or([0.0; 2]);
+            bits += nll(bit, (n1 + 1.0) / (n0 + n1 + 2.0));
+            if chain {
+                prefix = prefix * 2 + bit as u64;
+            }
         }
-    }
-    bits
-}
-
-/// Cost in bits of a categorical model over whole codepoints, same context.
-fn categorical_bits(fit: &CpSlice<'_>, w: &CpSlice<'_>, order: usize, vocab: usize) -> f64 {
-    let mut cnt: HashMap<Vec<u64>, HashMap<u64, f64>> = HashMap::new();
-    for i in order..fit.n_cp {
-        let ctx: Vec<u64> = (1..=order).map(|d| key(fit.cp_bits(i - d))).collect();
-        *cnt.entry(ctx)
-            .or_default()
-            .entry(key(fit.cp_bits(i)))
-            .or_insert(0.0) += 1.0;
-    }
-    let mut bits = 0.0;
-    let empty = HashMap::new();
-    for i in order..w.n_cp {
-        let ctx: Vec<u64> = (1..=order).map(|d| key(w.cp_bits(i - d))).collect();
-        let tbl = cnt.get(&ctx).unwrap_or(&empty);
-        let total: f64 = tbl.values().sum();
-        let k = tbl.get(&key(w.cp_bits(i))).copied().unwrap_or(0.0);
-        bits += -((k + 1.0) / (total + vocab as f64)).log2();
     }
     bits
 }
@@ -84,67 +115,54 @@ fn main() -> anyhow::Result<()> {
     let corpus = bitlearn::data::load_corpus(std::path::Path::new(
         "../parameter-golf/data/tokenizer_corpus",
     ))?;
-    let stream: &CpStream = &corpus.stream;
+    let stream: &ByteStream = &corpus.stream;
     let w = stream.slice_bytes_in_range(0, stream.n_cp(), 4096);
     let n_bytes = w.n_bytes() as f64;
-
-    let vocab: std::collections::HashSet<u64> = (0..w.n_cp).map(|i| key(w.cp_bits(i))).collect();
-
-    // How many of the 21 output lanes carry any signal at all?
-    let mut live = 0usize;
-    for b in 0..CP_BITS {
-        let ones: f64 = (0..w.n_cp).map(|i| w.cp_bits(i)[b] as f64).sum();
-        if ones > 0.0 && ones < w.n_cp as f64 {
-            live += 1;
-        }
-    }
+    // Disjoint and far larger, so the held-out column is a fit that could
+    // plausibly have been selected for rather than one window's accident.
+    let train = stream.slice_bytes_in_range(200_000, stream.n_cp(), 65536);
 
     println!(
-        "window: {} codepoints, {} bytes, {} distinct codepoints",
-        w.n_cp,
+        "scored window: {} bytes / {} bits; held-out fit: {} bytes\n",
         w.n_bytes(),
-        vocab.len()
-    );
-    println!(
-        "output lanes: {CP_BITS} total, {live} ever vary, {} are constant \
-         (dead motor cells, dead mutation targets)",
-        CP_BITS - live
-    );
-    println!(
-        "\nlog2(vocab) = {:.2} bits/codepoint = {:.2} bpb if characters were uniform",
-        (vocab.len() as f64).log2(),
-        (vocab.len() as f64).log2() * w.n_cp as f64 / n_bytes
+        w.n_bits(),
+        train.n_bytes()
     );
 
     // In-sample first (both columns overfit, the richer one more), then the
     // honest version: counts fitted on a disjoint window, scored on this one.
-    let train = stream.slice_bytes_in_range(200_000, stream.n_cp(), 65536);
     for (tag, fit) in [("in-sample", &w), ("held-out", &train)] {
-        println!(
-            "\n{tag}   {:<8} {:>12} {:>12} {:>12} {:>8}",
-            "context", "factorised", "categorical", "tax (bpb)", "tax %"
-        );
-        for order in 0..=2 {
-            let f = factorised_bits(fit, &w, order) / n_bytes;
-            let c = categorical_bits(fit, &w, order, vocab.len()) / n_bytes;
+        for ctx in CONTEXTS {
             println!(
-                "{:<10} {:<8} {f:>12.4} {c:>12.4} {:>12.4} {:>7.1}%",
-                "",
-                match order {
-                    0 => "none",
-                    1 => "prev cp",
-                    _ => "prev 2",
-                },
-                f - c,
-                100.0 * (f - c) / f
+                "{tag}, context = {}",
+                match ctx {
+                    0 => "none".to_string(),
+                    8 => "prev byte".to_string(),
+                    n => format!("prev {} bytes", n / 8),
+                }
             );
+            println!(
+                "  {:>3}  {:>12} {:>12} {:>12} {:>8}",
+                "m", "factorised", "chain", "tax (bpb)", "tax %"
+            );
+            for m in WIDTHS {
+                let f = model_bits(fit, &w, m, ctx, false) / n_bytes;
+                let c = model_bits(fit, &w, m, ctx, true) / n_bytes;
+                println!(
+                    "  {m:>3}  {f:>12.4} {c:>12.4} {:>12.4} {:>7.1}%",
+                    f - c,
+                    if f > 0.0 { 100.0 * (f - c) / f } else { 0.0 }
+                );
+            }
+            println!();
         }
     }
 
     println!(
-        "\nThe factorised column is what the scorer can express. The categorical\n\
-         column is what the same context is worth. No organism can close that gap:\n\
-         it is a product of independent Bernoullis by construction."
+        "The `m = 1` row must read 0.0000 in every block: with the chunk's own\n\
+         prefix in the context there is nothing left for the product to assert,\n\
+         so the two columns are the same model. Every row below it is what an\n\
+         organism pays to run 1/m as many steps."
     );
     Ok(())
 }

@@ -237,7 +237,14 @@ fn probe_budget(
     steps: usize,
 ) -> usize {
     let share = ops_per_step(ops_per_step_cfg, hard_ops_budget, n_bits);
-    ops_granted(share, steps, ANALYTICS_PROBE_MAX_BUDGET)
+    // Whole steps only: if the cap binds and is not a multiple of the share,
+    // the final probed step gets a partial offer, stalling words priced in
+    // `(offer, share]` that a real life fires. Round down to full steps, but
+    // never below one — the probe must afford at least one true step.
+    let cap = (ANALYTICS_PROBE_MAX_BUDGET / share.max(1))
+        .max(1)
+        .saturating_mul(share);
+    ops_granted(share, steps, cap)
 }
 
 /// Probe program dynamics over the first few emissions (does not affect
@@ -283,9 +290,13 @@ pub fn probe_program(
         let m_bits = m.emit_bits();
         m.note_harness_reads();
         m.inject_sensor_bits(stream, pos, s_bits);
-        // Execute `share` budget units, one instruction at a time (correct MAC cost).
+        // Execute one step's offer, one instruction at a time (correct MAC
+        // cost). The offer is what `run_ops` would be handed for this step —
+        // `share` until the tank runs lower than it — because the stall/park
+        // split below keys on the *offer*, not on `share`.
+        let offer = share.min(m.ops_left);
         let mut spent = 0usize;
-        while spent < share && m.ops_left > 0 {
+        while spent < offer && m.ops_left > 0 {
             if n < INSN_STRIDE {
                 break;
             }
@@ -297,7 +308,22 @@ pub fn probe_program(
             // The probe must charge what the machine charges, or it walks a
             // different program than the one being measured.
             let cost = insn_cost(opcode, n, d, a, b);
-            if cost > m.ops_left || cost > share - spent {
+            if cost > offer {
+                // The machine stalls over a word priced above the whole offer
+                // (one unit charged, IP advanced, nothing run). Reproduce that
+                // through the interpreter itself: a 1-unit offer cannot fit
+                // the word, so `run_ops` takes its stall path.
+                ip_seen[ip] = true;
+                let done_before = m.ops_done;
+                m.run_ops(1);
+                let advanced = m.ops_done.saturating_sub(done_before);
+                if advanced == 0 {
+                    break;
+                }
+                spent += advanced;
+                continue;
+            }
+            if cost > m.ops_left || cost > offer - spent {
                 break;
             }
             ip_seen[ip] = true;

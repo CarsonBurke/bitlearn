@@ -18,7 +18,7 @@
 
 use bitlearn::chem::isa::{decode_addr, decode_ip, encode_opcode, Opcode, INSN_STRIDE};
 use bitlearn::config::{Config, BULK_START, MOTOR_BASE, SENSOR_BASE};
-use bitlearn::data::CpStream;
+use bitlearn::data::ByteStream;
 use bitlearn::fitness::score_genome_bpb;
 use rayon::prelude::*;
 
@@ -42,18 +42,17 @@ fn main() -> anyhow::Result<()> {
     let n = parent.len();
     let cfg = Config::default();
     let corpus = bitlearn::data::load_corpus(&cfg.data)?;
-    let stream = CpStream::from_utf8_bytes(&corpus.bytes);
+    let stream = ByteStream::from_utf8_bytes(&corpus.bytes);
     // Score on the same held-out window the run's `val` protocol uses: one
     // train-length life, so these bpb values are comparable to the run's logs.
     let (val_start, _) = stream.split_val_bytes(cfg.val_bytes);
-    let full = stream.slice(0, stream.n_cp());
-    let val = full.window(val_start, stream.n_cp() - val_start);
+    let val = stream.slice(val_start, stream.n_cp() - val_start);
     let win = val
         .byte_windows(cfg.train_bytes)
         .next()
         .expect("a val window");
     let score =
-        |g: &[f32]| score_genome_bpb(g, &win, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget);
+        |g: &[f32]| score_genome_bpb(g, &win, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget);
     let base = score(&parent);
     println!("parent {path}\n  L={n}  held-out bpb = {base:.4}\n");
 
@@ -154,8 +153,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Why is almost every mutation neutral? Because almost none of the tape
-    // runs. Report the static/dynamic op mix and where BLOCK_MAC writes.
-    let prof = bitlearn::chem::profile_dynamic(&parent, &win.window(0, 64));
+    // runs. Report the static/dynamic op mix and where BLOCK_MAC writes,
+    // probed at the share the run would actually grant.
+    let share = bitlearn::chem::ops_per_step(cfg.ops_per_step, cfg.hard_ops_budget, win.n_bits());
+    let prof = bitlearn::chem::profile_dynamic(&parent, &win.sub(0, 64), share);
     println!("\n--- why the champion is unrescuable ---");
     println!("  {}", prof.summary_line());
     let mac_into_motor = (BULK_START..n.saturating_sub(INSN_STRIDE - 1))
@@ -195,8 +196,15 @@ fn main() -> anyhow::Result<()> {
     println!("\n--- gen-0 reachability (real init_population) ---");
     let pop = 4096usize;
     let mut rng = bitlearn::rng::stream_rng(0xB17_1EA2, 0);
-    let genomes = bitlearn::genome::init_population(&mut rng, pop, cfg.n_init, cfg.seed_frac, 0);
-    let probe = win.window(0, 256);
+    let genomes = bitlearn::genome::init_population(
+        &mut rng,
+        pop,
+        cfg.n_init,
+        cfg.seed_frac,
+        cfg.chain_seed_share,
+        0,
+    );
+    let probe = win.sub(0, 256);
     let (with_shape, with_live) = genomes
         .par_iter()
         .map(|g| {
@@ -218,8 +226,8 @@ fn main() -> anyhow::Result<()> {
                     }
                 })
                 .count();
-            let fired =
-                bitlearn::chem::profile_dynamic(g, &probe).dynamic_counts[Opcode::Lerp as usize];
+            let fired = bitlearn::chem::profile_dynamic(g, &probe, share).dynamic_counts
+                [Opcode::Lerp as usize];
             (usize::from(shaped > 0), usize::from(fired > 0))
         })
         .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));

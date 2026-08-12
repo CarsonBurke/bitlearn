@@ -8,22 +8,29 @@
 //! reachable set covers the whole tape at any length while local edits keep
 //! one-cell resolution. This prints both the old horizon and the new one.
 //!
-//! **2. What does the mutation operator reach directly?** The motor patch is
-//! heritable, so `mutate_cell` can tune emitted probabilities with no program at
-//! all. That makes a static per-bit-position emitter a smooth, low-dimensional
-//! optimum sitting in the same search space as prediction — and one that any
-//! instruction writing to the motor patch destroys. Its score is the
-//! `pos_bit_marginal` reference line the evolve loop already prints.
+//! **2. What does the mutation operator reach directly?** `{K_IN, K_OUT}` and
+//! the motor patch are heritable, so `mutate_cell` can tune both the emitted
+//! probabilities and the *emission length* with no program at all. That makes a
+//! static emitter a smooth, low-dimensional optimum sitting in the same search
+//! space as prediction — and one that any instruction writing to the motor
+//! patch destroys. At an 8-aligned emission length its score is exactly the
+//! `byte_pos_marginal` reference line the evolve loop already prints.
+//!
+//! The sweep over emission length is the part that is new to the raw bit
+//! substrate: `decode_width` is deliberately linear, so most widths straddle
+//! byte phases and score near the raw-bit marginal, and landing on a multiple
+//! of 8 is worth ~1.8 bpb for one cell mutation. That is the first rung of the
+//! ladder, and it is reachable by the mutation operator alone.
 //!
 //! Run: `cargo run --release --example reach_horizon`
 
 use bitlearn::chem::isa::{
     encode_addr_at, encode_opcode, Opcode, ADDR_ABS_WINDOW, ADDR_FINE_REACH, ADDR_MAX_REACH,
-    INSN_STRIDE,
+    ADDR_REL_REACH, INSN_STRIDE,
 };
-use bitlearn::config::{Config, BULK_START, CP_BITS, MOTOR_BASE};
-use bitlearn::data::CpStream;
-use bitlearn::fitness::score_genome_bpb;
+use bitlearn::config::{encode_width, Config, BULK_START, K_OUT_IDX, MOTOR_BASE, MOTOR_BITS_MAX};
+use bitlearn::data::ByteStream;
+use bitlearn::fitness::{byte_pos_marginal_bpb, byte_pos_marginals, score_genome_bpb};
 use bitlearn::genome::seeds::{
     blank_genome, predict_entry, predictor_words, replicate_entry,
     seed_predictor_identity_replicator,
@@ -34,7 +41,7 @@ fn main() -> anyhow::Result<()> {
     let corpus = bitlearn::data::load_corpus(std::path::Path::new(
         "../parameter-golf/data/tokenizer_corpus",
     ))?;
-    let stream: &CpStream = &corpus.stream;
+    let stream: &ByteStream = &corpus.stream;
     let window = stream.slice_bytes_in_range(0, stream.n_cp(), 4096);
 
     // ---- 1. the addressing horizon ------------------------------------
@@ -49,8 +56,8 @@ fn main() -> anyhow::Result<()> {
     );
     println!("  last predictor word {pred_last}, replicate entry {rep}");
     let horizon = ADDR_ABS_WINDOW
-        .max(pred_last + ADDR_MAX_REACH)
-        .max(rep + ADDR_MAX_REACH);
+        .max(pred_last + ADDR_REL_REACH)
+        .max(rep + ADDR_REL_REACH);
     println!("  highest address the seed can name: {}", horizon - 1);
     for rung in 0..4u32 {
         let l = (0..rung).fold(cfg.n_init, |acc, _| BULK_START + 2 * (acc - BULK_START));
@@ -75,46 +82,70 @@ fn main() -> anyhow::Result<()> {
     // instructions (`LEN` holds 0.0625, which decodes to COPY). To hold the
     // motor patch still, the organism has to actually halt on itself.
     let halt_at = predict_entry(cfg.n_init);
-    let idle = |motor: &dyn Fn(usize) -> f32| -> Vec<f32> {
+    let idle = |m: usize, motor: &dyn Fn(usize) -> f32| -> Vec<f32> {
         let mut g = blank_genome(cfg.n_init);
         g[halt_at] = encode_opcode(Opcode::Halt);
         g[halt_at + 1] = encode_addr_at(halt_at, halt_at);
         g[halt_at + 2] = encode_addr_at(halt_at, halt_at);
         g[halt_at + 3] = encode_addr_at(halt_at, halt_at);
-        for b in 0..CP_BITS {
-            g[MOTOR_BASE + b] = motor(b);
+        g[K_OUT_IDX] = encode_width(m, MOTOR_BITS_MAX);
+        for j in 0..m {
+            g[MOTOR_BASE + j] = motor(j);
         }
         g
     };
 
-    // Per-bit-position marginals over the window — what a static emitter that
-    // has been tuned by the mutation operator alone converges to.
-    let n_cp = window.n_cp;
-    let mut ones = [0.0f64; CP_BITS];
-    for i in 0..n_cp {
-        let bits = window.cp_bits(i);
-        for b in 0..CP_BITS {
-            ones[b] += bits[b] as f64;
+    // Marginals of the stream bit at each phase of an `m`-bit emission — what a
+    // static emitter tuned by the mutation operator alone converges to at that
+    // width. At m = 8 this is the byte-position marginal the score reports
+    // against, and `byte_pos_marginals` computes exactly that case; the general
+    // form is here because the width is the organism's to choose.
+    let n_bits = window.n_bits();
+    let phase_marginal = |m: usize, j: usize| -> f32 {
+        let (mut ones, mut cnt) = (0.0f64, 0.0f64);
+        let mut i = j;
+        while i < n_bits {
+            ones += window.bit(i) as f64;
+            cnt += 1.0;
+            i += m;
         }
-    }
-    let marg = |b: usize| (ones[b] / n_cp as f64).clamp(1e-4, 1.0 - 1e-4) as f32;
+        // Laplace, so a phase that never varies still costs something to send.
+        (((ones + 1.0) / (cnt + 2.0)) as f32).clamp(1e-4, 1.0 - 1e-4)
+    };
 
-    let flat = score_genome_bpb(&idle(&|_| 0.5), &window, 0, cfg.eps, cfg.hard_ops_budget);
-    let tuned = score_genome_bpb(&idle(&marg), &window, 0, cfg.eps, cfg.hard_ops_budget);
-    let seed_bpb = score_genome_bpb(
-        &seed_predictor_identity_replicator(cfg.n_init),
-        &window,
-        0,
-        cfg.eps,
-        cfg.hard_ops_budget,
-    );
+    let score = |g: &[f32]| score_genome_bpb(g, &window, 0, cfg.eps, cfg.hard_ops_budget);
+    let seed_bpb = score(&seed_predictor_identity_replicator(cfg.n_init));
+
     println!("\nwhat the mutation operator reaches with no program at all");
-    println!("  halt-on-self, motor = 0.5              bpb = {flat:.4}");
-    println!("  halt-on-self, {CP_BITS} motor cells tuned  bpb = {tuned:.4}");
-    println!("  the shipped lag-1 predictor seed       bpb = {seed_bpb:.4}");
+    println!("  (halt-on-self, so the motor patch is whatever the tape holds)\n");
     println!(
-        "  the idler needed {} of {} heritable cells changed, at {} cells/birth",
-        CP_BITS,
+        "{:>6}  {:>10}  {:>10}  {:>9}",
+        "m", "flat 0.5", "tuned", "aligned?"
+    );
+    // A spread of widths, byte-aligned and not: the gap between the two columns
+    // is what tuning buys at that width, and the gap down the `tuned` column is
+    // what *alignment* buys on its own.
+    for m in [1usize, 2, 3, 4, 7, 8, 9, 16, 21, 24, 32] {
+        let flat = score(&idle(m, &|_| 0.5));
+        let tuned = score(&idle(m, &|j| phase_marginal(m, j)));
+        println!(
+            "{m:>6}  {flat:>10.4}  {tuned:>10.4}  {:>9}",
+            if m % 8 == 0 { "yes" } else { "" }
+        );
+    }
+
+    // Cross-check: the m = 8 tuned emitter is the analytic do-nothing line, and
+    // the two are computed by entirely separate code.
+    let (_, analytic) = byte_pos_marginals(&window, cfg.eps);
+    println!(
+        "\n  byte_pos_marginal (analytic)           bpb = {:.4}  (= {:.4} via the scorer)",
+        analytic,
+        byte_pos_marginal_bpb(&window, cfg.eps)
+    );
+    println!("  the shipped lag-1 predictor seed        bpb = {seed_bpb:.4}");
+    println!(
+        "  an 8-lane idler needs {} of {} heritable cells changed, at {} cells/birth",
+        8 + 1,
         g_heritable(cfg.n_init),
         cfg.birth_mutation_cells
     );

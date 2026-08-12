@@ -2,14 +2,15 @@
 //!
 //! - weak lag-1 **byte** predictor (COPY sensor-patch bits → motor-patch bits)
 //! - mutating replicator that, during the harness *replication phase*
-//!   (sensor fed with thermal noise), sparsely perturbs the bulk
+//!   (sensor fed with thermal noise), sparsely perturbs the live predictor
+//!   island — the only code a prediction life executes, so the perturbations
+//!   are expressed rather than silent
 //!
 //! Evolution may overwrite or abandon them. They are not privileged opcodes.
 
 use rand::Rng;
 
-use crate::chem::isa::{ADDR_ABS_WINDOW, ADDR_FINE_REACH};
-use crate::chem::{encode_addr, encode_addr_at, encode_ip, encode_opcode, Opcode};
+use crate::chem::{encode_addr_at, encode_ip, encode_opcode, Opcode};
 use crate::config::{
     encode_width, BULK_START, INSN_STRIDE, IP_IDX, K_IN_IDX, K_OUT_IDX, LEN_IDX, MOTOR_BASE,
     MOTOR_BITS_MAX, SENSOR_BASE, SENSOR_BITS_MAX, SENSOR_IDX,
@@ -38,6 +39,16 @@ pub fn predictor_words() -> usize {
     SEED_PORT_BITS + 1
 }
 
+/// Fixed germline entry, reserved above every shipped prediction scaffold.
+///
+/// The earlier entry immediately followed the tiny lag-1 seed. That put it
+/// inside the adaptive chain program, so opt-in replication chemistry would
+/// start in the middle of prediction code and corrupt the child. Cell 976 is
+/// still absolutely addressable, leaves room for eleven mutator words plus a
+/// terminal jump at the 1024-cell length floor, and reserves `340..976` for
+/// prediction programs and their state.
+pub const REPLICATION_ENTRY: usize = 976;
+
 /// Default entry for replication phase.
 ///
 /// Placed **after** the predictor island so mutator sites never overwrite
@@ -51,10 +62,9 @@ pub fn predictor_words() -> usize {
 /// therefore position-independent. `n` is kept in the signature only to clamp
 /// on tapes shorter than the entry, which `n_min` already precludes.
 pub fn replicate_entry(n: usize) -> usize {
-    let after_pred = BULK_START + predictor_words() * INSN_STRIDE;
-    let at = after_pred + INSN_STRIDE;
-    debug_assert!(at < crate::chem::isa::ADDR_ABS_WINDOW);
-    at.min(n.saturating_sub(INSN_STRIDE))
+    debug_assert_eq!(REPLICATION_ENTRY % INSN_STRIDE, 0);
+    debug_assert!(REPLICATION_ENTRY < crate::chem::isa::ADDR_ABS_WINDOW);
+    REPLICATION_ENTRY.min(n.saturating_sub(INSN_STRIDE))
 }
 
 /// Blank bulk with ports initialized (k_in=k_out=1, length proposal = n).
@@ -138,48 +148,62 @@ pub fn plant_predictor(g: &mut [f32], n: usize) {
     plant_insn(g, n, halt_at, Opcode::Jmp, 0, pe, pe);
 }
 
-/// Mutating replicator island: under thermal sensor noise, COPY sensor into
-/// several bulk targets, then JMP spin at replicate entry.
+/// The mutating-replicator seed's mutation rate, planted in
+/// [`mutation_rate_cell`]. An ordinary heritable cell, not a law: the harness
+/// background can mutate it, so a lineage under `--replication-ops` evolves its
+/// own mutation rate.
+pub const SEED_MUT_RATE: f32 = 0.25;
+
+/// Heritable rate cell for the mutating-replicator seed: the spare word between
+/// the predictor island and [`replicate_entry`]. Inside `ADDR_ABS_WINDOW`, so
+/// every mutator site can name it absolutely.
+pub fn mutation_rate_cell(n: usize) -> usize {
+    let after_pred = BULK_START + predictor_words() * INSN_STRIDE;
+    after_pred.min(n.saturating_sub(1))
+}
+
+/// Mutating replicator island: under thermal sensor noise, LERP cells of the
+/// **predictor island** toward the sensor bit at [`SEED_MUT_RATE`], then JMP
+/// spin at replicate entry.
+///
+/// The targets are the live program, deliberately. A prediction life executes
+/// exactly the predictor island — [`predictor_words`] words from
+/// [`predict_entry`] — and nothing else, so a mutator that writes anywhere else
+/// edits description that is never read: heritable, but expressed nowhere. That
+/// was the previous layout (targets in the free bulk *behind* this island's own
+/// terminating jump), and it made the chemistry channel's measured phenotypic
+/// contribution exactly zero — the same inert-append failure `PLAN.md`
+/// documents for whole-bulk duplication. A mutation channel whose every edit is
+/// silent cannot be favoured or purged by selection; aiming at the island is
+/// what makes `--replication-ops` an experiment about *expressed* variation.
+///
+/// LERP, not COPY: the replication-phase sensor is a hard thermal 0.0/1.0, and
+/// copying that into a live cell saturates it — an operand snaps to address 0
+/// or a dangling extreme, an opcode to bin 0 or the tile op. Every hit would be
+/// a jump to an extreme rather than a perturbation, which is an error
+/// catastrophe, not a mutation channel. `Lerp dest ← dest + (bit − dest)·rate`
+/// nudges instead, with the rate read from [`mutation_rate_cell`] — itself
+/// heritable, so the rate is evolvable. Lethality at a given rate is
+/// selection's problem, and `birth/expressed_frac` exists to watch it.
 pub fn plant_mutating_replicator(g: &mut [f32], n: usize, n_sites: usize) {
     let re = replicate_entry(n);
     let pe = predict_entry(n);
-    let prog_words = n_sites + 1; // sites + terminal jmp
-    let prog_len = prog_words * INSN_STRIDE;
-    let targets_start = (re + prog_len + INSN_STRIDE).min(n.saturating_sub(1));
-
-    // Mutator targets must be *nameable* from the instruction that writes them:
-    // either inside [`ADDR_ABS_WINDOW`], which any instruction can name from
-    // anywhere, or within `ADDR_FINE_REACH` of it. Spreading them across the
-    // whole tape (the old `n - targets_start`) was fine when an address was a
-    // fraction of `L`; it is a layout bug now, and `encode_addr_at` panics on
-    // it.
-    //
-    // The window is the `max` of the two, not the relative reach alone: the old
-    // form gave `min(n, re + 512) = 944`, which threw away the 80 cells between
-    // there and the absolute window that every site can name for free.
-    let reach_end = n.min((re + ADDR_FINE_REACH).max(ADDR_ABS_WINDOW));
-    let span = reach_end.saturating_sub(targets_start);
+    let island = predictor_words() * INSN_STRIDE;
+    let rate_at = mutation_rate_cell(n);
+    if rate_at < n {
+        g[rate_at] = SEED_MUT_RATE;
+    }
     for i in 0..n_sites {
         let at = re + i * INSN_STRIDE;
-        if at + INSN_STRIDE > n || span == 0 {
+        if at + INSN_STRIDE > n {
             break;
         }
-        let dest = targets_start + ((i * 7 + 3) % span);
-        // Never write over ports/patches or the predictor entry island.
-        let dest =
-            if dest < BULK_START || (dest >= pe && dest < pe + predictor_words() * INSN_STRIDE) {
-                targets_start
-            } else {
-                dest
-            };
-        // A seed that cannot name its own target plants nothing there rather
-        // than panicking: `n_sites` is a config knob (`--seed-mut-sites`), and a
-        // request the layout cannot honour is a quiet no-op, not a crash. The
-        // reachable maximum is pinned in `Config::validate`.
-        if encode_addr(dest, at).is_none() {
-            continue;
-        }
-        plant_insn(g, n, at, Opcode::Copy, dest, SENSOR_IDX, SENSOR_IDX);
+        // Stride-7 scatter over the island's cells (gcd(7, island) = 1, so 36
+        // sites cover every cell once); sites past one cover revisit. Island
+        // cells sit inside `ADDR_ABS_WINDOW`, so every site can name its target
+        // from wherever the site itself landed.
+        let dest = pe + (i * 7 + 3) % island;
+        plant_insn(g, n, at, Opcode::Lerp, dest, SENSOR_IDX, rate_at);
     }
     let halt_at = re + n_sites * INSN_STRIDE;
     if halt_at + INSN_STRIDE <= n {
@@ -225,6 +249,40 @@ pub fn seed_predictor_identity_replicator(n: usize) -> Vec<f32> {
     g
 }
 
+/// Corpus-blind within-byte categorical learner.
+///
+/// The exact phase/index/indirect-load scaffold is an initial-condition prior,
+/// like [`plant_predictor`]. Unlike the offline reference organism, no table
+/// value is fitted by the host: all 255 probabilities begin at 1/2 and are
+/// updated from teacher-forced stream bits during each life. Every cell remains
+/// ordinary writable, heritable tape.
+pub fn seed_adaptive_chain(n: usize, rho0: f32) -> Vec<f32> {
+    let mut g = crate::genome::online_chain_scaffold(n, rho0);
+    let re = replicate_entry(n);
+    plant_insn(&mut g, n, re, Opcode::Jmp, 0, re, re);
+    g
+}
+
+/// Explicit typed lag-8 stepping-stone control. Corpus-blind, but it supplies
+/// the dependency's lag and wiring; use only in the bridge-seed ablation.
+pub fn seed_adaptive_chain_bridge(n: usize, rho0: f32) -> Vec<f32> {
+    let mut g = crate::genome::online_chain_bridge_scaffold(n, rho0, 0.008);
+    let re = replicate_entry(n);
+    plant_insn(&mut g, n, re, Opcode::Jmp, 0, re, re);
+    g
+}
+
+/// Constructed cross-byte architectural prior. The 8,160 probability cells
+/// are corpus-blind substrate defaults and learn online; only the generic
+/// previous-byte-low-five-bit wiring is supplied.
+pub fn seed_cross_byte_chain(n: usize, rate: f32) -> Vec<f32> {
+    let n = n.max(crate::genome::CROSS_BYTE_CHAIN_MIN_LEN);
+    let mut g = crate::genome::cross_byte_chain_scaffold(n, rate);
+    let re = replicate_entry(n);
+    plant_insn(&mut g, n, re, Opcode::Jmp, 0, re, re);
+    g
+}
+
 /// Random soup with optional light structure.
 pub fn seed_random<R: Rng + ?Sized>(rng: &mut R, n: usize, with_predictor: bool) -> Vec<f32> {
     let mut g = blank_genome(n);
@@ -239,21 +297,86 @@ pub fn seed_random<R: Rng + ?Sized>(rng: &mut R, n: usize, with_predictor: bool)
 
 /// Initialize population: mixture of seed species + random.
 ///
-/// `seed_frac` of slots get hand-crafted seeds (half mutating, half identity);
-/// remainder is random soup (half with predictor stub).
+/// `seed_frac` of slots get hand-crafted seeds. `chain_seed_share` of those are
+/// corpus-blind adaptive chain learners; the remainder stays split between the
+/// legacy mutating and identity predictor species. This public default leaves
+/// every chain code garden untyped; evolve's explicit bridge-share ablation can
+/// substitute typed lag-8 activation controls. Everything else is random soup.
 pub fn init_population<R: Rng + ?Sized>(
     rng: &mut R,
     pop: usize,
     n: usize,
     seed_frac: f64,
+    chain_seed_share: f64,
+    mut_sites: usize,
+) -> Vec<Vec<f32>> {
+    init_population_with_bridge_share(rng, pop, n, seed_frac, chain_seed_share, 0.0, mut_sites)
+}
+
+/// Initialize with an explicit typed-bridge ablation inside the chain species.
+pub fn init_population_with_bridge_share<R: Rng + ?Sized>(
+    rng: &mut R,
+    pop: usize,
+    n: usize,
+    seed_frac: f64,
+    chain_seed_share: f64,
+    bridge_seed_share: f64,
+    mut_sites: usize,
+) -> Vec<Vec<f32>> {
+    init_population_with_chain_shares(
+        rng,
+        pop,
+        n,
+        seed_frac,
+        chain_seed_share,
+        bridge_seed_share,
+        0.0,
+        mut_sites,
+    )
+}
+
+/// Initialize with explicit shares of the chain seed allocation.
+///
+/// `bridge_seed_share + low5_seed_share <= 1`; the remainder is the untyped
+/// within-byte chain. Low5 genomes alone start at their true 9,184-cell length,
+/// leaving `n_init` and the cost of every other species unchanged.
+pub fn init_population_with_chain_shares<R: Rng + ?Sized>(
+    rng: &mut R,
+    pop: usize,
+    n: usize,
+    seed_frac: f64,
+    chain_seed_share: f64,
+    bridge_seed_share: f64,
+    low5_seed_share: f64,
     mut_sites: usize,
 ) -> Vec<Vec<f32>> {
     let n_seed = ((pop as f64) * seed_frac.clamp(0.0, 1.0)).round() as usize;
     let n_seed = n_seed.min(pop);
+    let n_chain = ((n_seed as f64) * chain_seed_share.clamp(0.0, 1.0)).round() as usize;
+    let n_low5 =
+        (((n_chain as f64) * low5_seed_share.clamp(0.0, 1.0)).round() as usize).min(n_chain);
+    // Independent rounding can otherwise allocate two one-member ablations
+    // into a one-member chain population even when their shares sum to one.
+    let n_bridge = (((n_chain as f64) * bridge_seed_share.clamp(0.0, 1.0)).round() as usize)
+        .min(n_chain - n_low5);
+    // A small fixed species library gives selection a speed/stability choice
+    // without fitting or otherwise consulting the corpus.
+    const CHAIN_RATES: [f32; 3] = [0.03, 0.04, 0.05];
     let mut out = Vec::with_capacity(pop);
     for i in 0..pop {
-        if i < n_seed {
-            if i % 2 == 0 {
+        if i < n_chain {
+            let rate = CHAIN_RATES[i % CHAIN_RATES.len()];
+            if i < n_low5 {
+                // Selected once on a train-pool calibration slice; the named
+                // held-out split independently confirms it (see the example).
+                out.push(seed_cross_byte_chain(n, 0.12));
+            } else if i < n_low5 + n_bridge {
+                out.push(seed_adaptive_chain_bridge(n, rate));
+            } else {
+                out.push(seed_adaptive_chain(n, rate));
+            }
+        } else if i < n_seed {
+            if (i - n_chain) % 2 == 0 {
                 let mut g = seed_predictor_mutating_replicator(n, mut_sites);
                 if n > BULK_START {
                     let j = rng.gen_range(BULK_START..n);
@@ -288,6 +411,93 @@ mod tests {
         let g = seed_predictor_mutating_replicator(1024, 4);
         assert_eq!(g.len(), 1024);
         assert!(g.iter().all(|&x| (0.0..=1.0).contains(&x)));
+    }
+
+    #[test]
+    fn population_allocates_the_configured_chain_share_exactly() {
+        use crate::config::{decode_width, MOTOR_BITS_MAX};
+        use rand::SeedableRng;
+        use rand_chacha::ChaCha8Rng;
+
+        let mut rng = ChaCha8Rng::seed_from_u64(9);
+        let pop = init_population(&mut rng, 40, 1024, 0.5, 0.4, 6);
+        // 20 handcrafted seeds, 40% adaptive-chain = 8. Only that species
+        // starts at m=1; all legacy and random initializers start at m=8.
+        let chains = pop
+            .iter()
+            .filter(|g| decode_width(g[K_OUT_IDX], MOTOR_BITS_MAX) == 1)
+            .count();
+        assert_eq!(chains, 8);
+    }
+
+    #[test]
+    fn bridge_share_is_an_explicit_ablation_not_the_default_seed() {
+        let mut rng = ChaCha8Rng::seed_from_u64(11);
+        let plain = init_population_with_bridge_share(&mut rng, 8, 1024, 1.0, 1.0, 0.0, 6);
+        assert!(plain.iter().all(|g| {
+            g[crate::genome::ONLINE_CHAIN_LAG8_BRIDGE
+                ..crate::genome::ONLINE_CHAIN_LAG8_BRIDGE + INSN_STRIDE]
+                .iter()
+                .all(|&v| v == 0.5)
+        }));
+        let typed = init_population_with_bridge_share(&mut rng, 8, 1024, 1.0, 1.0, 1.0, 6);
+        assert!(typed.iter().all(|g| {
+            g[crate::genome::ONLINE_CHAIN_LAG8_BRIDGE + 1
+                ..crate::genome::ONLINE_CHAIN_LAG8_BRIDGE + INSN_STRIDE]
+                .iter()
+                .any(|&v| v != 0.5)
+        }));
+    }
+
+    #[test]
+    fn low5_share_creates_only_the_requested_ragged_species() {
+        let mut rng = ChaCha8Rng::seed_from_u64(12);
+        let pop = init_population_with_chain_shares(&mut rng, 40, 1024, 0.5, 0.5, 0.0, 0.2, 6);
+        // 20 seeds × 50% chain × 20% low5 = two long genomes. Every other
+        // species retains n_init rather than paying for the architectural prior.
+        assert_eq!(
+            pop.iter()
+                .filter(|g| g.len() == crate::genome::CROSS_BYTE_CHAIN_MIN_LEN)
+                .count(),
+            2
+        );
+        assert_eq!(pop.iter().filter(|g| g.len() == 1024).count(), 38);
+    }
+
+    #[test]
+    fn low5_seed_keeps_replication_and_table_islands_disjoint() {
+        use crate::chem::isa::decode_opcode;
+
+        let g = seed_cross_byte_chain(crate::genome::CROSS_BYTE_CHAIN_MIN_LEN, 0.10);
+        assert_eq!(g.len(), crate::genome::CROSS_BYTE_CHAIN_MIN_LEN);
+        assert_eq!(decode_opcode(g[REPLICATION_ENTRY]), Opcode::Jmp);
+        assert!(REPLICATION_ENTRY + INSN_STRIDE <= crate::genome::CROSS_BYTE_TABLE_BASE);
+    }
+
+    #[test]
+    fn tiny_chain_allocation_never_overallocates_rounded_subspecies() {
+        let mut rng = ChaCha8Rng::seed_from_u64(13);
+        let pop = init_population_with_chain_shares(&mut rng, 1, 1024, 1.0, 1.0, 0.5, 0.5, 6);
+        assert_eq!(pop.len(), 1);
+        assert_eq!(pop[0].len(), crate::genome::CROSS_BYTE_CHAIN_MIN_LEN);
+    }
+
+    #[test]
+    fn low5_seed_respects_a_larger_initial_length() {
+        let mut rng = ChaCha8Rng::seed_from_u64(14);
+        let pop = init_population_with_chain_shares(&mut rng, 2, 10_000, 1.0, 1.0, 0.0, 1.0, 6);
+        assert!(pop.iter().all(|g| g.len() == 10_000));
+    }
+
+    #[test]
+    fn adaptive_chain_seed_keeps_prediction_and_replication_islands_disjoint() {
+        use crate::chem::isa::decode_opcode;
+
+        let g = seed_adaptive_chain(1024, 0.25);
+        assert_eq!(g.len(), 1024);
+        assert!(g.iter().all(|&x| (0.0..=1.0).contains(&x)));
+        assert_eq!(decode_opcode(g[replicate_entry(g.len())]), Opcode::Jmp);
+        assert!(crate::genome::ONLINE_CHAIN_END <= replicate_entry(g.len()));
     }
 
     #[test]
@@ -346,31 +556,42 @@ mod tests {
             );
         }
     }
-    /// Every mutator site the seed is asked for must actually be planted, and
-    /// `Config::validate` must reject a count the layout cannot name. Silently
-    /// dropping sites gives a seed with fewer mutators than the config says.
+    /// Every mutator site the seed is asked for must actually be planted, must
+    /// target a **live** cell (the predictor island is the only code a
+    /// prediction life executes — a mutation written anywhere else is silent),
+    /// and `Config::validate` must reject a count the tape cannot hold.
     #[test]
-    fn every_requested_mutator_site_is_planted_up_to_the_validated_bound() {
-        use crate::chem::isa::{decode_addr, decode_opcode, ADDR_ABS_WINDOW};
+    fn every_requested_mutator_site_is_planted_and_targets_the_live_island() {
+        use crate::chem::isa::{decode_addr, decode_opcode};
         use crate::chem::Opcode;
 
         let n = 1024usize;
         let re = replicate_entry(n);
-        let max_sites = (ADDR_ABS_WINDOW - (re + 2 * INSN_STRIDE)) / INSN_STRIDE;
-        for sites in [1usize, 6, 32, max_sites] {
+        let pe = predict_entry(n);
+        let island = predictor_words() * INSN_STRIDE;
+        let max_sites = (n - re - INSN_STRIDE) / INSN_STRIDE;
+        for sites in [1usize, 6, max_sites] {
             let g = seed_predictor_mutating_replicator(n, sites);
+            assert_eq!(g[mutation_rate_cell(n)], SEED_MUT_RATE, "sites={sites}");
             for i in 0..sites {
                 let at = re + i * INSN_STRIDE;
                 assert_eq!(
                     decode_opcode(g[at]),
-                    Opcode::Copy,
+                    Opcode::Lerp,
                     "sites={sites} site {i} missing"
                 );
                 let dest = decode_addr(g[at + 1], at, n);
                 assert!(dest.is_some(), "sites={sites} site {i} target dangles");
+                let dest = dest.unwrap();
                 assert!(
-                    dest.unwrap() >= BULK_START,
-                    "sites={sites} site {i} writes a port"
+                    (pe..pe + island).contains(&dest),
+                    "sites={sites} site {i} writes dead tape at {dest}"
+                );
+                let rate = decode_addr(g[at + 3], at, n);
+                assert_eq!(
+                    rate,
+                    Some(mutation_rate_cell(n)),
+                    "sites={sites} site {i} rate operand"
                 );
             }
             // Terminal spin.

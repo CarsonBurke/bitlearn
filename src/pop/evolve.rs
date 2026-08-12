@@ -1,13 +1,9 @@
 //! Evolutionary loop: score (efficiency) → rank → parent sample → birth.
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
 use std::time::Instant;
 
 use rand::Rng;
 use rayon::prelude::*;
-use serde::Serialize;
 
 use crate::checkpoint::{
     build_val_preview, ChemSnapshot, RunCheckpoints, ValSnapshot, VAL_PREVIEW_CPS,
@@ -15,137 +11,37 @@ use crate::checkpoint::{
 use crate::chem::profile_dynamic;
 use crate::config::{Config, Selection};
 use crate::data::{BitSlice, ByteStream};
-use crate::eval::{evaluate_pop, evaluate_pop_cases};
+use crate::eval::{evaluate_pop, evaluate_pop_cross_byte_l1};
 use crate::fitness::{
     baseline_report, baseline_report_windowed, score_genome_windowed_full, AgentScore,
     BaselineReport,
 };
-use crate::genome::{crossover, init_population};
+use crate::genome::init_population_with_chain_shares;
 use crate::rng::stream_rng;
 use crate::tb::TbLogger;
 
 use super::analytics::{aggregate_births, birth_delta, probe_population};
-use super::lexicase::LexicaseSampler;
-use super::select::{rank_indices, realized_effective_n, ParentSampler, RankSampler};
-
-#[derive(Debug, Clone, Serialize)]
-pub struct GenMetrics {
-    pub generation: usize,
-    pub best_score: f64,
-    pub best_train_bpb: f64,
-    pub median_train_bpb: f64,
-    pub mean_train_bpb: f64,
-    pub median_score: f64,
-    pub best_val_bpb: Option<f64>,
-    pub best_val_score: Option<f64>,
-    pub gap_best_vs_unigram_train: f64,
-    pub gap_best_vs_markov1_train: f64,
-    /// Best raw bpb − position-wise bit-marginal oracle (selection quality; <0 beats prior).
-    pub gap_best_vs_pos_marg_train: f64,
-    pub median_gap_vs_pos_marg_train: f64,
-    pub pos_marginal_train_bpb: f64,
-    pub pos_marginal_val_bpb: f64,
-    pub constant_train_bpb: f64,
-    pub unigram_train_bpb: f64,
-    pub markov1_train_bpb: f64,
-    pub unigram_val_bpb: f64,
-    pub markov1_val_bpb: f64,
-    pub unigram_p1: f64,
-    pub best_ops: usize,
-    pub mean_ops: f64,
-    pub best_compute: f64,
-    pub mean_genome_len: f64,
-    pub max_genome_len: usize,
-    pub min_genome_len: usize,
-    pub birth_mean_mutation_rate: f64,
-    pub birth_mean_l1_frac: f64,
-    pub birth_frac_identical: f64,
-    pub birth_mean_motor_drift: f64,
-    pub birth_n: usize,
-    pub birth_entropy_before: f64,
-    pub birth_entropy_after: f64,
-    /// Mean harness background mutation events per birth.
-    pub birth_mean_mutation_events: f64,
-    pub birth_content_before: f64,
-    pub birth_content_after: f64,
-    /// Mean cells the genome-level operators changed — the parent's own
-    /// chemistry, plus crossover on the births where it fired. This is the
-    /// quantity Eigen's error threshold bounds; `content_*` (mean |Δ|)
-    /// conflates how many cells moved with how far, and hid a lethal mutation
-    /// load for that reason.
-    pub birth_cells_before: f64,
-    /// Mean cells changed after the harness background.
-    pub birth_cells_after: f64,
-    /// Mean length change the genome-level operators made, in rungs
-    /// (`log2(child/parent)`). Signed, so a drift shows its direction.
-    pub birth_length_before: f64,
-    /// The same after the harness length channel had its roll.
-    pub birth_length_after: f64,
-    /// Fraction of births that took a harness length step.
-    pub birth_frac_length_step: f64,
-    /// Mean fraction of its offered instructions the parent's replication
-    /// program actually executed (1.0 = walked the whole phase).
-    pub birth_chem_insn_frac: f64,
-    /// Fraction of births whose replication phase stopped early because it
-    /// could not afford the next word.
-    ///
-    /// Separates "the chemistry copied faithfully and changed nothing" from
-    /// "the chemistry ran out of compute", which `birth_cells_before` alone
-    /// reports identically. A rising number means replicators are reaching for
-    /// tile ops they cannot pay for.
-    pub birth_frac_chem_exhausted: f64,
-    /// Train window start, as a **codepoint** index into the rotating pool.
-    /// Windows snap to codepoint starts so `BitSlice::as_str` stays valid for the
-    /// categorical baselines; the organism still reads only bits.
-    pub train_offset_cp: usize,
-    /// Rank scheme: reproductive-weight decay length **in ranks**. Lexicase:
-    /// number of cases. Constant by construction in both — if this moves, the
-    /// config changed, not the population.
-    pub select_rank_tau: f64,
-    /// Genomes with nonzero reproductive weight (the gate, or all of them under
-    /// lexicase).
-    pub select_pool: usize,
-    /// Design-time effective parent count (rank) / distinct behaviour count
-    /// (lexicase). See [`select_effective_n_realized`] for the comparable number.
-    pub select_effective_n: f64,
-    /// `exp(H)` over the generation's *actual* parent draws. `None` on the
-    /// generation a run stops on, which never reaches birth.
-    ///
-    /// The one selection statistic worth watching. Its collapse to ~2 under the
-    /// old score softmax is what this run's selection scheme exists to prevent,
-    /// and it is measured the same way whichever scheme is running.
-    pub select_effective_n_realized: Option<f64>,
-    pub prog_mean_eff_len: Option<f64>,
-    /// Mean cells read before ever written — the parameter-count complexity
-    /// readout. See [`crate::pop::analytics::ProgramStats::mean_params`].
-    pub prog_mean_params: Option<f64>,
-    /// Executed ops that changed nothing because their destination dangled.
-    pub prog_mean_null_frac: Option<f64>,
-    /// Executed ops with at least one dangling operand — the measured price of
-    /// position-independent addressing.
-    pub prog_mean_dangling_frac: Option<f64>,
-    /// Mean emission length in stream bits — the one decision the compute rent
-    /// prices directly, and the readout for whether the population found byte
-    /// alignment. See [`crate::pop::analytics::ProgramStats::mean_emit_bits`].
-    pub prog_mean_emit_bits: Option<f64>,
-    /// Mean sensor reach in stream bits.
-    pub prog_mean_sensor_bits: Option<f64>,
-    /// Gen-best emission length in stream bits.
-    pub prog_best_emit_bits: Option<f64>,
-    /// Fraction of the sample emitting a whole number of bytes per step.
-    pub prog_frac_byte_aligned_emit: Option<f64>,
-    pub prog_best_motor: Option<f64>,
-    pub prog_frac_copy_at_predict: Option<f64>,
-    pub prog_frac_sensor_to_motor_lerp: Option<f64>,
-    pub eval_ms: u128,
-    pub birth_ms: u128,
-}
+use super::archive::Archive;
+use super::metrics::{append_metrics, log_chem_tb, log_gen_tb, GenMetrics};
+use super::select::{rank_indices, realized_effective_n, RankSampler};
 
 #[derive(Debug, Clone)]
 pub struct EvolutionResult {
+    /// The champion: best **held-out val bpb** among each generation's charged
+    /// score winner and raw-bpb winner (falls back to best train score when
+    /// `val_every == 0`). Screening both is load-bearing: a low-bpb organism
+    /// paying for more computation must not be invisible to the metric the run
+    /// reports, especially when QD intentionally preserves such niches.
     pub best_genome: Vec<f32>,
+    /// Best single-window train bpb any generation winner posted — a record
+    /// over rotating windows, quotable only as such.
     pub best_train_bpb: f64,
     pub best_train_score: f64,
+    /// The champion's held-out val bpb. Because the champion is *chosen* by
+    /// this same running minimum, the number carries the usual model-selection
+    /// bias against the fixed val slice (~2000 candidate selections at
+    /// `val_every = 5` over 10k gens); a generalization claim needs a third,
+    /// untouched split.
     pub best_val_bpb: f64,
     pub history: Vec<GenMetrics>,
     pub baselines_train: BaselineReport,
@@ -193,17 +89,136 @@ fn birth_thread_pool(n_threads: usize) -> &'static rayon::ThreadPool {
     })
 }
 
-fn append_metrics(path: &Path, m: &GenMetrics) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(&mut f, m)?;
-    f.write_all(b"\n")?;
-    Ok(())
+/// `stream`: full corpus codepoint stream.
+/// Bytes of train pool the reference tapes are fitted on. Big enough that the
+/// 255-node tree is well estimated, small enough to cost nothing at startup.
+const REFERENCE_FIT_BYTES: usize = 65536;
+
+/// Hand-built reference organisms, scored on the run's own held-out slice under
+/// the run's own economy.
+///
+/// These exist so TensorBoard draws the **targets on the champion's own axes**.
+/// The analytic `baseline/*` scalars are harness models — nothing on the tape
+/// substrate has to be able to reach them — whereas these are real genomes that
+/// were built, run through the same scorer, and (for the chain tape) verified
+/// cell-by-cell against their fitted conditionals. A run whose `fitness/best_val_bpb`
+/// sits above `reference/chain_rule_val_bpb` is not "converging", it is parked
+/// below something a hand build already reached, and that should be visible
+/// without going and reading PLAN.md.
+///
+/// Fitted on the head of the **train** pool and scored on val, which is the same
+/// protocol the champion is keyed on. Measured once — they are static tapes, so
+/// re-scoring them every val pass would buy nothing — and re-logged at each val
+/// step so the line spans the run instead of being a single dot at step 0.
+#[derive(Debug, Clone, Copy)]
+struct ReferenceLines {
+    /// Constructed corpus-blind previous-byte-low5 online learner.
+    low5_val: Option<(f64, f64)>,
+    /// Corpus-blind online learner used by the strongest default seed species.
+    adaptive_val_bpb: f64,
+    adaptive_val_score: f64,
+    /// The adaptive seed after activating its one-cell lag-8 residual bridge.
+    bridge_val_bpb: f64,
+    bridge_val_score: f64,
+    /// Corpus-free cross-byte positive control, never included in seed mix.
+    lag8_val_bpb: f64,
+    lag8_val_score: f64,
+    /// `genome::reference::chain_rule_unigram`: the order-0 byte categorical.
+    chain_val_bpb: f64,
+    chain_val_score: f64,
+    /// `genome::reference::marginal_emitter`: the do-nothing line, in tape form.
+    /// The plateau's whole family scores here.
+    marginal_val_bpb: f64,
 }
 
-/// `stream`: full corpus codepoint stream.
+impl ReferenceLines {
+    fn measure(cfg: &Config, stream: &ByteStream, pool_n_cp: usize, val: &BitSlice<'_>) -> Self {
+        use crate::genome::reference::{chain_rule_unigram, marginal_emitter, ChainFit, Lag1Fit};
+
+        let fit_win = stream.slice_bytes_in_range(0, pool_n_cp, REFERENCE_FIT_BYTES);
+        let score = |g: &[f32]| {
+            score_genome_windowed_full(
+                g,
+                val,
+                cfg.train_bytes,
+                cfg.ops_per_step,
+                cfg.eps,
+                cfg.hard_ops_budget,
+                cfg.mem_coeff,
+                cfg.efficiency_kappa,
+            )
+        };
+        let chain = score(&chain_rule_unigram(
+            cfg.n_init,
+            &ChainFit::from_window(&fit_win),
+        ));
+        let adaptive = score(&crate::genome::online_chain_scaffold(cfg.n_init, 0.04));
+        let low5 = (cfg.n_max >= crate::genome::CROSS_BYTE_CHAIN_MIN_LEN).then(|| {
+            score(&crate::genome::cross_byte_chain_scaffold(
+                cfg.n_init.max(crate::genome::CROSS_BYTE_CHAIN_MIN_LEN),
+                0.12,
+            ))
+        });
+        let mut bridge = crate::genome::online_chain_bridge_scaffold(cfg.n_init, 0.04, 0.008);
+        bridge[crate::genome::ONLINE_CHAIN_LAG8_BRIDGE] =
+            crate::chem::encode_opcode(crate::chem::Opcode::Lerp);
+        let bridge = score(&bridge);
+        let lag8 = score(&crate::genome::lag8_chain_reference(cfg.n_init, 0.04));
+        let flat = score(&marginal_emitter(
+            cfg.n_init,
+            &Lag1Fit::from_window(&fit_win),
+        ));
+        Self {
+            low5_val: low5.map(|s| (s.bpb, s.score)),
+            adaptive_val_bpb: adaptive.bpb,
+            adaptive_val_score: adaptive.score,
+            bridge_val_bpb: bridge.bpb,
+            bridge_val_score: bridge.score,
+            lag8_val_bpb: lag8.bpb,
+            lag8_val_score: lag8.score,
+            chain_val_bpb: chain.bpb,
+            chain_val_score: chain.score,
+            marginal_val_bpb: flat.bpb,
+        }
+    }
+
+    fn log(&self, tb: &mut TbLogger, step: i64) {
+        if let Some((bpb, score)) = self.low5_val {
+            let _ = tb.add_scalar("reference/cross_byte_low5_val_bpb", bpb, step);
+            let _ = tb.add_scalar("reference/cross_byte_low5_val_score", score, step);
+        }
+        let _ = tb.add_scalar(
+            "reference/adaptive_chain_val_bpb",
+            self.adaptive_val_bpb,
+            step,
+        );
+        let _ = tb.add_scalar(
+            "reference/adaptive_chain_val_score",
+            self.adaptive_val_score,
+            step,
+        );
+        let _ = tb.add_scalar(
+            "reference/adaptive_chain_lag8_bridge_val_bpb",
+            self.bridge_val_bpb,
+            step,
+        );
+        let _ = tb.add_scalar(
+            "reference/adaptive_chain_lag8_bridge_val_score",
+            self.bridge_val_score,
+            step,
+        );
+        let _ = tb.add_scalar("reference/lag8_chain_val_bpb", self.lag8_val_bpb, step);
+        let _ = tb.add_scalar("reference/lag8_chain_val_score", self.lag8_val_score, step);
+        let _ = tb.add_scalar("reference/chain_rule_val_bpb", self.chain_val_bpb, step);
+        let _ = tb.add_scalar("reference/chain_rule_val_score", self.chain_val_score, step);
+        let _ = tb.add_scalar(
+            "reference/marginal_emitter_val_bpb",
+            self.marginal_val_bpb,
+            step,
+        );
+    }
+}
+
 /// `pool_n_cp`: first this many codepoints are the rotating train pool.
 /// `val`: fixed held-out validation slice (usually the tail of `stream`).
 pub fn evolve(
@@ -212,6 +227,25 @@ pub fn evolve(
     pool_n_cp: usize,
     val: BitSlice<'_>,
 ) -> anyhow::Result<EvolutionResult> {
+    // `hard_ops_budget = 0` derives from the share and window; everything
+    // below — validation included, so a derived budget faces the same bounds
+    // as an explicit one — sees only the resolved number.
+    let cfg = &{
+        let mut c = cfg.clone();
+        c.resolve_hard_ops_budget();
+        // QD's paired causal descriptor must use one backend throughout. Keep
+        // Auto's fallback decision out of the two-life comparison; explicit
+        // CUDA already refuses to fall back.
+        if c.selection == Selection::Qd && c.device == crate::config::Device::Auto {
+            c.device = if crate::eval::cuda_available() {
+                crate::config::Device::Cuda
+            } else {
+                crate::config::Device::Cpu
+            };
+            eprintln!("qd: resolved --device auto to {:?}", c.device);
+        }
+        c
+    };
     cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
 
     let pool_n_cp = pool_n_cp.min(stream.n_cp());
@@ -228,11 +262,14 @@ pub fn evolve(
     }
 
     let mut rng = stream_rng(cfg.seed, 0);
-    let mut genomes = init_population(
+    let mut genomes = init_population_with_chain_shares(
         &mut rng,
         cfg.pop,
         cfg.n_init,
         cfg.seed_frac,
+        cfg.chain_seed_share,
+        cfg.chain_bridge_seed_share,
+        cfg.chain_low5_seed_share,
         cfg.seed_mut_sites,
     );
 
@@ -240,12 +277,17 @@ pub fn evolve(
     // protocol from the thing it is a reference for.
     let baselines_val = baseline_report_windowed(&val, cfg.train_bytes, cfg.eps);
     let mut baselines_train = baseline_report(&first_window, cfg.eps);
+    let references = ReferenceLines::measure(cfg, stream, pool_n_cp, &val);
 
     let metrics_path = cfg.metrics_jsonl.clone();
+    // `seed{N}/tb`, not the old `tb/seed{N}`: checkpoints live in the tb dir's
+    // *parent*, so the old shape gave every seed the same `runs/tb` run
+    // directory — and `RunCheckpoints::create` truncates the history files
+    // there, which would let two default-config runs wipe each other's.
     let tb_dir = cfg
         .tb_logdir
         .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from(format!("runs/tb/seed{}", cfg.seed)));
+        .unwrap_or_else(|| std::path::PathBuf::from(format!("runs/seed{}/tb", cfg.seed)));
     let ckpt = match RunCheckpoints::from_tb_logdir(&tb_dir) {
         Ok(c) => {
             eprintln!(
@@ -271,6 +313,19 @@ pub fn evolve(
     };
 
     let mut history = Vec::with_capacity(cfg.gens);
+    // The champion is keyed on **held-out val bpb** whenever validation runs at
+    // all. Keying it on train `best_score` is the early-stop mistake in genome
+    // form: the train window rotates, so a running minimum over it is a running
+    // minimum over window luck, and the champion freezes on whichever
+    // generation drew the easiest window (gen 0 always validates, so the val
+    // record is never empty here). Only with `val_every == 0` — no held-out
+    // number at all — does the train score key the champion.
+    let champion_on_val = cfg.val_every > 0;
+    // Until the first finite val reading lands, the train record keeps a
+    // provisional champion even under `champion_on_val` — otherwise a val slice
+    // that never yields a finite bpb (an empty slice passed by a library
+    // caller) would silently return an unranked gen-0 genome.
+    let mut have_val_champion = false;
     let mut global_best_g = genomes[0].clone();
     let mut global_best_train_bpb = f64::INFINITY;
     let mut global_best_train_score = f64::INFINITY;
@@ -279,6 +334,16 @@ pub fn evolve(
     let mut last_birth = aggregate_births(&[]);
     let elite_n = cfg.elite.min(cfg.pop);
     let gate_n = cfg.parent_pool_size();
+
+    let qd = cfg.selection == Selection::Qd;
+    // Fixed causal probe for the QD cross-byte descriptor. The same organism
+    // and bytes are evaluated normally and with lag-8-and-older sensor history
+    // replaced by the absent marker. The newest truth is preserved so online
+    // updates remain identical, as are byte phase and the current-byte prefix;
+    // only causal use of older cross-byte history can move the descriptor.
+    const QD_PROBE_BYTES: usize = 1024;
+    let qd_probe = stream.slice_bytes_in_range(0, pool_n_cp, QD_PROBE_BYTES);
+    let mut archive = Archive::new();
 
     eprintln!(
         "bitlearn evolve: pop={} n_init={}..{} hard_ops={} mem_c={} device={:?} birth_threads={} pool_cps={} (raw bit stream, ports 1..={})",
@@ -292,29 +357,35 @@ pub fn evolve(
         pool_n_cp,
         crate::config::MOTOR_BITS_MAX,
     );
-    match cfg.selection {
-        Selection::Rank => eprintln!(
-            "selection: rank  gate=top {:.0}% ({} agents)  rank_temp={} (τ_r={:.1} ranks, effective parents ≈ {:.0})  elite_clones={} (0=off)",
-            100.0 * cfg.select_frac,
-            gate_n,
-            cfg.select_rank_temp,
-            cfg.select_rank_temp * gate_n as f64,
-            (std::f64::consts::E * cfg.select_rank_temp * gate_n as f64).min(gate_n as f64),
-            elite_n,
-        ),
-        Selection::Lexicase => eprintln!(
-            "selection: ε-lexicase  cases={} × {:?} ({} bits each)  eps=MAD×{}  no gate  elite_clones={} (0=off)",
-            cfg.lexicase_cases,
-            cfg.lexicase_case_mode,
-            cfg.train_bits() / cfg.lexicase_cases.max(1),
-            cfg.lexicase_eps_scale,
-            elite_n,
-        ),
-    }
     eprintln!(
-        "selection: rank by bpb + {:.3}·ln(1 + compute/budget); pos_bit_marginal is a reported reference line, not part of the score",
+        "seeds: {:.0}% handcrafted; {:.0}% of those adaptive chain; {:.1}% of chain seeds low5 architecture; {:.0}% typed lag-8 bridge control",
+        100.0 * cfg.seed_frac,
+        100.0 * cfg.chain_seed_share,
+        100.0 * cfg.chain_low5_seed_share,
+        100.0 * cfg.chain_bridge_seed_share,
+    );
+    eprintln!(
+        "selection: rank  gate=top {:.0}% ({} agents)  rank_temp={} (τ_r={:.1} ranks, effective parents ≈ {:.0})  elite_clones={} (0=off)",
+        100.0 * cfg.select_frac,
+        gate_n,
+        cfg.select_rank_temp,
+        cfg.select_rank_temp * gate_n as f64,
+        (std::f64::consts::E * cfg.select_rank_temp * gate_n as f64).min(gate_n as f64),
+        elite_n,
+    );
+    eprintln!(
+        "selection: rank by bpb + {:.3}·ln(1 + compute/budget) + description_bits/scored_bytes; pos_bit_marginal is a reported reference line, not part of the score",
         cfg.efficiency_kappa
     );
+    if qd {
+        eprintln!(
+            "selection: qd (MAP-Elites) — parents uniform over occupied behaviour cells \
+             (emit × causal-lag8 ctx × desc, {} grid; normal/ablated probe {}B at cp 0); \
+             the rank lines above describe diagnostics only",
+            crate::pop::archive::GRID_CELLS,
+            qd_probe.n_bytes(),
+        );
+    }
     eprintln!(
         "baselines val: const={:.4} unigram={:.4} markov1={:.4} pos_marg={:.4} | train window ~{} utf8 bytes (rotating, codepoint-aligned)",
         baselines_val.constant_bpb,
@@ -336,6 +407,30 @@ pub fn evolve(
         baselines_val.cat_unigram_bpb,
         baselines_val.cat_markov1_bpb,
         baselines_val.pos_marginal_bpb - baselines_val.cat_unigram_bpb,
+    );
+    // The reachable targets, as tapes rather than harness models: a run that
+    // ends above the chain-rule line lost to a hand build, and a run that ends
+    // at the marginal line is in the plateau family.
+    if let Some((bpb, score)) = references.low5_val {
+        eprintln!(
+            "reference cross_byte_low5={bpb:.4} bpb (charged {score:.4}, corpus-blind architecture) → TB `reference/cross_byte_low5_*`"
+        );
+    }
+    eprintln!(
+        "reference tapes on val (fitted ones use {REFERENCE_FIT_BYTES} B of train pool): \
+         adaptive_chain={:.4} bpb (charged {:.4}, corpus-blind) · \
+         one_cell_lag8={:.4} bpb (charged {:.4}) · \
+         lag8_chain={:.4} bpb (charged {:.4}, corpus-blind positive control) · \
+         chain_rule={:.4} bpb (charged {:.4}) · marginal_emitter={:.4} bpb → TB `reference/*`",
+        references.adaptive_val_bpb,
+        references.adaptive_val_score,
+        references.bridge_val_bpb,
+        references.bridge_val_score,
+        references.lag8_val_bpb,
+        references.lag8_val_score,
+        references.chain_val_bpb,
+        references.chain_val_score,
+        references.marginal_val_bpb,
     );
     if let Some(p) = &metrics_path {
         eprintln!("metrics jsonl → {} (optional)", p.display());
@@ -381,6 +476,7 @@ pub fn evolve(
             0,
         );
         let _ = tb.add_scalar("baseline/unigram_p1", baselines_train.unigram_p1, 0);
+        references.log(tb, 0);
         let _ = tb.flush();
     }
 
@@ -396,6 +492,9 @@ pub fn evolve(
     let mut last_frac_length_step = 0.0f64;
     let mut last_chem_insn_frac = 0.0f64;
     let mut last_frac_chem_exhausted = 0.0f64;
+    let mut last_expressed_frac = 0.0f64;
+    let mut last_expressed_n = 0usize;
+    let mut last_cells_before_top = 0.0f64;
     let mut best_val_plateau = f64::INFINITY;
     let mut gens_without_improve = 0usize;
     let mut stopped_early = false;
@@ -409,79 +508,118 @@ pub fn evolve(
         let train = stream.slice_bytes_in_range(off, pool_n_cp, cfg.train_bytes);
         baselines_train = baseline_report(&train, cfg.eps);
 
+        // qd: last generation's elites join the candidate batch, so every
+        // cell's incumbent is re-scored on the *same* window its challengers
+        // see. An archive that kept stale scores would fill with window luck —
+        // the window's difficulty swings by more than most real improvements —
+        // so record-vs-challenger comparisons must be same-window. `genomes`
+        // is reset to the pop-sized child cohort at the bottom of the loop, so
+        // the batch grows by at most one archive (≤ `GRID_CELLS`).
+        if qd {
+            genomes.extend(archive.genomes().cloned());
+        }
+
         let t0 = Instant::now();
-        // Cases are only produced when something will consume them; the rank
-        // scheme pays nothing for lexicase being available.
-        let n_cases = match cfg.selection {
-            Selection::Rank => 0,
-            Selection::Lexicase => cfg.lexicase_cases,
+        let agent_scores: Vec<AgentScore> = evaluate_pop(&genomes, &train, cfg)?;
+
+        // QD context descriptor: prediction change under causal removal of
+        // lag-8-and-older sensor history on the same fixed bytes. The newest
+        // truth remains available at byte boundaries so the intervention does
+        // not perturb a history-independent online update.
+        let qd_ctx: Option<Vec<f64>> = if qd {
+            Some(evaluate_pop_cross_byte_l1(&genomes, &qd_probe, cfg)?)
+        } else {
+            None
         };
-        let eval = evaluate_pop_cases(&genomes, &train, cfg, n_cases, cfg.lexicase_case_mode)?;
-        let agent_scores: Vec<AgentScore> = eval.scores;
         let eval_ms = t0.elapsed().as_millis();
+        if let Some(ctx) = &qd_ctx {
+            archive.rebuild(&agent_scores, ctx, &genomes);
+        }
 
         let scores: Vec<f64> = agent_scores.iter().map(|a| a.score).collect();
         let bpbs: Vec<f64> = agent_scores.iter().map(|a| a.bpb).collect();
         let gaps: Vec<f64> = agent_scores.iter().map(|a| a.gap_marg).collect();
         let ranked = rank_indices(&scores);
         let best_i = ranked[0];
+        let raw_best_i = (0..bpbs.len())
+            .min_by(|&a, &b| {
+                bpbs[a]
+                    .partial_cmp(&bpbs[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            })
+            .unwrap_or(best_i);
         let best_score = scores[best_i];
         let best_bpb = bpbs[best_i];
         let best_gap_marg = gaps[best_i];
         // Once per gen, for metrics and for birth.
-        let sampler = match cfg.selection {
-            Selection::Rank => ParentSampler::Rank(RankSampler::new(
-                &scores,
-                &ranked,
-                cfg.select_frac,
-                cfg.select_rank_temp,
-            )),
-            Selection::Lexicase => {
-                ParentSampler::Lexicase(LexicaseSampler::new(&eval.cases, cfg.lexicase_eps_scale))
-            }
-        };
+        let sampler = RankSampler::new(&scores, &ranked, cfg.select_frac, cfg.select_rank_temp);
 
-        let mut sorted_bpb = bpbs.clone();
-        let mut sorted_score = scores.clone();
-        let mut sorted_gap = gaps.clone();
+        // Population aggregates cover the pop-sized child cohort only. Under
+        // qd the batch also carries the archive elites — survivors by
+        // construction — and folding them in biases every mean and median
+        // optimistic, making rank-vs-qd comparisons on these scalars
+        // apples-to-oranges. (Ranking and best_i stay over the full batch: an
+        // elite may legitimately be this generation's best.)
+        let pop_n = cfg.pop.min(agent_scores.len());
+        let mut sorted_bpb = bpbs[..pop_n].to_vec();
+        let mut sorted_score = scores[..pop_n].to_vec();
+        let mut sorted_gap = gaps[..pop_n].to_vec();
         let median_train_bpb = median_of(&mut sorted_bpb);
         let median_score = median_of(&mut sorted_score);
         let median_gap_marg = median_of(&mut sorted_gap);
 
-        let mean_bpb = bpbs.iter().sum::<f64>() / bpbs.len() as f64;
-        let mean_ops = agent_scores
+        let mean_bpb = bpbs[..pop_n].iter().sum::<f64>() / pop_n as f64;
+        let mean_ops = agent_scores[..pop_n]
             .iter()
             .map(|a| a.ops_executed as f64)
             .sum::<f64>()
-            / agent_scores.len() as f64;
-        let mean_len = genomes.iter().map(|g| g.len() as f64).sum::<f64>() / genomes.len() as f64;
-        let max_len = genomes.iter().map(|g| g.len()).max().unwrap_or(0);
-        let min_len = genomes.iter().map(|g| g.len()).min().unwrap_or(0);
+            / pop_n as f64;
+        let mean_len = genomes[..pop_n].iter().map(|g| g.len() as f64).sum::<f64>() / pop_n as f64;
+        let max_len = genomes[..pop_n].iter().map(|g| g.len()).max().unwrap_or(0);
+        let min_len = genomes[..pop_n].iter().map(|g| g.len()).min().unwrap_or(0);
 
         let do_val =
             cfg.val_every > 0 && (generation % cfg.val_every == 0 || generation + 1 == cfg.gens);
-        let (best_val_bpb, best_val_score, val_ops) = if do_val {
+        let (best_val_bpb, best_val_score, val_ops, val_i) = if do_val {
             // Val is scored as consecutive train-length lives, not one long life:
             // the ops budget is a per-life total, so a 4×-longer life would run at
             // a 4×-smaller per-step share. See `score_genome_windowed_full`.
-            let v = score_genome_windowed_full(
-                &genomes[best_i],
-                &val,
-                cfg.train_bytes,
-                cfg.ops_per_step,
-                cfg.eps,
-                cfg.hard_ops_budget,
-                cfg.mem_coeff,
-                cfg.efficiency_kappa,
-            );
-            (Some(v.bpb), Some(v.score), v.ops_executed)
+            let mut winner: Option<(usize, AgentScore)> = None;
+            for i in [best_i, raw_best_i] {
+                if winner.as_ref().is_some_and(|(seen, _)| *seen == i) {
+                    continue;
+                }
+                let v = score_genome_windowed_full(
+                    &genomes[i],
+                    &val,
+                    cfg.train_bytes,
+                    cfg.ops_per_step,
+                    cfg.eps,
+                    cfg.hard_ops_budget,
+                    cfg.mem_coeff,
+                    cfg.efficiency_kappa,
+                );
+                if winner
+                    .as_ref()
+                    .is_none_or(|(_, incumbent)| v.bpb < incumbent.bpb)
+                {
+                    winner = Some((i, v));
+                }
+            }
+            let (i, v) = winner.expect("validation finalist set is nonempty");
+            (Some(v.bpb), Some(v.score), v.ops_executed, Some(i))
         } else {
-            (None, None, 0usize)
+            (None, None, 0usize, None)
         };
 
         let do_analytics = cfg.analytics_every > 0
             && (generation % cfg.analytics_every == 0 || generation + 1 == cfg.gens);
         let prog = if do_analytics {
+            // Analytics draws from its own namespaced stream: sampling for a
+            // *diagnostic* must not advance the search stream, or turning
+            // analytics on/off (or changing its cadence) changes the run.
+            let mut arng = stream_rng(cfg.seed, (1u64 << 62) | generation as u64);
             Some(probe_population(
                 &genomes,
                 &train,
@@ -489,7 +627,7 @@ pub fn evolve(
                 cfg.hard_ops_budget,
                 best_i,
                 cfg.analytics_sample.min(cfg.pop),
-                &mut rng,
+                &mut arng,
             ))
         } else {
             None
@@ -500,9 +638,12 @@ pub fn evolve(
             let _ = c.save_gen_best(&genomes[best_i]);
         }
 
-        // Cheap chemistry census on train best (static density + short dynamic probe).
-        // O(L/4) static + ≤CHEM_PROBE_BUDGET ops — negligible vs full pop eval.
-        let chem = profile_dynamic(&genomes[best_i], &train);
+        // Cheap chemistry census on train best (static density + short dynamic
+        // probe at the run's real per-step share — the census must witness
+        // what eval affords). O(L/4) static + a 32-byte probe.
+        let share =
+            crate::chem::ops_per_step(cfg.ops_per_step, cfg.hard_ops_budget, train.n_bits());
+        let chem = profile_dynamic(&genomes[best_i], &train, share);
         if let Some(c) = ckpt.as_ref() {
             let snap = ChemSnapshot {
                 generation,
@@ -521,9 +662,11 @@ pub fn evolve(
         if best_score < global_best_train_score {
             global_best_train_score = best_score;
             global_best_train_bpb = best_bpb;
-            global_best_g = genomes[best_i].clone();
-            if let Some(c) = ckpt.as_ref() {
-                let _ = c.save_best_genome(&global_best_g);
+            if !champion_on_val || !have_val_champion {
+                global_best_g = genomes[best_i].clone();
+                if let Some(c) = ckpt.as_ref() {
+                    let _ = c.save_best_genome(&global_best_g);
+                }
             }
         }
         // Plateau on **held-out val bpb**, not on this generation's `best_score`.
@@ -557,13 +700,26 @@ pub fn evolve(
             }
         }
         if let Some(v) = best_val_bpb {
-            if v < global_best_val {
+            let val_i = val_i.expect("a validation score has a finalist");
+            if v.is_finite() && v < global_best_val {
                 global_best_val = v;
+                if champion_on_val {
+                    have_val_champion = true;
+                    global_best_g = genomes[val_i].clone();
+                    if let Some(c) = ckpt.as_ref() {
+                        let _ = c.save_best_genome(&global_best_g);
+                    }
+                }
+            }
+            if let Some(t) = tb.as_mut() {
+                // Static values, re-emitted so every target reads as a line
+                // even when checkpoint creation was unavailable.
+                references.log(t, generation as i64);
             }
             // Handful of val results: full val score + short predict preview on disk.
             if let Some(c) = ckpt.as_ref() {
                 let preview = build_val_preview(
-                    &genomes[best_i],
+                    &genomes[val_i],
                     &val,
                     cfg.train_bytes,
                     cfg.ops_per_step,
@@ -583,9 +739,9 @@ pub fn evolve(
                 }
                 let snap = ValSnapshot {
                     generation,
-                    genome_len: genomes[best_i].len(),
-                    train_bpb: best_bpb,
-                    train_score: best_score,
+                    genome_len: genomes[val_i].len(),
+                    train_bpb: bpbs[val_i],
+                    train_score: scores[val_i],
                     val_bpb: v,
                     val_score: best_val_score.unwrap_or(f64::INFINITY),
                     val_ops,
@@ -597,7 +753,11 @@ pub fn evolve(
                     preview_bpb,
                     context_sensitivity: ctx_sens,
                     context_dependence: ctx_dep,
-                    chem: Some(chem.clone()),
+                    chem: Some(if val_i == best_i {
+                        chem.clone()
+                    } else {
+                        profile_dynamic(&genomes[val_i], &train, share)
+                    }),
                 };
                 if let Err(e) = c.record_val(&snap) {
                     eprintln!("val checkpoint write failed: {e}");
@@ -641,6 +801,12 @@ pub fn evolve(
             best_ops: agent_scores[best_i].ops_executed,
             mean_ops,
             best_compute: agent_scores[best_i].compute,
+            best_description_bpb: agent_scores[best_i].description_bpb,
+            mean_description_bpb: agent_scores[..pop_n]
+                .iter()
+                .map(|a| a.description_bpb)
+                .sum::<f64>()
+                / pop_n as f64,
             mean_genome_len: mean_len,
             max_genome_len: max_len,
             min_genome_len: min_len,
@@ -661,12 +827,21 @@ pub fn evolve(
             birth_frac_length_step: last_frac_length_step,
             birth_chem_insn_frac: last_chem_insn_frac,
             birth_frac_chem_exhausted: last_frac_chem_exhausted,
+            birth_expressed_frac: last_expressed_frac,
+            birth_expressed_n: last_expressed_n,
+            birth_cells_before_top_decile: last_cells_before_top,
             train_offset_cp: off,
-            select_rank_tau: sampler.intensity_readout(),
-            select_pool: sampler.pool(),
-            select_effective_n: sampler.effective_n(),
+            select_rank_tau: sampler.rank_tau,
+            select_pool: sampler.pool,
+            select_effective_n: sampler.effective_n,
             // Patched in after birth, where the draws actually happen.
             select_effective_n_realized: None,
+            qd_cells: qd.then(|| archive.len()),
+            qd_ctx_cells: qd.then(|| archive.ctx_nonzero_cells()),
+            qd_ctx_nonzero_frac: qd_ctx
+                .as_ref()
+                .map(|c| c.iter().filter(|&&d| d > 0.0).count() as f64 / c.len().max(1) as f64),
+            qd_ctx_best_score: archive.best_ctx_score(),
             prog_mean_eff_len: prog.as_ref().map(|p| p.mean_eff_prog_len),
             prog_mean_params: prog.as_ref().map(|p| p.mean_params),
             prog_mean_null_frac: prog.as_ref().map(|p| p.mean_null_frac),
@@ -683,7 +858,7 @@ pub fn evolve(
         };
 
         eprintln!(
-            "gen {generation:4} score={:.4} bpb={:.4} gap_marg={:+.4} med_gap={:+.4} L={:.0}[{}..{}] cells={:.1}→{:.1} mut={:.2} dL={:.0}% chem={:.2}/{:.0}% off_cp={} eval_ms={} val={}",
+            "gen {generation:4} score={:.4} bpb={:.4} gap_marg={:+.4} med_gap={:+.4} L={:.0}[{}..{}] cells={:.1}→{:.1} mut={:.2} expr={:.0}% dL={:.0}% chem={:.2}/{:.0}% off_cp={} eval_ms={} val={}",
             metrics.best_score,
             metrics.best_train_bpb,
             metrics.gap_best_vs_pos_marg_train,
@@ -694,6 +869,7 @@ pub fn evolve(
             metrics.birth_cells_before,
             metrics.birth_cells_after,
             metrics.birth_mean_mutation_events,
+            100.0 * metrics.birth_expressed_frac,
             100.0 * metrics.birth_frac_length_step,
             metrics.birth_chem_insn_frac,
             100.0 * metrics.birth_frac_chem_exhausted,
@@ -705,6 +881,19 @@ pub fn evolve(
         );
         // Always log chem census for gen-best (cheap; presence vs use).
         eprintln!("  chem: {}", chem.summary_line());
+        if let (Some(cells), Some(ctx_cells)) = (metrics.qd_cells, metrics.qd_ctx_cells) {
+            if cells > 0 {
+                eprintln!(
+                    "  qd: cells={cells} ctx_cells={ctx_cells} ctx_frac={:.4} best={:.4} ctx_best={}",
+                    metrics.qd_ctx_nonzero_frac.unwrap_or(0.0),
+                    archive.best_score(),
+                    metrics
+                        .qd_ctx_best_score
+                        .map(|v| format!("{v:.4}"))
+                        .unwrap_or_else(|| "-".into()),
+                );
+            }
+        }
         if let Some(p) = prog.as_ref() {
             // `eff_len` is the ratchet: `L` grows by duplication whether or not
             // the copy ever runs, so watching length alone cannot tell growth
@@ -776,8 +965,21 @@ pub fn evolve(
         // --- Birth ---
         let t_birth = Instant::now();
         let n_children = cfg.pop - elite_n;
-        let parent_pairs = sampler.sample_pairs(&mut rng, &ranked, n_children);
-        let eff_n_realized = realized_effective_n(&parent_pairs, cfg.pop);
+        let parent_pairs = if qd {
+            // Uniform over occupied cells. The archive was rebuilt from this
+            // very batch, so every elite's candidate index points into
+            // `genomes`. Empty only if every candidate scored non-finite, in
+            // which case the rank sampler is the same lottery either way.
+            let pairs = archive.sample_pairs(&mut rng, n_children);
+            if pairs.is_empty() {
+                sampler.sample_pairs(&mut rng, &ranked, n_children)
+            } else {
+                pairs
+            }
+        } else {
+            sampler.sample_pairs(&mut rng, &ranked, n_children)
+        };
+        let eff_n_realized = realized_effective_n(&parent_pairs, genomes.len());
 
         let seed = cfg.seed;
         let gen_u = generation as u64;
@@ -789,47 +991,21 @@ pub fn evolve(
                 .par_iter()
                 .enumerate()
                 .map(|(child_id, &(pa, pb))| {
-                    let mut crng = stream_rng(seed, 1_000_000 + gen_u * 10_000 + child_id as u64);
+                    // Namespaced stream id: top bit marks the birth namespace,
+                    // generation and child each get 31/32 disjoint bits. The
+                    // old arithmetic stride (`1e6 + gen·1e4 + child`) collided
+                    // streams outright at `pop > 10000` — gen g's child 10000
+                    // was gen g+1's child 0.
+                    let mut crng = stream_rng(seed, (1u64 << 63) | (gen_u << 32) | child_id as u64);
                     let parent = &genomes[pa];
-                    // Crossover splices **between** the organism's chemistry and
-                    // the harness background, so every birth gets exactly one
-                    // dose of each channel. Running the whole birth and then
-                    // topping it up again gave crossover children two content
-                    // doses and (before that was patched) two length rolls —
-                    // 25% of the population living under different physics from
-                    // the rest. Ordering matters too: a dose applied before the
-                    // transplant is partly overwritten by it, so the harness
-                    // goes last.
-                    let (mut child, chem) =
-                        crate::genome::replicate_chemistry(&mut crng, parent, cfg);
-                    if crossover_p > 0.0 && crng.gen_bool(crossover_p) {
-                        child = crossover(&mut crng, &child, &genomes[pb], 1.0);
-                    }
-                    let before = crate::genome::pair_distance(parent, &child);
-                    let mut estats = crate::genome::apply_residual_entropy(
-                        &mut crng,
-                        &mut child,
-                        parent,
-                        cfg.mutation_physics(),
-                        cfg.n_min,
-                        cfg.n_max,
-                        before,
-                    );
-                    estats.chem = chem;
-                    // Clamps *before* `finalize_zygote`: it stamps `LEN_IDX`
-                    // from `child.len()`, so trimming afterwards would leave the
-                    // cell describing a length the tape no longer has. Both are
-                    // belt-and-braces — chemistry clamps through
-                    // `decode_length`, crossover keeps `parent_a`'s length, and
-                    // `length_step` refuses steps outside the band — so neither
-                    // is expected to fire.
-                    if child.len() > cfg.n_max {
-                        child.truncate(cfg.n_max);
-                    }
-                    while child.len() < cfg.n_min {
-                        child.push(0.5);
-                    }
-                    crate::genome::finalize_zygote(&mut child);
+                    // The whole sequence — chemistry → crossover → residual
+                    // entropy → clamps → finalize — lives in `genome::birth`,
+                    // shared with the heritability tests so they measure this
+                    // exact path. The partner is only wired when crossover can
+                    // fire, keeping the RNG stream identical to a run with no
+                    // partner plumbing at all.
+                    let partner = (crossover_p > 0.0).then(|| genomes[pb].as_slice());
+                    let (child, estats) = crate::genome::birth(&mut crng, parent, partner, cfg);
                     let delta = birth_delta(parent, &child, estats.length_edit);
                     (child, delta, estats)
                 })
@@ -853,7 +1029,20 @@ pub fn evolve(
         let mut n_lstep = 0usize;
         let mut sum_chem_frac = 0.0;
         let mut n_chem_exhausted = 0usize;
-        for (child, delta, estats) in birth_results {
+        // Genome index → rank, for the top-decile split below. Sized to the
+        // candidate batch, which under qd is larger than `pop`.
+        let mut rank_of = vec![usize::MAX; genomes.len()];
+        for (r, &gi) in ranked.iter().enumerate() {
+            rank_of[gi] = r;
+        }
+        let top_decile = (sampler.pool / 10).max(1);
+        let mut sum_cellb_top = 0.0;
+        let mut n_top = 0usize;
+        for (child_id, (child, delta, estats)) in birth_results.into_iter().enumerate() {
+            if rank_of[parent_pairs[child_id].0] < top_decile {
+                sum_cellb_top += estats.cells_before as f64;
+                n_top += 1;
+            }
             birth_samples.push(delta);
             sum_before += estats.change_before_topup;
             sum_after += estats.change_after_topup;
@@ -888,8 +1077,63 @@ pub fn evolve(
         last_frac_length_step = n_lstep as f64 / nc;
         last_chem_insn_frac = sum_chem_frac / nc;
         last_frac_chem_exhausted = n_chem_exhausted as f64 / nc;
+        last_cells_before_top = if n_top > 0 {
+            sum_cellb_top / n_top as f64
+        } else {
+            0.0
+        };
 
         let birth_ms = t_birth.elapsed().as_millis();
+
+        // Expressed mutation rate: score a sample of this generation's births
+        // against their parents on a short prefix of the current train window,
+        // at the run's real per-step share. A birth is *expressed* if the
+        // child's probe NLL differs from the parent's at all — the eval is
+        // deterministic, so an untouched phenotype reproduces the parent's
+        // number bit for bit, however many dead-tape cells moved. Parent draws
+        // repeat under rank weights, so each unique parent is scored once.
+        // The parent draws are i.i.d., so the first `EXPRESSED_SAMPLE` births
+        // are an unbiased sample.
+        //
+        // Gated on the analytics cadence like every other heavyweight
+        // diagnostic: at full size this is ~500 probe lives on the CPU, three
+        // orders of magnitude more work than the chem census, and it would
+        // otherwise be the only unconditional cost in the loop. The `last_*`
+        // values carry between samples exactly like the other birth metrics.
+        const EXPRESSED_SAMPLE: usize = 256;
+        const EXPRESSED_PROBE_BYTES: usize = 64;
+        let sample_n = if do_analytics {
+            EXPRESSED_SAMPLE.min(n_children)
+        } else {
+            0
+        };
+        if sample_n > 0 {
+            last_expressed_n = sample_n;
+            let probe = train.sub(0, EXPRESSED_PROBE_BYTES);
+            let share =
+                crate::chem::ops_per_step(cfg.ops_per_step, cfg.hard_ops_budget, train.n_bits());
+            let probe_budget = share.saturating_mul(probe.n_bits());
+            let probe_nll = |g: &[f32]| {
+                crate::chem::eval_genome(g, &probe, share, cfg.eps, probe_budget).nll_bits
+            };
+            let mut parent_ids: Vec<usize> =
+                parent_pairs[..sample_n].iter().map(|&(pa, _)| pa).collect();
+            parent_ids.sort_unstable();
+            parent_ids.dedup();
+            let parent_nll: std::collections::HashMap<usize, f64> = birth_pool.install(|| {
+                parent_ids
+                    .par_iter()
+                    .map(|&pa| (pa, probe_nll(&genomes[pa])))
+                    .collect()
+            });
+            let expressed = birth_pool.install(|| {
+                (0..sample_n)
+                    .into_par_iter()
+                    .filter(|&k| probe_nll(&next[elite_n + k]) != parent_nll[&parent_pairs[k].0])
+                    .count()
+            });
+            last_expressed_frac = expressed as f64 / sample_n as f64;
+        }
         last_birth = aggregate_births(&birth_samples);
         if let Some(last) = history.last_mut() {
             last.birth_ms = birth_ms;
@@ -910,6 +1154,9 @@ pub fn evolve(
             last.birth_frac_length_step = last_frac_length_step;
             last.birth_chem_insn_frac = last_chem_insn_frac;
             last.birth_frac_chem_exhausted = last_frac_chem_exhausted;
+            last.birth_expressed_frac = last_expressed_frac;
+            last.birth_expressed_n = last_expressed_n;
+            last.birth_cells_before_top_decile = last_cells_before_top;
             last.select_effective_n_realized = Some(eff_n_realized);
         }
         if let Some(path) = &metrics_path {
@@ -992,6 +1239,16 @@ pub fn evolve(
                 generation as i64,
             );
             let _ = tb.add_scalar(
+                "birth/expressed_frac",
+                last.birth_expressed_frac,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
+                "birth/cells_before_top_decile",
+                last.birth_cells_before_top_decile,
+                generation as i64,
+            );
+            let _ = tb.add_scalar(
                 "data/train_offset_cp",
                 last.train_offset_cp as f64,
                 generation as i64,
@@ -1002,18 +1259,23 @@ pub fn evolve(
         genomes = next;
     }
 
-    let final_val = score_genome_windowed_full(
-        &global_best_g,
-        &val,
-        cfg.train_bytes,
-        cfg.ops_per_step,
-        cfg.eps,
-        cfg.hard_ops_budget,
-        cfg.mem_coeff,
-        cfg.efficiency_kappa,
-    );
-    if final_val.bpb < global_best_val {
-        global_best_val = final_val.bpb;
+    // A val-keyed champion already carries its own val reading (the final eval
+    // would re-score the same genome on the same slice and change nothing);
+    // only the train-keyed fallback still needs one.
+    if !have_val_champion {
+        let final_val = score_genome_windowed_full(
+            &global_best_g,
+            &val,
+            cfg.train_bytes,
+            cfg.ops_per_step,
+            cfg.eps,
+            cfg.hard_ops_budget,
+            cfg.mem_coeff,
+            cfg.efficiency_kappa,
+        );
+        if final_val.bpb < global_best_val {
+            global_best_val = final_val.bpb;
+        }
     }
 
     if stopped_early {
@@ -1031,124 +1293,6 @@ pub fn evolve(
         metrics_jsonl: metrics_path,
         tb_logdir: Some(tb_dir),
     })
-}
-
-fn log_chem_tb(tb: &mut TbLogger, step: i64, chem: &crate::chem::ChemProfile) {
-    let _ = tb.add_scalar("chem/static_non_nop_frac", chem.static_non_nop_frac, step);
-    let _ = tb.add_scalar(
-        "chem/block_mac_cost_frac",
-        chem.dynamic_block_mac_cost_frac,
-        step,
-    );
-    let _ = tb.add_scalar(
-        "chem/block_mac_optimal_fires",
-        chem.block_mac_optimal_fires as f64,
-        step,
-    );
-    let _ = tb.add_scalar(
-        "chem/block_mac_suboptimal_fires",
-        chem.block_mac_suboptimal_fires as f64,
-        step,
-    );
-    let dyn_total: u64 = chem.dynamic_counts.iter().sum();
-    let _ = tb.add_scalar("chem/dynamic_ops", dyn_total as f64, step);
-    for (i, &c) in chem.dynamic_counts.iter().enumerate() {
-        // Keep the named bins (scalar 0..7 and block_mac at 15) even at zero;
-        // drop only the genuinely reserved ones.
-        if c == 0 && (8..15).contains(&i) {
-            continue;
-        }
-        let name = chem.opcode_names.get(i).map(|s| s.as_str()).unwrap_or("?");
-        let _ = tb.add_scalar(&format!("chem/dyn/{name}"), c as f64, step);
-    }
-    for (i, &c) in chem
-        .static_counts
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !(8..15).contains(i))
-    {
-        let name = chem.opcode_names.get(i).map(|s| s.as_str()).unwrap_or("?");
-        let _ = tb.add_scalar(&format!("chem/static/{name}"), c as f64, step);
-    }
-}
-
-fn log_gen_tb(tb: &mut TbLogger, step: i64, m: &GenMetrics) {
-    let pairs: Vec<(&str, f64)> = vec![
-        ("fitness/best_score", m.best_score),
-        ("fitness/best_train_bpb", m.best_train_bpb),
-        ("fitness/median_train_bpb", m.median_train_bpb),
-        ("fitness/mean_train_bpb", m.mean_train_bpb),
-        ("fitness/median_score", m.median_score),
-        (
-            "fitness/gap_best_vs_unigram_train",
-            m.gap_best_vs_unigram_train,
-        ),
-        (
-            "fitness/gap_best_vs_markov1_train",
-            m.gap_best_vs_markov1_train,
-        ),
-        (
-            "fitness/gap_best_vs_pos_marg_train",
-            m.gap_best_vs_pos_marg_train,
-        ),
-        (
-            "fitness/median_gap_vs_pos_marg_train",
-            m.median_gap_vs_pos_marg_train,
-        ),
-        ("compute/best_ops", m.best_ops as f64),
-        ("compute/mean_ops", m.mean_ops),
-        ("compute/best_compute", m.best_compute),
-        ("genome/mean_len", m.mean_genome_len),
-        ("genome/max_len", m.max_genome_len as f64),
-        ("genome/min_len", m.min_genome_len as f64),
-        ("wall/eval_ms", m.eval_ms as f64),
-        ("baseline/unigram_train_bpb", m.unigram_train_bpb),
-        ("baseline/markov1_train_bpb", m.markov1_train_bpb),
-        ("baseline/pos_marginal_train_bpb", m.pos_marginal_train_bpb),
-        ("baseline/pos_marginal_val_bpb", m.pos_marginal_val_bpb),
-        ("select/rank_tau", m.select_rank_tau),
-        ("select/pool", m.select_pool as f64),
-        ("select/effective_n", m.select_effective_n),
-    ];
-    for (tag, v) in pairs {
-        let _ = tb.add_scalar(tag, v, step);
-    }
-    if let Some(v) = m.select_effective_n_realized {
-        let _ = tb.add_scalar("select/effective_n_realized", v, step);
-    }
-    if let Some(v) = m.best_val_bpb {
-        let _ = tb.add_scalar("fitness/best_val_bpb", v, step);
-    }
-    if let Some(v) = m.best_val_score {
-        let _ = tb.add_scalar("fitness/best_val_score", v, step);
-    }
-    // Every optional program metric, not just the first one: these exist to
-    // make a stalled run interpretable, and a metric that never reaches
-    // TensorBoard cannot do that.
-    for (tag, v) in [
-        ("program/mean_eff_len", m.prog_mean_eff_len),
-        ("program/mean_params", m.prog_mean_params),
-        ("program/mean_null_frac", m.prog_mean_null_frac),
-        ("program/mean_dangling_frac", m.prog_mean_dangling_frac),
-        ("program/mean_emit_bits", m.prog_mean_emit_bits),
-        ("program/mean_sensor_bits", m.prog_mean_sensor_bits),
-        ("program/best_emit_bits", m.prog_best_emit_bits),
-        (
-            "program/frac_byte_aligned_emit",
-            m.prog_frac_byte_aligned_emit,
-        ),
-        ("program/best_motor", m.prog_best_motor),
-        ("program/frac_copy_at_predict", m.prog_frac_copy_at_predict),
-        (
-            "program/frac_sensor_to_motor_lerp",
-            m.prog_frac_sensor_to_motor_lerp,
-        ),
-    ] {
-        if let Some(v) = v {
-            let _ = tb.add_scalar(tag, v, step);
-        }
-    }
-    // Caller flushes once after birth tags (or immediately if no birth this gen).
 }
 
 /// Kept for tests that only need bpb vectors.

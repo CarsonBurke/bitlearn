@@ -1,11 +1,15 @@
 //! What is the prize for an organism that *learns during its own life*?
 //!
-//! `context_landscape` measures frozen predictors fit on one window and scored
-//! on another. That is the wrong model of this machine: an organism has a
-//! writable bulk and 4096 prediction steps, so it can accumulate statistics as
-//! it goes. The honest comparison is **prequential** — predict, score, then
+//! A frozen predictor fit on one window and scored on another is the wrong
+//! model of this machine: an organism has a writable bulk and thousands of
+//! prediction steps, so it can accumulate statistics as it goes. The honest comparison is **prequential** — predict, score, then
 //! update on the symbol just revealed. Nothing here sees a symbol before
 //! paying for it, so every number is a legitimate compressed size.
+//!
+//! Every model here codes one **byte** per step from whole previous bytes, so
+//! these numbers are all above the `m = 8` line — the chain rule inside the
+//! byte is a separate and larger prize, measured in
+//! `examples/representation_tax.rs`.
 //!
 //! The static position-wise marginal the population converges to is *not* even
 //! achievable online without cost: it is fit in-sample on the very window it
@@ -17,9 +21,10 @@
 //!
 //! Run: `cargo run --release --example online_prize`
 
-use bitlearn::config::{Config, CP_BITS, DEFAULT_EPS};
-use bitlearn::data::{CpSlice, CpStream};
-use bitlearn::fitness::pos_bit_marginals;
+use bitlearn::config::{Config, DEFAULT_EPS};
+use bitlearn::data::{BitSlice, ByteStream};
+use bitlearn::fitness::byte_pos_marginals;
+use bitlearn::genome::reference::LANES;
 use std::collections::HashMap;
 
 fn nll_bits(p: f64, bit: u8) -> f64 {
@@ -31,54 +36,60 @@ fn nll_bits(p: f64, bit: u8) -> f64 {
     }
 }
 
-/// Codepoint at `t` packed back from its bits (context key).
-fn cp_of(w: &CpSlice<'_>, t: usize) -> u32 {
-    w.cp_bits(t)
+/// The eight stream bits of byte `t`, MSB first — the symbol this file predicts.
+fn sym_bits(w: &BitSlice<'_>, t: usize) -> [u8; LANES] {
+    let mut out = [0u8; LANES];
+    for (j, o) in out.iter_mut().enumerate() {
+        *o = w.bit(t * LANES + j);
+    }
+    out
+}
+
+/// Byte at `t` packed back from its bits (context key).
+fn cp_of(w: &BitSlice<'_>, t: usize) -> u32 {
+    sym_bits(w, t)
         .iter()
         .fold(0u32, |a, &b| (a << 1) | u32::from(b != 0))
 }
 
-/// Prequential per-lane counts keyed by the previous `order` codepoints, with
+/// Prequential per-lane counts keyed by the previous `order` bytes, with
 /// additive backoff to the running order-0 lane marginal. `order = 0` is the
 /// adaptive position-wise marginal itself.
-fn preq_counts(w: &CpSlice<'_>, order: usize, alpha: f64) -> f64 {
-    // The first `order` codepoints have no context and are never coded, so their
+fn preq_counts(w: &BitSlice<'_>, order: usize, alpha: f64) -> f64 {
+    // The first `order` bytes have no context and are never coded, so their
     // bytes must not sit in the denominator — that deflates bpb by an amount
     // that grows with `order`, i.e. precisely in favour of the higher-order
     // models being advertised.
-    let scored_bytes: usize = w.byte_lens[order.min(w.n_cp)..]
-        .iter()
-        .map(|&b| b as usize)
-        .sum();
-    let mut base = [1.0f64; CP_BITS]; // ones + 1
+    let scored_bytes: usize = w.n_bytes() - (order).min(w.n_bytes());
+    let mut base = [1.0f64; LANES]; // ones + 1
     let mut base_n = 2.0f64;
-    let mut ctx: HashMap<u64, ([f64; CP_BITS], f64)> = HashMap::new();
+    let mut ctx: HashMap<u64, ([f64; LANES], f64)> = HashMap::new();
     let key = |t: usize| -> u64 {
         (0..order).fold(0u64, |a, b| {
             a.wrapping_mul(0x100_0000_01b3) ^ u64::from(cp_of(w, t - 1 - b))
         })
     };
     let mut bits = 0.0;
-    for t in order..w.n_cp {
+    for t in order..w.n_bytes() {
         let marg: Vec<f64> = base.iter().map(|o| o / base_n).collect();
         let p: Vec<f64> = if order == 0 {
             marg.clone()
         } else {
-            let (ones, n) = ctx.get(&key(t)).copied().unwrap_or(([0.0; CP_BITS], 0.0));
-            (0..CP_BITS)
+            let (ones, n) = ctx.get(&key(t)).copied().unwrap_or(([0.0; LANES], 0.0));
+            (0..LANES)
                 .map(|j| (ones[j] + alpha * marg[j]) / (n + alpha))
                 .collect()
         };
-        let y = w.cp_bits(t);
+        let y = sym_bits(w, t);
         bits += y.iter().zip(&p).map(|(&b, &p)| nll_bits(p, b)).sum::<f64>();
         if order > 0 {
-            let e = ctx.entry(key(t)).or_insert(([0.0; CP_BITS], 0.0));
-            for (o, &b) in e.0.iter_mut().zip(y) {
+            let e = ctx.entry(key(t)).or_insert(([0.0; LANES], 0.0));
+            for (o, &b) in e.0.iter_mut().zip(y.iter()) {
                 *o += f64::from(b);
             }
             e.1 += 1.0;
         }
-        for (o, &b) in base.iter_mut().zip(y) {
+        for (o, &b) in base.iter_mut().zip(y.iter()) {
             *o += f64::from(b);
         }
         base_n += 1.0;
@@ -87,27 +98,24 @@ fn preq_counts(w: &CpSlice<'_>, order: usize, alpha: f64) -> f64 {
 }
 
 /// Prequential online logistic regression per lane on the previous `k_in`
-/// codepoints' bits. This is the *expressible* online learner: a matmul forward
+/// bytes' bits. This is the *expressible* online learner: a matmul forward
 /// (`BLOCK_MAC`) and an outer-product update, both primitives the machine has.
-fn preq_logistic(w: &CpSlice<'_>, k_in: usize, lr: f64) -> f64 {
-    let scored_bytes: usize = w.byte_lens[k_in.min(w.n_cp)..]
-        .iter()
-        .map(|&b| b as usize)
-        .sum();
-    let d = k_in * CP_BITS + 1;
-    let mut wt = vec![0.0f64; CP_BITS * d];
+fn preq_logistic(w: &BitSlice<'_>, k_in: usize, lr: f64) -> f64 {
+    let scored_bytes: usize = w.n_bytes() - (k_in).min(w.n_bytes());
+    let d = k_in * LANES + 1;
+    let mut wt = vec![0.0f64; LANES * d];
     let mut x = vec![0.0f64; d];
     let mut bits = 0.0;
-    for t in k_in..w.n_cp {
+    for t in k_in..w.n_bytes() {
         for back in 1..=k_in {
-            let src = w.cp_bits(t - back);
-            for j in 0..CP_BITS {
-                x[(k_in - back) * CP_BITS + j] = f64::from(src[j]);
+            let src = sym_bits(w, t - back);
+            for j in 0..LANES {
+                x[(k_in - back) * LANES + j] = f64::from(src[j]);
             }
         }
         x[d - 1] = 1.0;
-        let y = w.cp_bits(t);
-        for j in 0..CP_BITS {
+        let y = sym_bits(w, t);
+        for j in 0..LANES {
             let row = &mut wt[j * d..(j + 1) * d];
             let z: f64 = row.iter().zip(&x).map(|(w, x)| w * x).sum();
             let p = 1.0 / (1.0 + (-z).exp());
@@ -122,31 +130,28 @@ fn preq_logistic(w: &CpSlice<'_>, k_in: usize, lr: f64) -> f64 {
 }
 
 /// Prequential order-1 conditioned on only the **low `m` bits** of the previous
-/// codepoint. Answers the question the per-lane analysis cannot: how much of
+/// byte. Answers the question the per-lane analysis cannot: how much of
 /// the previous symbol must an organism read before conditioning starts to pay?
-fn preq_partial(w: &CpSlice<'_>, m: usize, alpha: f64) -> f64 {
-    let scored_bytes: usize = w.byte_lens[1.min(w.n_cp)..]
-        .iter()
-        .map(|&b| b as usize)
-        .sum();
-    let mut base = [1.0f64; CP_BITS];
+fn preq_partial(w: &BitSlice<'_>, m: usize, alpha: f64) -> f64 {
+    let scored_bytes: usize = w.n_bytes() - (1).min(w.n_bytes());
+    let mut base = [1.0f64; LANES];
     let mut base_n = 2.0f64;
-    let mut ctx: HashMap<u32, ([f64; CP_BITS], f64)> = HashMap::new();
+    let mut ctx: HashMap<u32, ([f64; LANES], f64)> = HashMap::new();
     let mut bits = 0.0;
-    for t in 1..w.n_cp {
+    for t in 1..w.n_bytes() {
         let key = cp_of(w, t - 1) & ((1u32 << m) - 1);
         let marg: Vec<f64> = base.iter().map(|o| o / base_n).collect();
-        let (ones, n) = ctx.get(&key).copied().unwrap_or(([0.0; CP_BITS], 0.0));
-        let y = w.cp_bits(t);
-        bits += (0..CP_BITS)
+        let (ones, n) = ctx.get(&key).copied().unwrap_or(([0.0; LANES], 0.0));
+        let y = sym_bits(w, t);
+        bits += (0..LANES)
             .map(|j| nll_bits((ones[j] + alpha * marg[j]) / (n + alpha), y[j]))
             .sum::<f64>();
-        let e = ctx.entry(key).or_insert(([0.0; CP_BITS], 0.0));
-        for (o, &b) in e.0.iter_mut().zip(y) {
+        let e = ctx.entry(key).or_insert(([0.0; LANES], 0.0));
+        for (o, &b) in e.0.iter_mut().zip(y.iter()) {
             *o += f64::from(b);
         }
         e.1 += 1.0;
-        for (o, &b) in base.iter_mut().zip(y) {
+        for (o, &b) in base.iter_mut().zip(y.iter()) {
             *o += f64::from(b);
         }
         base_n += 1.0;
@@ -165,17 +170,14 @@ fn preq_partial(w: &CpSlice<'_>, m: usize, alpha: f64) -> f64 {
 /// seen*, which is exactly the quantity a fixed-rate EMA throws away. Splitting
 /// the stream in two halves each bucket's effective sample count, and an EMA has
 /// no way to widen its prior in response.
-fn preq_ema(w: &CpSlice<'_>, ctx: bool, lr: f64, shrink: f64) -> f64 {
-    let scored_bytes: usize = w.byte_lens[1.min(w.n_cp)..]
-        .iter()
-        .map(|&b| b as usize)
-        .sum();
-    let mut est = [[0.5f64; CP_BITS]; 2];
+fn preq_ema(w: &BitSlice<'_>, ctx: bool, lr: f64, shrink: f64) -> f64 {
+    let scored_bytes: usize = w.n_bytes() - (1).min(w.n_bytes());
+    let mut est = [[0.5f64; LANES]; 2];
     let mut bits = 0.0;
-    for t in 1..w.n_cp {
+    for t in 1..w.n_bytes() {
         let sel = usize::from(ctx && cp_of(w, t - 1) & 1 != 0);
-        let y = w.cp_bits(t);
-        for j in 0..CP_BITS {
+        let y = sym_bits(w, t);
+        for j in 0..LANES {
             let p = est[sel][j] + (0.5 - est[sel][j]) * shrink;
             bits += nll_bits(p, y[j]);
             est[sel][j] += (f64::from(y[j]) - est[sel][j]) * lr;
@@ -201,28 +203,25 @@ fn preq_ema(w: &CpSlice<'_>, ctx: bool, lr: f64, shrink: f64) -> f64 {
 ///
 /// The backoff *target* is the ungated running marginal, not the constant 1/2:
 /// a bucket with few samples should borrow the lane's overall rate, which for
-/// the 13 high codepoint lanes is ~0, not ~1/2. That is one address, not one
+/// the near-constant high lanes is ~0, not ~1/2. That is one address, not one
 /// instruction. `alpha` scales that shrink (`Mul s, rho, alpha` then `Lerp motor, half, s`),
 /// so the prior's strength is one more evolvable cell rather than fixed at 1.
 ///
 /// This mirrors the instruction sequence in `adaptive_organism::build` step for
 /// step, so the number it prints is what the machine produces.
-fn preq_isa(w: &CpSlice<'_>, ctx: bool, rho0: f64, alpha: f64) -> f64 {
-    let scored_bytes: usize = w.byte_lens[1.min(w.n_cp)..]
-        .iter()
-        .map(|&b| b as usize)
-        .sum();
-    let mut est = [[0.5f64; CP_BITS]; 2];
-    let mut marg = [0.5f64; CP_BITS]; // ungated running mean — the backoff target
+fn preq_isa(w: &BitSlice<'_>, ctx: bool, rho0: f64, alpha: f64) -> f64 {
+    let scored_bytes: usize = w.n_bytes() - (1).min(w.n_bytes());
+    let mut est = [[0.5f64; LANES]; 2];
+    let mut marg = [0.5f64; LANES]; // ungated running mean — the backoff target
     let mut rho = [rho0; 2];
     let mut rho_m = rho0;
     let mut bits = 0.0;
-    for t in 1..w.n_cp {
+    for t in 1..w.n_bytes() {
         let sel = usize::from(ctx && cp_of(w, t - 1) & 1 != 0);
-        let y = w.cp_bits(t);
+        let y = sym_bits(w, t);
         let r = rho[sel];
         let s = (alpha * r).min(1.0);
-        for j in 0..CP_BITS {
+        for j in 0..LANES {
             let e = est[sel][j];
             // Back off toward the running *marginal*, not toward 1/2: a bucket
             // with few samples should borrow the lane's overall rate. Same
@@ -243,7 +242,7 @@ fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "../parameter-golf/data/tokenizer_corpus".to_string());
     let corpus = bitlearn::data::load_corpus(std::path::Path::new(&path))?;
-    let stream = CpStream::from_utf8_bytes(&corpus.bytes);
+    let stream = ByteStream::from_utf8_bytes(&corpus.bytes);
     // `load_dir` concatenates train.jsonl then val.jsonl and `split_val_bytes`
     // takes the tail, so slicing from 0 would measure the very pool `evolve`
     // draws train windows from. Start at the val boundary.
@@ -273,8 +272,8 @@ fn main() -> anyhow::Result<()> {
         if avail < target {
             break;
         }
-        let w = stream.slice_bytes_from(val_start, target);
-        let (_, static_marg) = pos_bit_marginals(&w, DEFAULT_EPS);
+        let w = stream.slice_bytes_in_range(val_start, stream.n_cp(), target);
+        let (_, static_marg) = byte_pos_marginals(&w, DEFAULT_EPS);
         println!(
             "{:>10}  {:>10.4} | {:>10.4} {:>10.4} {:>10.4} {:>10.4} | {:>10.4} {:>10.4}",
             w.n_bytes(),
@@ -289,15 +288,15 @@ fn main() -> anyhow::Result<()> {
     }
 
     // How much of the previous symbol must be read before conditioning pays?
-    // If the curve is flat until most of the codepoint is in hand, the prize
+    // If the curve is flat until most of the byte is in hand, the prize
     // lives in the *joint identity* of the previous symbol, and no amount of
     // per-lane bit-to-bit blending can reach it.
-    let w = stream.slice_bytes_from(val_start, 4096);
+    let w = stream.slice_bytes_in_range(val_start, stream.n_cp(), 4096);
     let flat = preq_counts(&w, 0, 0.0);
-    println!("\nprequential order-1 on the low `m` bits of the previous codepoint (4096 B/life)");
+    println!("\nprequential order-1 on the low `m` bits of the previous byte (4096 B/life)");
     println!("  adaptive marginal (m=0) = {flat:.4}");
     println!("  {:>3}  {:>9}  {:>10}", "m", "bpb", "Δ vs m=0");
-    for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 21] {
+    for m in 1..=LANES {
         let b = preq_partial(&w, m, 4.0);
         println!("  {m:>3}  {b:>9.4}  {:>+10.4}", b - flat);
     }

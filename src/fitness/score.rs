@@ -26,7 +26,8 @@
 //!    in the score could tell a one-bit emitter from a 168-bit one, so `K_OUT`
 //!    drifted.
 //!
-//!    At `L = 1024`, `train_bytes = 4096` and the shipping constants the rent is
+//!    At `L = 1024` under the shipping constants (any window, since deriving
+//!    the budget from it cancels it out) the rent is
 //!    0.1785 bpb at `m = 1`, 0.0386 at `m = 8` and 0.0117 at `m = 168`, so the
 //!    whole emission-length span is ~0.17 bpb. The counter-pressure is `bpb`:
 //!    an `m`-bit emission asserts those bits are independent given the context
@@ -60,8 +61,15 @@
 //!
 //!    | `mem_coeff` | `L = 512` | `L = 16384` |
 //!    |-------------|-----------|-------------|
-//!    | 0.25        | 0.061     | 0.003       |
-//!    | **0.002** (shipped) | **0.171** | **0.117** |
+//!    | 0.25 (old)  | 0.061     | 0.003       |
+//!    | **0.002** (era value; ≡ shipping 0.00525) | **0.171** | **0.117** |
+//!
+//!    The second row is numerically identical under the shipping config:
+//!    `0.002 · 21·4096 = 0.00525 · 8·4096` — the 21/8 codepoint-to-bit rescale
+//!    kept `mem_coeff · n_pred` invariant by construction (see
+//!    [`crate::config::Config::DEFAULT_MEM_COEFF`]), and the bribe depends on
+//!    the coefficient only through that product. The test below re-derives the
+//!    row from the shipping constants.
 //!
 //!    against **0.049** for the entire first rung of the learning ladder
 //!    (`examples/online_prize.rs`, one context bit) — and only **0.035** for the
@@ -188,17 +196,20 @@ pub fn compute_rent(compute: f64, ref_compute: f64, kappa: f64) -> f64 {
 /// to be handed.
 ///
 /// `description_bits` comes from [`crate::chem::CellTrace::description_bits`],
-/// which charges each parameter at the resolution the physics decodes it at:
-/// 4 bits for an opcode cell, 11 for an address cell, `log2(n)` for the IP,
-/// 3 for a soft port width, and `0.5*log2(steps)` for a fitted magnitude. **No
-/// single bits-per-parameter rate is chosen anywhere**, which matters: a plain
-/// instruction word is one 4-bit cell and three 11-bit cells, so any uniform
-/// rate both over- and under-charges, and the ranking below flips depending on
-/// which uniform rate you pick.
+/// which uses a universal default-relative prefix: one bit says whether the
+/// inherited value is the substrate's exact blank `0.5`; nonblank cells then
+/// pay at the resolution the physics decodes them at — 4 bits for an opcode
+/// cell, 11 for an address cell, `log2(n)` for the IP, `log2(168)` for a soft
+/// port width, and `0.5*log2(steps)` for a fitted magnitude. **No single
+/// bits-per-parameter rate is chosen anywhere**, which matters: a plain
+/// nonblank instruction word is one `(1+4)`-bit cell and three `(1+11)`-bit
+/// cells, while a corpus-blind blank online table pays one activation bit per
+/// reached cell rather than masquerading as hundreds of fitted magnitudes.
 ///
-/// # Why this is not in [`selection_score`]
+/// # Charged since the window moved to 8192
 ///
-/// It was measured before it was believed —
+/// [`AgentScore::from_life`] adds this rent to the ranked score. It was
+/// measured before it was believed —
 /// `cargo run --release --example description_length`, every subject refitted on
 /// the window it is scored on, **64 windows averaged per row**. Two-part totals,
 /// degenerate constant emitter minus the best organism this substrate can
@@ -206,21 +217,22 @@ pub fn compute_rent(compute: f64, ref_compute: f64, kappa: f64) -> f64 {
 ///
 /// | train window | static − learner | verdict |
 /// |--------------|------------------|---------|
-/// | 4096 B  | −0.0114 ± 0.0102 | unresolved at this sample |
-/// | 8192 B  | +0.0584 ± 0.0124 | learner wins |
-/// | 16384 B | +0.0827 ± 0.0080 | learner wins |
-/// | 65536 B | +0.0367 ± 0.0066 | learner wins, but *starved* — see below |
+/// | 4096 B  | −0.0172 ± 0.0138 | unresolved |
+/// | 8192 B  | +0.0558 ± 0.0164 | learner wins |
+/// | 16384 B | +0.0836 ± 0.0060 | learner wins |
+/// | 65536 B | +0.1252 ± 0.0100 | learner wins |
 ///
-/// So the term is not wrong — it is **window-dependent**, and the shipping
-/// `train_bytes = 4096` is the one setting that buys nothing by charging it.
+/// So the term is not wrong — it is **window-dependent**, and the retired
+/// `train_bytes = 4096` default was the one setting that bought nothing by
+/// charging it. Above 4096 the separation grows monotonically with the window.
 ///
-/// The 65536 row is the one that moved (from +0.1200) when emission length
-/// started being charged, and it moved for a reason worth reading: the
-/// allowance is `hard_ops_budget / n_bits` per step, so at a 16x window and a
-/// fixed budget the learner gets 8 units a step and cannot finish its own
-/// 17-instruction body. That is not the description-length term failing, it is
-/// the run being under-budgeted — which is exactly the coupling the paragraph
-/// below is about.
+/// An earlier version of this table had the 65536 row at +0.0367 and called it
+/// *starved*, correctly at the time: the share was then auto-derived as
+/// `hard_ops_budget / n_bits`, which at a 16x window and a fixed budget gave
+/// the learner 8 units a step — not enough to finish its own 17-instruction
+/// body. The share is now the fixed constant 128 and the sweep scales the
+/// budget with the row (`hard_ops_budget = 0` semantics), so that regime is
+/// unreachable from the shipping config and the row reads clean.
 /// (Measured on the raw bit substrate. The codepoint-head numbers had 4096 as
 /// an outright loss for the learner rather than a tie; the migration moved
 /// every row up by ~0.03 bpb and left the crossover where it was.) (Window-*specific*
@@ -233,14 +245,16 @@ pub fn compute_rent(compute: f64, ref_compute: f64, kappa: f64) -> f64 {
 /// four decimal places of noise. Anything quoted from that version — including
 /// "raise `train_bytes` to 65536 first" — is superseded by the ± columns here.
 ///
-/// **To turn it on, raise `train_bytes` to at least 8192.** The two changes have
-/// to land together, like `mem_coeff` and the retired-ops switch above. Raise
-/// `hard_ops_budget` by the same factor at the same time: the per-step allowance
-/// is `hard_ops_budget / n_bits`, so a longer window at a fixed budget shrinks
-/// every step's share proportionally. At `train_bytes = 65536` it falls to 8
-/// units, which does not finish the reference learner's body and is an eighth of
-/// one perfectly aligned `BlockMac` (`gemm::block_mac_cost_optimal`). Scaling
-/// both together leaves this module's compute rent exactly invariant; see
+/// **That is why the term landed together with `train_bytes = 8192`** — the
+/// two changes had to move as one, like `mem_coeff` and the retired-ops switch
+/// above. `hard_ops_budget` rose by the same factor at the same time: the
+/// budget is what a one-bit emitter running its full 128-unit share every
+/// step spends in exactly one life, so a longer window at a fixed budget cuts
+/// such a life short instead ([`crate::config::Config::validate`] now rejects
+/// that outright). 8192 is the smallest window that resolves the charge;
+/// larger windows resolve it better and cost proportionally more eval.
+/// Scaling window and budget together leaves this module's compute rent
+/// exactly invariant; see
 /// `scaling_the_window_and_the_ops_budget_together_leaves_rent_untouched`.
 ///
 /// The shipping pair gives 128 units a step — two aligned `BlockMac`s, or the
@@ -298,10 +312,25 @@ pub struct LifeCost {
     pub genome_len: usize,
     /// Stream bits scored.
     pub n_pred: usize,
+    /// Model half of the two-part code, in bits: what
+    /// [`crate::chem::CellTrace::description_bits`] read off this life. Charged
+    /// as [`description_rent`] in the score.
+    pub description_bits: f64,
+    /// Prediction steps the life took ([`EvalStats::n_steps`]). Never scored —
+    /// `n_pred / n_steps` is the mean emission width, a behaviour descriptor.
+    pub n_steps: usize,
+    /// Prediction-stream sketch ([`EvalStats::motor_sketch`]). Never scored;
+    /// retained as a cheap behavior fingerprint for diagnostics.
+    pub motor_sketch: f64,
 }
 
 impl LifeCost {
     /// From one life's [`EvalStats`] plus that window's reference line.
+    ///
+    /// `description_bits` is left at zero — [`EvalStats`] does not carry a
+    /// trace. Every production caller runs a traced eval and sets it with
+    /// struct-update syntax; leaving it unset scores the organism as if its
+    /// parameters were free.
     pub fn from_eval(s: &EvalStats, bpb_marg: f64) -> Self {
         Self {
             bpb: s.bpb(),
@@ -310,140 +339,10 @@ impl LifeCost {
             ops_granted: s.ops_granted,
             genome_len: s.genome_len,
             n_pred: s.n_bits,
+            description_bits: 0.0,
+            n_steps: s.n_steps,
+            motor_sketch: s.motor_sketch,
         }
-    }
-}
-
-/// How the train window is cut into lexicase cases.
-///
-/// The choice is consequential and was measured, not assumed — see
-/// `examples/lexicase_cases.rs`. Lexicase only separates organisms to the extent
-/// its cases separate them, so cases that rank the population the same way make
-/// it behave like plain argmax on the aggregate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum CasePartition {
-    /// Case `c` is the contiguous chunk `[ceil(c·N/C), ceil((c+1)·N/C))` —
-    /// "different stretches of the text", the GP-style reading of a test case.
-    Contiguous,
-    /// Case `c` is every bit with `p ≡ c (mod C)`. At `C = 8` these are exactly
-    /// the eight bit-lanes of a UTF-8 byte, which is the axis this substrate's
-    /// ladder actually runs along: the 8.0 → 6.08 rung *is* learning the per-lane
-    /// marginals, and the rungs above it are per-lane conditional structure
-    /// (`examples/online_prize`). A lane is also where an improvement can be
-    /// large in relative terms while being invisible in the aggregate.
-    #[default]
-    Lane,
-}
-
-impl CasePartition {
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s.to_ascii_lowercase().as_str() {
-            "contiguous" | "chunk" => Ok(Self::Contiguous),
-            "lane" | "stride" => Ok(Self::Lane),
-            other => Err(format!(
-                "unknown lexicase case mode {other:?}; use contiguous|lane"
-            )),
-        }
-    }
-}
-
-/// Which lexicase case a stream bit falls in.
-#[inline]
-pub fn case_of_bit(p: usize, n_cases: usize, n_bits: usize, mode: CasePartition) -> usize {
-    if n_cases == 0 || n_bits == 0 {
-        return 0;
-    }
-    match mode {
-        CasePartition::Contiguous => (p * n_cases / n_bits).min(n_cases - 1),
-        CasePartition::Lane => p % n_cases,
-    }
-}
-
-/// How many of the first `n_scored` stream bits belong to `case`.
-///
-/// The eval backends bucket by [`case_of_bit`]; this is the matching
-/// denominator, and the two are checked against each other exhaustively in
-/// `case_counts_match_the_bucket_function`. Scoring runs strictly forward from
-/// bit 0, so `n_scored` is all the host needs to reconstruct it.
-#[inline]
-pub fn case_bit_count(
-    case: usize,
-    n_cases: usize,
-    n_bits: usize,
-    n_scored: usize,
-    mode: CasePartition,
-) -> usize {
-    if n_cases == 0 || case >= n_cases {
-        return 0;
-    }
-    match mode {
-        CasePartition::Contiguous => {
-            let start = |c: usize| (c * n_bits).div_ceil(n_cases);
-            let (lo, hi) = (start(case), start(case + 1));
-            n_scored.min(hi).saturating_sub(lo)
-        }
-        // p = case, case + C, case + 2C, ... while p < n_scored.
-        CasePartition::Lane => {
-            if case >= n_scored {
-                0
-            } else {
-                (n_scored - case).div_ceil(n_cases)
-            }
-        }
-    }
-}
-
-/// One generation's per-case errors, case-major: `err[case * pop + agent]`.
-///
-/// Errors are on the `bpb` scale (bits per byte over the case's own chunk) with
-/// the organism's compute rent added, so a case error is directly comparable to
-/// the scalar `score` and the rent still discriminates where `bpb` ties.
-///
-/// A case with no scored bits is `INFINITY`. In a normal run there are none:
-/// halting freezes the machine but scoring continues over its frozen motor
-/// cells, so every organism codes the whole window and every case has the same
-/// denominator for every agent. The guard covers the degenerate configurations —
-/// more cases than stream bits, an empty window — rather than a behaviour.
-#[derive(Debug, Clone, Default)]
-pub struct CaseErrors {
-    pub n_cases: usize,
-    pub pop: usize,
-    pub err: Vec<f64>,
-}
-
-impl CaseErrors {
-    /// Assemble from raw per-case NLL bits (case-major, as the backends produce
-    /// it) plus the matching scalar scores.
-    ///
-    /// `scores[i].n_pred` is the number of stream bits agent `i` actually
-    /// scored; because scoring runs strictly forward from bit 0, that alone
-    /// determines how much of each case it covered.
-    pub fn from_case_nll(
-        n_cases: usize,
-        n_bits: usize,
-        mode: CasePartition,
-        nll: &[f64],
-        scores: &[AgentScore],
-    ) -> Self {
-        let pop = scores.len();
-        if n_cases == 0 || pop == 0 {
-            return Self::default();
-        }
-        debug_assert_eq!(nll.len(), n_cases * pop);
-        let mut err = vec![f64::INFINITY; n_cases * pop];
-        for c in 0..n_cases {
-            for (a, s) in scores.iter().enumerate() {
-                let scored = case_bit_count(c, n_cases, n_bits, s.n_pred, mode);
-                if scored == 0 {
-                    continue;
-                }
-                let rent = s.score - s.bpb;
-                let v = 8.0 * nll[c * pop + a] / scored as f64 + rent;
-                err[c * pop + a] = if v.is_nan() { f64::INFINITY } else { v };
-            }
-        }
-        Self { n_cases, pop, err }
     }
 }
 
@@ -470,7 +369,19 @@ pub struct AgentScore {
     /// Constant in `ops_executed` by construction, so it ranks on length and on
     /// the number of steps the life took, never on thrift within a step.
     pub compute: f64,
-    /// Scalar used for ranking (lower better): `bpb + compute rent`.
+    /// Model half of the two-part code, in bits (see [`LifeCost`]).
+    pub description_bits: f64,
+    /// [`description_rent`] actually charged, in bpb — reported so a run can be
+    /// read as "how much of the score is parameters".
+    pub description_bpb: f64,
+    /// Prediction steps the life took. `n_pred / n_steps` is the mean emission
+    /// width — a behaviour descriptor, never part of `score`.
+    pub n_steps: usize,
+    /// Prediction-stream sketch (see [`crate::chem::sketch_weight`]). A cheap
+    /// diagnostic fingerprint, never part of `score`.
+    pub motor_sketch: f64,
+    /// Scalar used for ranking (lower better):
+    /// `bpb + compute rent + description rent`.
     pub score: f64,
 }
 
@@ -483,6 +394,9 @@ impl AgentScore {
             ops_granted,
             genome_len,
             n_pred,
+            description_bits,
+            n_steps,
+            motor_sketch,
         } = life;
         let compute = compute_granted(ops_granted, genome_len, n_pred, mem_coeff);
         let ref_compute = hard_ops_budget.max(1) as f64;
@@ -492,7 +406,10 @@ impl AgentScore {
         } else {
             f64::INFINITY
         };
-        let score = selection_score(bpb, compute, ref_compute, kappa);
+        // n_pred / 8, the same denominator `bpb` uses: both halves of the
+        // two-part code are per scored UTF-8 byte or the sum is meaningless.
+        let description_bpb = description_rent(description_bits, n_pred / 8);
+        let score = selection_score(bpb, compute, ref_compute, kappa) + description_bpb;
         Self {
             bpb,
             bpb_marg,
@@ -502,6 +419,10 @@ impl AgentScore {
             genome_len,
             n_pred,
             compute,
+            description_bits,
+            description_bpb,
+            n_steps,
+            motor_sketch,
             score,
         }
     }
@@ -540,101 +461,44 @@ mod tests {
         );
     }
 
-    /// The kernels bucket bits with [`case_of_bit`]; the host derives each
-    /// case's denominator with [`case_bit_count`]. If those two ever disagree, a
-    /// case's numerator stops matching its denominator and every lexicase
-    /// comparison silently shifts. Check them against each other exhaustively,
-    /// in both partitions, including partial windows.
-    #[test]
-    fn case_counts_match_the_bucket_function() {
-        for mode in [CasePartition::Contiguous, CasePartition::Lane] {
-            for &n_bits in &[1usize, 7, 8, 64, 100, 128, 1024] {
-                for &n_cases in &[1usize, 2, 3, 8, 16, 17, 64, 4096] {
-                    for &n_scored in &[0usize, 1, n_bits / 3, n_bits] {
-                        let mut tally = vec![0usize; n_cases];
-                        for p in 0..n_scored {
-                            let c = case_of_bit(p, n_cases, n_bits, mode);
-                            assert!(c < n_cases, "{mode:?} p={p} -> {c} of {n_cases}");
-                            tally[c] += 1;
-                        }
-                        for (c, &want) in tally.iter().enumerate() {
-                            assert_eq!(
-                                case_bit_count(c, n_cases, n_bits, n_scored, mode),
-                                want,
-                                "{mode:?} n_bits={n_bits} n_cases={n_cases} \
-                                 n_scored={n_scored} case={c}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// At eight cases the lane partition is exactly the eight bit-lanes of a
-    /// UTF-8 byte — the axis the measured ladder runs along. That is the reason
-    /// it is the default, so pin it.
-    #[test]
-    fn eight_lanes_are_the_bit_lanes_of_a_byte() {
-        for p in 0..64usize {
-            assert_eq!(
-                case_of_bit(p, 8, 64, CasePartition::Lane),
-                p % 8,
-                "bit {p} should be lane {} of its byte",
-                p % 8
-            );
-        }
-        // ...and every lane gets an equal share of a whole number of bytes.
-        for c in 0..8 {
-            assert_eq!(case_bit_count(c, 8, 64, 64, CasePartition::Lane), 8);
-        }
-    }
-
-    /// A case an organism never reached is worse than any code length, and a
-    /// case it did reach carries its own rent — so rent still discriminates
-    /// between organisms whose `bpb` ties exactly.
-    #[test]
-    fn case_errors_mark_unreached_chunks_and_carry_rent() {
-        let mk = |bpb: f64, score: f64, n_pred: usize| AgentScore {
-            bpb,
-            bpb_marg: 0.0,
-            gap_marg: 0.0,
-            ops_executed: 0,
-            ops_granted: 0,
-            genome_len: 0,
-            n_pred,
-            compute: 0.0,
-            score,
-        };
-        // 32 bits, 4 cases of 8. Agent 0 runs the whole window, agent 1 halts
-        // after 16 bits, so its last two cases are unreachable.
-        let scores = vec![mk(4.0, 4.25, 32), mk(4.0, 4.10, 16)];
-        let nll = vec![
-            /* case 0 */ 8.0, 4.0, /* case 1 */ 8.0, 4.0, /* case 2 */ 8.0, 0.0,
-            /* case 3 */ 8.0, 0.0,
-        ];
-        let ce = CaseErrors::from_case_nll(4, 32, CasePartition::Contiguous, &nll, &scores);
-        // 8 nll bits over 8 stream bits = 8.0 bits per byte, plus rent 0.25.
-        assert!((ce.err[0] - 8.25).abs() < 1e-12, "{}", ce.err[0]);
-        // Agent 1: 4 nll bits over 8 = 4.0, plus rent 0.10.
-        assert!((ce.err[1] - 4.10).abs() < 1e-12, "{}", ce.err[1]);
-        assert!(
-            ce.err[2 * 2 + 1].is_infinite(),
-            "unreached case must be INF"
-        );
-        assert!(
-            ce.err[3 * 2 + 1].is_infinite(),
-            "unreached case must be INF"
-        );
-        assert!(ce.err[2 * 2].is_finite());
-    }
-
     #[test]
     fn description_rent_is_free_when_nothing_is_charged_or_scored() {
         assert_eq!(description_rent(1000.0, 0), 0.0);
         assert_eq!(description_rent(0.0, 4096), 0.0);
         assert_eq!(description_rent(f64::NAN, 4096), 0.0);
         assert!((description_rent(8192.0, 4096) - 2.0).abs() < 1e-12);
+    }
+
+    /// The model half of the two-part code is *in the ranked score*, at exactly
+    /// `description_bits / scored bytes` — the same denominator `bpb` uses.
+    #[test]
+    fn description_rent_is_charged_in_the_ranked_score() {
+        let mk = |bits: f64| {
+            AgentScore::from_life(
+                LifeCost {
+                    bpb: 5.9,
+                    bpb_marg: 5.8,
+                    ops_executed: 0,
+                    ops_granted: 1_000_000,
+                    genome_len: 1024,
+                    // 8192 scored bytes — the shipping window.
+                    n_pred: 65_536,
+                    description_bits: bits,
+                    ..Default::default()
+                },
+                crate::config::Config::DEFAULT_MEM_COEFF,
+                8_388_608,
+                DEFAULT_KAPPA,
+            )
+        };
+        let (free, priced) = (mk(0.0), mk(8192.0));
+        assert!(
+            (priced.score - free.score - 1.0).abs() < 1e-12,
+            "8192 bits over 8192 bytes must cost exactly 1 bpb, got {}",
+            priced.score - free.score
+        );
+        assert!((priced.description_bpb - 1.0).abs() < 1e-12);
+        assert_eq!(free.description_bpb, 0.0);
     }
 
     #[test]
@@ -699,6 +563,8 @@ mod tests {
                             ops_granted: b,
                             genome_len: l,
                             n_pred,
+                            description_bits: 0.0,
+                            ..Default::default()
                         },
                         mem_coeff,
                         b,
@@ -792,21 +658,33 @@ mod tests {
     /// the numbers in the module docs cannot drift away from the code. Guards
     /// the *non-obvious* half: lowering `mem_coeff` makes the bribe **bigger**,
     /// because both terms sit inside one `ln`.
+    ///
+    /// Pinned at the **shipping** constants — `DEFAULT_MEM_COEFF` and the raw
+    /// bit stream's `n_pred = 8·4096` — not the codepoint-head era's
+    /// `(0.002, 21·4096)` this argument was first run at. The two agree exactly
+    /// because the 21/8 rescale kept `mem_coeff · n_pred` invariant, and the
+    /// last assertion pins that equivalence so the module-doc table stays a
+    /// statement about the current system.
     #[test]
     fn the_removed_bribe_grows_as_mem_coeff_shrinks() {
-        let (b, n_pred) = (4_194_304.0f64, 86_016.0f64);
+        let b = 4_194_304.0f64;
         // What retired-ops rent would have paid for halting at instruction 0.
-        let bribe = |mem_coeff: f64, l: f64| {
+        let bribe = |mem_coeff: f64, l: f64, n_pred: f64| {
             let mem = mem_coeff * l * n_pred;
             compute_rent(b + mem, b, DEFAULT_KAPPA) - compute_rent(mem, b, DEFAULT_KAPPA)
         };
         let near = |a: f64, want: f64| assert!((a - want).abs() < 5e-4, "{a} != {want}");
-        near(bribe(0.25, 512.0), 0.061);
-        near(bribe(0.25, 16_384.0), 0.003);
-        near(bribe(0.002, 512.0), 0.171);
-        near(bribe(0.002, 16_384.0), 0.117);
+        let shipped = crate::config::Config::DEFAULT_MEM_COEFF;
+        let bits = 8.0 * 4096.0;
+        near(bribe(shipped, 512.0, bits), 0.171);
+        near(bribe(shipped, 16_384.0, bits), 0.117);
+        // Larger coefficient, *smaller* bribe — the non-obvious direction.
+        assert!(bribe(0.25, 512.0, bits) < bribe(shipped, 512.0, bits));
         // The first rung an organism can actually express is 0.035 bpb.
-        assert!(bribe(0.002, 512.0) > 3.5 * 0.035);
+        assert!(bribe(shipped, 512.0, bits) > 3.5 * 0.035);
+        // The codepoint-head row in the module docs is the same number.
+        let cp_bits = 21.0 * 4096.0;
+        assert!((bribe(0.002, 512.0, cp_bits) - bribe(shipped, 512.0, bits)).abs() < 1e-9);
     }
 
     /// Length rent must not price *structure* out of existence. The measured
@@ -819,8 +697,10 @@ mod tests {
     ///
     /// Pinned at an explicit budget rather than reading it from the config:
     /// rent enters only as `mem/B`, so this property is 30× weaker at the old
-    /// 128e6 default and would have passed vacuously there. `Config::default()`
-    /// now *is* 4194304, and the literal below stays so that a future change to
+    /// 128e6 default and would have passed vacuously there. The literal below
+    /// is the 4096-byte-window budget the measurement was made at (the
+    /// shipping default has since doubled with the window, which leaves
+    /// `mem/B` untouched), and it stays a literal so that a future change to
     /// the default cannot silently defuse the test.
     ///
     /// `n_pred` is the **shipping** count — `8 · train_bytes` stream bits, not
@@ -956,6 +836,8 @@ mod tests {
                     ops_granted: 1_000_000,
                     genome_len: 512,
                     n_pred: 1000,
+                    description_bits: 0.0,
+                    ..Default::default()
                 },
                 0.25,
                 1_000_000,

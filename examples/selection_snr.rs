@@ -32,10 +32,11 @@
 //!
 //! **`bpb` stands in for `score` here, and that needs an argument.** Selection
 //! ranks `bpb + κ·ln(1 + compute/B_ref)`, not `bpb`. The rent term is equal for
-//! these two subjects — same tape length, same `k_out`, same budget, hence the
-//! same `compute_granted` — so it is a common offset and drops out of the
-//! comparison. That is a property of *these* organisms, not of the objective, so
-//! it is asserted at run time rather than assumed.
+//! these two subjects — same tape length, same `k_out` (hence the same step
+//! count and the same granted ops), same budget, hence the same
+//! `compute_granted` — so it is a common offset and drops out of the comparison.
+//! That is a property of *these* organisms, not of the objective, so it is
+//! asserted at run time rather than assumed.
 //!
 //! And `win%` is a **head-to-head** probability. Real selection is a
 //! top-`select_frac` gate against a whole population, and P(beat this one rival)
@@ -46,7 +47,7 @@
 
 use bitlearn::chem::eval_genome;
 use bitlearn::config::Config;
-use bitlearn::data::{CpSlice, CpStream};
+use bitlearn::data::{BitSlice, ByteStream};
 use bitlearn::genome::reference::{lag1_lerp, marginal_emitter, Lag1Fit};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -88,11 +89,14 @@ fn main() -> anyhow::Result<()> {
     let corpus = bitlearn::data::load_corpus(std::path::Path::new(
         "../parameter-golf/data/tokenizer_corpus",
     ))?;
-    let stream: &CpStream = &corpus.stream;
+    let stream: &ByteStream = &corpus.stream;
     let cfg = Config::default();
-    let (pool, _) = corpus.train_pool_and_val(cfg.train_bytes, cfg.val_bytes)?;
+    // Codepoint index of the pool's end: every window below is drawn from
+    // `[fit_cp, pool_n_cp)`, and `slice_bytes_in_range` speaks codepoints so
+    // that a window never begins mid-character.
+    let (pool_n_cp, _) = stream.split_val_bytes(cfg.val_bytes);
 
-    let fit_cp = FIT_CP.min(pool.n_cp / 2);
+    let fit_cp = FIT_CP.min(pool_n_cp / 2);
     let fit_window = stream.slice(0, fit_cp);
     let fit = Lag1Fit::from_window(&fit_window);
     let emitter = marginal_emitter(cfg.n_init, &fit);
@@ -103,9 +107,12 @@ fn main() -> anyhow::Result<()> {
     // lane's value is its rate times how often its conditioning bit actually
     // varies, and `Lag1Fit::live` admits a lane on a single varying bit in
     // 400 000, whose large Laplace-dominated `|rate|` would sort it to the top.
-    // Measuring is what a hill climber does, so measure.
-    let ev = |g: &[f32], w: &CpSlice<'_>| {
-        eval_genome(g, w, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget).bpb()
+    // So measure. This one ranking is taken in-sample on the whole fit window,
+    // which is not what a hill climber sees — on a single 4096-byte window the
+    // order would itself be noisy, which is the very thing the table below is
+    // measuring. It fixes *which* lane each rung means, not how well it scores.
+    let ev = |g: &[f32], w: &BitSlice<'_>| {
+        eval_genome(g, w, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget).bpb()
     };
     let mut ladder: Vec<(usize, f64)> = fit
         .live
@@ -119,21 +126,31 @@ fn main() -> anyhow::Result<()> {
     // every input `compute_granted` takes. Checked, not assumed — relocating the
     // state cells or letting a subject drift to `k_out > 1` would silently make
     // every `win%` below a comparison of the wrong scalar.
-    for k in [1usize, fit.live.len()] {
+    let rungs: Vec<usize> = [1usize, 2, 4, 8]
+        .into_iter()
+        .filter(|&k| k < fit.live.len())
+        .chain(std::iter::once(fit.live.len()))
+        .collect();
+    for &k in &rungs {
         let g = lag1_lerp(cfg.n_init, &fit, &order[..k]);
         assert_eq!(
             g.len(),
             emitter.len(),
             "subjects must share a tape length or the compute rent stops cancelling"
         );
-        let w = stream.slice_bytes_in_range(fit_cp, pool.n_cp, cfg.train_bytes);
+        let w = stream.slice_bytes_in_range(fit_cp, pool_n_cp, cfg.train_bytes);
         let (a, b) = (
-            eval_genome(&g, &w, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget),
-            eval_genome(&emitter, &w, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget),
+            eval_genome(&g, &w, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget),
+            eval_genome(&emitter, &w, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget),
         );
         assert_eq!(
-            a.n_steps, b.n_steps,
-            "subjects must emit at the same k_out or n_pred, and rent, differ"
+            a.ops_granted, b.ops_granted,
+            "subjects must emit at the same k_out: emission length sets the ops \
+             term of the rent, so a mismatch means `bpb` is not the whole ranking"
+        );
+        assert_eq!(
+            a.n_bits, b.n_bits,
+            "subjects must be scored on the same bits"
         );
     }
 
@@ -145,7 +162,7 @@ fn main() -> anyhow::Result<()> {
     );
 
     for bytes in [cfg.train_bytes, 8192, cfg.val_bytes, 65536] {
-        let max_start = stream.max_window_start(pool.n_cp, bytes);
+        let max_start = stream.max_window_start(pool_n_cp, bytes);
         if max_start <= fit_cp {
             println!("\n{bytes} B: pool leaves no evaluation region past the fit, skipped");
             continue;
@@ -153,17 +170,17 @@ fn main() -> anyhow::Result<()> {
         // One RNG per window size, seeded from `cfg`: the rows are then
         // comparable to each other and reproducible across invocations.
         let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
-        let windows: Vec<CpSlice<'_>> = (0..TRIALS)
+        let windows: Vec<BitSlice<'_>> = (0..TRIALS)
             .map(|_| {
                 let off = rng.gen_range(fit_cp..=max_start);
-                stream.slice_bytes_in_range(off, pool.n_cp, bytes)
+                stream.slice_bytes_in_range(off, pool_n_cp, bytes)
             })
             .collect();
 
         let score = |g: &[f32]| -> Vec<f64> {
             windows
                 .iter()
-                .map(|w| eval_genome(g, w, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget).bpb())
+                .map(|w| eval_genome(g, w, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget).bpb())
                 .collect()
         };
         let base = score(&emitter);
@@ -186,7 +203,17 @@ fn main() -> anyhow::Result<()> {
             .chain(std::iter::once(fit.live.len()))
             .collect();
         for k in rungs {
-            let g = gap(&base, &score(&lag1_lerp(cfg.n_init, &fit, &order[..k])));
+            // Lanes are wired biggest-|rate| first: that is the order a hill
+            // climber would find them in, so rung 1 is the *easiest* first step,
+            // not an average one. A pessimistic order would understate what
+            // evolution can do; this one bounds it from the optimistic side.
+            let mut by_strength = fit.live.clone();
+            by_strength
+                .sort_by(|&x, &y| fit.rate(y).abs().partial_cmp(&fit.rate(x).abs()).unwrap());
+            let g = gap(
+                &base,
+                &score(&lag1_lerp(cfg.n_init, &fit, &by_strength[..k])),
+            );
             let label = if k == fit.live.len() {
                 format!("lag1_lerp/all({k})")
             } else {

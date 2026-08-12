@@ -27,7 +27,7 @@
 //! Run: `cargo run --release --example mutation_load -- <genome.json>`
 
 use bitlearn::config::Config;
-use bitlearn::data::CpStream;
+use bitlearn::data::{BitSlice, ByteStream};
 use bitlearn::fitness::score_genome_bpb;
 use bitlearn::genome::replicate_with_stats;
 use bitlearn::rng::stream_rng;
@@ -42,7 +42,7 @@ fn main() -> anyhow::Result<()> {
     let corpus = bitlearn::data::load_corpus(std::path::Path::new(
         "../parameter-golf/data/tokenizer_corpus",
     ))?;
-    let stream: &CpStream = &corpus.stream;
+    let stream: &ByteStream = &corpus.stream;
     let window = stream.slice_bytes_in_range(0, stream.n_cp(), 4096);
 
     let base = Config {
@@ -55,11 +55,11 @@ fn main() -> anyhow::Result<()> {
     let (eps, budget) = (base.eps, base.hard_ops_budget);
     let p_bpb = score_genome_bpb(&parent, &window, 0, eps, budget);
     println!(
-        "parent L={} bpb={:.4}  (window {} cp / {} bytes)",
+        "parent L={} bpb={:.4}  (window {} bytes / {} bits)",
         parent.len(),
         p_bpb,
-        window.n_cp,
-        window.n_bytes()
+        window.n_bytes(),
+        window.n_bits()
     );
     // A fraction-of-genome target is a per-cell rate: μ_genome grows with L, so
     // the same knob is far more lethal for a long genome than a short one.
@@ -84,12 +84,24 @@ fn main() -> anyhow::Result<()> {
         let base_cells = base.birth_mutation_cells;
         let base_lp = base.birth_length_p;
         let grid = [
-            (0.0, 0.0),  // control: the parent's own chemistry and nothing else
             (26.0, 0.0), // old content dose, length off
             (base_cells, 0.0),
             (0.0, 1.0), // length only
             (0.0, base_lp),
             (base_cells, base_lp), // shipped
+            // Dose sweep at the shipped length rate. `P(=par)` is the column
+            // that matters and it is not `1 - touched/L`: on a genome whose
+            // program is ~10 live instructions inside ~1024 cells, most touched
+            // cells are dead tape and the child is phenotypically its parent.
+            // `1 - P(=par)` is the **expressed** mutation rate, and it is the
+            // rate Eigen's argument is actually about. Read the dose off this
+            // sweep rather than off `μ_cells`.
+            (8.0, base_lp),
+            (16.0, base_lp),
+            (32.0, base_lp),
+            (64.0, base_lp),
+            (128.0, base_lp),
+            (256.0, base_lp),
         ];
         for (cells, length_p) in grid {
             let cfg = Config {
@@ -133,7 +145,7 @@ struct Row {
     step_broken: f64,
 }
 
-fn sweep(parent: &[f32], cfg: &Config, window: &bitlearn::data::CpSlice<'_>) -> Row {
+fn sweep(parent: &[f32], cfg: &Config, window: &BitSlice<'_>) -> Row {
     const N: usize = 256;
     let p_bpb = score_genome_bpb(parent, window, 0, cfg.eps, cfg.hard_ops_budget);
     let mut rng = stream_rng(7, 0);
@@ -148,7 +160,10 @@ fn sweep(parent: &[f32], cfg: &Config, window: &bitlearn::data::CpSlice<'_>) -> 
             .filter(|(a, b)| a != b)
             .count();
         let bpb = score_genome_bpb(&child, window, 0, cfg.eps, cfg.hard_ops_budget);
-        if st.length_step_applied {
+        // Length steps are the rare, violent channel: addresses are
+        // position-independent but a step still rewrites the frame, so they are
+        // reported separately rather than averaged into the content load.
+        if st.length_after != 0.0 {
             stepped.push(bpb);
         }
         bpbs.push(bpb);

@@ -3,6 +3,7 @@
 use crate::chem::{binary_nll_bits as chem_nll, eval_genome, EvalStats};
 use crate::data::BitSlice;
 use crate::fitness::score::{AgentScore, LifeCost};
+use rayon::prelude::*;
 
 #[inline]
 pub fn bits_per_byte(nll_bits: f64, n_bytes: usize) -> f64 {
@@ -48,10 +49,13 @@ pub fn score_genome_full(
     mem_coeff: f64,
     kappa: f64,
 ) -> AgentScore {
-    let s = score_genome(genome, w, ops_per_step, eps, hard_ops_budget);
+    let (s, trace) = crate::chem::eval_genome_traced(genome, w, ops_per_step, eps, hard_ops_budget);
     let bpb_marg = crate::fitness::baseline::byte_pos_marginal_bpb(w, eps);
     AgentScore::from_life(
-        LifeCost::from_eval(&s, bpb_marg),
+        LifeCost {
+            description_bits: trace.description_bits(s.n_steps),
+            ..LifeCost::from_eval(&s, bpb_marg)
+        },
         mem_coeff,
         hard_ops_budget,
         kappa,
@@ -83,17 +87,49 @@ pub fn score_genome_windowed_full(
     mem_coeff: f64,
     kappa: f64,
 ) -> AgentScore {
+    // Lives are independent — each window gets a fresh machine — so this is
+    // embarrassingly parallel, and it is the val path's whole cost: widening
+    // `val_bytes` to cover a real val file is hundreds of traced lives per
+    // pass, which serially would dominate a GPU run's wall clock. The windows
+    // are mapped in parallel but **reduced in index order** below, so the
+    // float accumulation is bit-identical to the serial version.
+    let wins: Vec<BitSlice<'_>> = w.byte_windows(window_bytes).collect();
+    let per_win: Vec<(f64, usize, usize, usize, usize, usize, f64, f64)> = wins
+        .par_iter()
+        .map(|win| {
+            let (s, trace) =
+                crate::chem::eval_genome_traced(genome, win, ops_per_step, eps, hard_ops_budget);
+            (
+                s.nll_bits,
+                s.n_bytes,
+                s.n_bits,
+                s.ops_executed,
+                s.ops_granted,
+                s.n_steps,
+                trace.description_bits(s.n_steps),
+                // Reference line under the same protocol: refit per window,
+                // weighted by the window's own byte count (== `s.n_bytes`,
+                // since a life scores every byte of its window — but the
+                // reference is a property of the window, so it is priced off
+                // the window).
+                crate::fitness::baseline::byte_pos_marginal_bpb(win, eps) * win.n_bytes() as f64,
+            )
+        })
+        .collect();
+
     let (mut nll, mut bytes, mut bits, mut ops, mut granted, mut marg_nll, mut lives) =
         (0.0f64, 0usize, 0usize, 0usize, 0usize, 0.0f64, 0usize);
-    for win in w.byte_windows(window_bytes) {
-        let s = score_genome(genome, &win, ops_per_step, eps, hard_ops_budget);
-        nll += s.nll_bits;
-        bytes += s.n_bytes;
-        bits += s.n_bits;
-        ops += s.ops_executed;
-        granted += s.ops_granted;
-        // Reference line under the same protocol: refit per window.
-        marg_nll += crate::fitness::baseline::byte_pos_marginal_bpb(&win, eps) * s.n_bytes as f64;
+    let mut desc_bits = 0.0f64;
+    let mut steps = 0usize;
+    for &(w_nll, w_bytes, w_bits, w_ops, w_granted, w_steps, w_desc, w_marg) in &per_win {
+        nll += w_nll;
+        bytes += w_bytes;
+        bits += w_bits;
+        ops += w_ops;
+        granted += w_granted;
+        steps += w_steps;
+        desc_bits += w_desc;
+        marg_nll += w_marg;
         lives += 1;
     }
     let life = if lives == 0 || bytes == 0 {
@@ -111,6 +147,14 @@ pub fn score_genome_windowed_full(
             ops_granted: granted / lives,
             genome_len: genome.len(),
             n_pred: bits / lives,
+            // Per-life mean, like the ops terms: the rent divides by a
+            // per-life `n_pred / 8`, so the ratio matches a train score.
+            description_bits: desc_bits / lives as f64,
+            n_steps: steps / lives,
+            // A sketch is a property of one life on one window; sketches from
+            // different windows do not sum to anything an archive could bin
+            // on, so the windowed score reports none rather than a fiction.
+            motor_sketch: 0.0,
         }
     };
     AgentScore::from_life(life, mem_coeff, hard_ops_budget, kappa)
@@ -193,6 +237,43 @@ mod tests {
                 || (long.bpb - single.bpb).abs() > 1e-9,
             "one-long-life scoring is indistinguishable here; test has no teeth"
         );
+    }
+
+    /// The charge only exists if production scorers populate it: delete the
+    /// `description_bits` wiring from `score_genome_full` and this fails on a
+    /// CPU-only machine — `gpu_parity` cannot cover for it there.
+    #[test]
+    fn full_scorers_charge_the_traced_description() {
+        let unit = "the quick brown fox jumps over the lazy dog. ";
+        let one = ByteStream::from_str(unit);
+        let four = ByteStream::from_str(&unit.repeat(4));
+        let g = crate::genome::seeds::seed_predictor_identity_replicator(512);
+        let (eps, budget, mem_c, kappa) = (1e-6, 4096, 0.25, 0.25);
+
+        let sl = one.slice(0, one.n_cp());
+        let single = score_genome_full(&g, &sl, 0, eps, budget, mem_c, kappa);
+        let (stats, trace) = crate::chem::eval_genome_traced(&g, &sl, 0, eps, budget);
+        let expect = trace.description_bits(stats.n_steps);
+        assert!(expect > 0.0, "fixture must have parameters to charge");
+        assert_eq!(single.description_bits, expect, "score_genome_full");
+        assert!(
+            single.description_bpb > 0.0,
+            "the charge must reach the ranked score"
+        );
+
+        // Same invariance the ops terms get: four identical windows charge
+        // the per-life description, not four lives' worth.
+        let windowed = score_genome_windowed_full(
+            &g,
+            &four.slice(0, four.n_cp()),
+            one.n_bytes(),
+            0,
+            eps,
+            budget,
+            mem_c,
+            kappa,
+        );
+        assert_eq!(windowed.description_bits, expect, "windowed per-life mean");
     }
 
     #[test]

@@ -8,15 +8,12 @@
 //   C[0]=IP, C[1]=LEN, C[2]=K_IN (sensor reach, bits), C[3]=K_OUT (emission
 //   length, bits), sensor / motor patches, then free bulk.
 //
-// ISA: NUM_OPCODES=16 soft bins; 0..7 scalar ops, 8..14 reserved NOP, 15=BLOCK_MAC.
+// ISA: NUM_OPCODES=16 soft bins; 0..7 scalar ops, 8 and 14 reserved NOP,
+// 9..13 scalar/control/indexed ops, 15=BLOCK_MAC.
 // BLOCK_MAC: C_tile += (A'_tile @ B'_tile)/k, k=16, centered cells x' = 2x-1.
 // Cost = ceil(k^3 / η * waste), η=64 (bf16/TC-class efficiency assumption);
 // waste>=1 for unaligned/wrap/overlap (matches src/chem/gemm.rs).
 // Optimal aligned tile → 64 budget units, not raw 4096.
-
-#ifndef BITLEARN_MAX_CASES
-#error "define BITLEARN_MAX_CASES (build.rs passes -DBITLEARN_MAX_CASES)"
-#endif
 
 #include <stdint.h>
 #include <math.h>
@@ -30,8 +27,13 @@ enum {
     // Rate semantics identical to OP_LERP, so cb==0 (incl. dangling src_b)
     // is an exact no-op. (chem/isa.rs::Opcode::NLerp)
     OP_NLERP = 11,
+    // Fixed-frame indexed memory. Bases use ordinary operand addressing; the
+    // index value decodes against ABSOLUTE_N_MAX and the final sum never wraps.
+    OP_INDEXED_LOAD = 12,
+    OP_INDEXED_STORE = 13,
     // Bin 15, not 8: floor(0.5*16)==8, so a blank/random tape would otherwise
-    // decode to the 64-unit tile op. Bins 8, 12..14 are reserved → NOP. (chem/isa.rs)
+    // decode to the 64-unit tile op. Bins 8 and 14 are reserved → NOP.
+    // (chem/isa.rs)
     OP_BLOCK_MAC = 15,
     NUM_OPCODES = 16,
     K_TILE = 16,
@@ -47,13 +49,7 @@ enum {
     // edits keep one-cell resolution. (chem/isa.rs::rel_offset)
     ADDR_FINE_REACH = 384,
     // IP frame (chem/isa.rs::decode_ip): a constant, NOT n.
-    ABSOLUTE_N_MAX = 16384,
-    // Per-thread lexicase accumulator bound. Defined by `build.rs`, which pushes
-    // the same number into Rust as `config::MAX_LEXICASE_CASES` — the two must
-    // agree or `n_cases` past the bound is an out-of-bounds local write here with
-    // no host-visible symptom. No default on purpose: divergence must not be
-    // reachable by compiling this file another way.
-    MAX_CASES = BITLEARN_MAX_CASES
+    ABSOLUTE_N_MAX = 16384
 };
 
 // Value a dangling source operand reads as: no signal, not a certainty.
@@ -74,6 +70,27 @@ enum {
     SENSOR_BITS_MAX = SENSOR_CELLS,
     MOTOR_BITS_MAX = MOTOR_CELLS
 };
+
+enum {
+    // CellRole bitmask — must match chem::CellRole::bit() (declaration order
+    // Opcode, Address, Ip, PortWidth, Value, Index → bits 0..5).
+    ROLE_OPCODE = 1,
+    ROLE_ADDRESS = 2,
+    ROLE_IP = 4,
+    ROLE_PORT_WIDTH = 8,
+    ROLE_VALUE = 16,
+    ROLE_INDEX = 32,
+    // Trace state, packed above the role bits (device-side layout only; the
+    // host never sees this buffer — description bits reduce on device).
+    META_WRITTEN = 64,
+    META_READ_FIRST = 128
+};
+
+// Mirrors Machine::note_read: the role is recorded on every read — a later
+// read in a costlier role must still upgrade the charge — but only a read
+// before any write makes the cell a parameter.
+__device__ __forceinline__ void note_read(uint8_t* M, int agent, int pop, int i, int role);
+__device__ __forceinline__ void note_write(uint8_t* M, int agent, int pop, int i);
 
 __device__ __forceinline__ float clamp01f(float x) {
     return fminf(fmaxf(x, 0.0f), 1.0f);
@@ -113,8 +130,12 @@ __device__ __forceinline__ int block_mac_cost(int n, int a_base, int b_base, int
         if (!tile_contiguous(bases[i], n)) waste_m = waste_m * 2;
     }
     int span = k * k;
-    if ((c_base < a_base + span && a_base < c_base + span) ||
-        (c_base < b_base + span && b_base < c_base + span))
+    // Circular overlap — tile footprints wrap past `n` (see tile_index), so
+    // the test is on forward distance mod n. Must match gemm_waste_milli in
+    // src/chem/gemm.rs exactly.
+    int dca = (c_base % n + n - a_base % n) % n;
+    int dcb = (c_base % n + n - b_base % n) % n;
+    if (dca < span || n - dca < span || dcb < span || n - dcb < span)
         waste_m = waste_m * 5 / 4;
     if (waste_m < 1000) waste_m = 1000;
     // ceil(flops * waste_m / (eta * 1000))
@@ -190,18 +211,32 @@ __device__ __forceinline__ int decode_width(float cell, int max_w) {
     return bin + 1;
 }
 
-/// Lexicase case of stream bit `p`. Must match `fitness::score::case_of_bit`.
-/// mode 0 = contiguous chunks, mode 1 = bit lanes.
-__device__ __forceinline__ int case_of_bit(int p, int n_cases, int n_bits, int mode) {
-    if (n_cases <= 0 || n_bits <= 0) return 0;
-    if (mode == 1) return p % n_cases;
-    int c = (int)(((long long)p * n_cases) / n_bits);
-    return c < n_cases ? c : n_cases - 1;
+/// Program-visible non-negative index in the fixed 16K frame. Live genome
+/// length participates only in IndexedLoad/Store's final target check.
+__device__ __forceinline__ int decode_index(float cell) {
+    float c = clamp01f(cell);
+    int i = (int)floorf(c * (float)ABSOLUTE_N_MAX);
+    if (i > ABSOLUTE_N_MAX - 1) i = ABSOLUTE_N_MAX - 1;
+    if (i < 0) i = 0;
+    return i;
 }
 
 __device__ __forceinline__ double binary_nll_bits(uint8_t x, double p) {
     if (x != 0) return -log2(p);
     return -log2(1.0 - p);
+}
+
+/// Deterministic pseudo-random weight for stream position `t`, in [0, 1).
+/// murmur3 32-bit finalizer scaled by 2^-32 — pure integer ops plus one exact
+/// u32→f64 conversion, so it matches `chem::sketch_weight` bit for bit.
+__device__ __forceinline__ double sketch_weight(uint32_t t) {
+    uint32_t x = t;
+    x ^= x >> 16;
+    x *= 0x85EBCA6Bu;
+    x ^= x >> 13;
+    x *= 0xC2B2AE35u;
+    x ^= x >> 16;
+    return (double)x * (1.0 / 4294967296.0);
 }
 
 /// Per-step compute allowance. Must match `chem::ops_per_step` exactly.
@@ -226,6 +261,97 @@ __device__ __forceinline__ uint32_t ops_granted(int share, int n_steps, int hard
 // Cell-major: C[cell * pop + agent]
 #define CAT(base, cell, agent, pop) ((base)[(size_t)(cell) * (size_t)(pop) + (size_t)(agent)])
 
+// Per-step virtual sensor overlay. The harness logically replaces the whole
+// 168-cell patch before every instruction runs, but materialising that state
+// costs 168 coalesced workspace stores per prediction step. Keep the injected
+// view implicit instead: a read computes its corpus/absent value, while a
+// program write stores into the ordinary workspace and marks that slot dirty
+// for the remainder of this step. Six words cover ceil(168/32) slots and are
+// deliberately local to one agent so nvcc can scalarise them into registers.
+struct SensorPatch {
+    const uint8_t* bits;
+    int n_bits;
+    int pos;
+    int s_bits;
+    int ablate_cross_byte_history;
+    // Named scalars rather than an indexed array: nvcc can keep these in
+    // registers even though the sensor slot is dynamic. An array here spills
+    // the entire overlay state to thread-local memory.
+    uint32_t dirty0;
+    uint32_t dirty1;
+    uint32_t dirty2;
+    uint32_t dirty3;
+    uint32_t dirty4;
+    uint32_t dirty5;
+};
+
+__device__ __forceinline__ int sensor_slot(int cell) {
+    int slot = cell - SENSOR_BASE;
+    return (slot >= 0 && slot < SENSOR_CELLS) ? slot : -1;
+}
+
+__device__ __forceinline__ int sensor_is_dirty(const SensorPatch* S, int slot) {
+    uint32_t word;
+    switch (slot >> 5) {
+        case 0: word = S->dirty0; break;
+        case 1: word = S->dirty1; break;
+        case 2: word = S->dirty2; break;
+        case 3: word = S->dirty3; break;
+        case 4: word = S->dirty4; break;
+        default: word = S->dirty5; break;
+    }
+    return (word & (1u << (slot & 31))) != 0;
+}
+
+__device__ __forceinline__ void sensor_mark_dirty(SensorPatch* S, int slot) {
+    uint32_t bit = 1u << (slot & 31);
+    switch (slot >> 5) {
+        case 0: S->dirty0 |= bit; break;
+        case 1: S->dirty1 |= bit; break;
+        case 2: S->dirty2 |= bit; break;
+        case 3: S->dirty3 |= bit; break;
+        case 4: S->dirty4 |= bit; break;
+        default: S->dirty5 |= bit; break;
+    }
+}
+
+/// Read one machine cell through the current step's virtual sensor overlay.
+/// This is the only value-load primitive used by the interpreter, including
+/// instruction fetch and BlockMac tiles: code is allowed to execute in the
+/// sensor patch, and a tile is allowed to overlap it.
+__device__ __forceinline__ float load_cell(
+    const float* C, int agent, int pop, int cell, const SensorPatch* S
+) {
+    int slot = sensor_slot(cell);
+    if (slot < 0 || sensor_is_dirty(S, slot))
+        return CAT(C, cell, agent, pop);
+
+    // Unused slots and history before the start of the stream carry the absent
+    // marker. This mirrors Machine::inject_sensor_bits exactly.
+    if (slot >= S->s_bits) return 0.5f;
+    int stream_i = S->pos - S->s_bits + slot;
+    if (stream_i < 0 || stream_i >= S->n_bits) return 0.5f;
+
+    // Causal ablation preserves the newest truth and the revealed prefix of
+    // the current byte, replacing lag-8-and-older history with the same absent
+    // marker as the eager implementation.
+    int phase = S->pos & 7;
+    int preserve = phase > 0 ? phase : 1;
+    if (S->ablate_cross_byte_history && stream_i < S->pos - preserve)
+        return 0.5f;
+    return S->bits[stream_i] != 0 ? 1.0f : 0.0f;
+}
+
+/// Store one machine cell, making a sensor write override the injected view
+/// until the next step resets the six dirty words.
+__device__ __forceinline__ void store_cell(
+    float* C, int agent, int pop, int cell, float value, SensorPatch* S
+) {
+    CAT(C, cell, agent, pop) = value;
+    int slot = sensor_slot(cell);
+    if (slot >= 0) sensor_mark_dirty(S, slot);
+}
+
 __device__ __forceinline__ int tile_index(int base, int i, int j, int n) {
     int idx = base + i * K_TILE + j;
     // Positive modulo for wrap (bases are already in 0..n-1).
@@ -234,20 +360,35 @@ __device__ __forceinline__ int tile_index(int base, int i, int j, int n) {
     return r;
 }
 
+__device__ __forceinline__ void note_read(uint8_t* M, int agent, int pop, int i, int role) {
+    uint8_t m = CAT(M, i, agent, pop);
+    m |= (uint8_t)role;
+    if (!(m & META_WRITTEN)) m |= META_READ_FIRST;
+    CAT(M, i, agent, pop) = m;
+}
+
+__device__ __forceinline__ void note_write(uint8_t* M, int agent, int pop, int i) {
+    CAT(M, i, agent, pop) |= (uint8_t)META_WRITTEN;
+}
+
 // C_tile += (A'_tile @ B'_tile) / k, centered cells x' = 2x-1; clamp01 write.
 // Must match chem/gemm.rs::write_tile_mac exactly (see tests/gpu_parity.rs).
 // Returns 1 if any written cell was IP_IDX.
 __device__ int exec_block_mac(float* C, int agent, int pop, int n,
-                              int c_base, int a_base, int b_base) {
+                              int c_base, int a_base, int b_base,
+                              SensorPatch* S) {
     float a_tile[K_TILE * K_TILE];
     float b_tile[K_TILE * K_TILE];
     float c_tile[K_TILE * K_TILE];
     for (int i = 0; i < K_TILE; ++i) {
         for (int j = 0; j < K_TILE; ++j) {
             int t = i * K_TILE + j;
-            a_tile[t] = clamp01f(CAT(C, tile_index(a_base, i, j, n), agent, pop));
-            b_tile[t] = clamp01f(CAT(C, tile_index(b_base, i, j, n), agent, pop));
-            c_tile[t] = clamp01f(CAT(C, tile_index(c_base, i, j, n), agent, pop));
+            a_tile[t] = clamp01f(load_cell(
+                C, agent, pop, tile_index(a_base, i, j, n), S));
+            b_tile[t] = clamp01f(load_cell(
+                C, agent, pop, tile_index(b_base, i, j, n), S));
+            c_tile[t] = clamp01f(load_cell(
+                C, agent, pop, tile_index(c_base, i, j, n), S));
         }
     }
     const float inv_k = 1.0f / (float)K_TILE;
@@ -260,7 +401,9 @@ __device__ int exec_block_mac(float* C, int agent, int pop, int n,
                      * (2.0f * b_tile[p * K_TILE + j] - 1.0f);
             }
             int idx = tile_index(c_base, i, j, n);
-            CAT(C, idx, agent, pop) = clamp01f(c_tile[i * K_TILE + j] + dot * inv_k);
+            store_cell(
+                C, agent, pop, idx,
+                clamp01f(c_tile[i * K_TILE + j] + dot * inv_k), S);
             if (idx == IP_IDX) wrote_ip = 1;
         }
     }
@@ -269,23 +412,36 @@ __device__ int exec_block_mac(float* C, int agent, int pop, int n,
 
 // Hard-IP shadow: only re-decode soft IP when a write targets IP_IDX.
 // `ops` is a budget-unit share. BLOCK_MAC cost is geometry-weighted (gemm.rs).
-// If unaffordable: stop without write / without advancing IP.
-__device__ int run_ops(float* C, int agent, int pop, int n, int ops, int* ops_left) {
+// A word priced above the whole offer is stalled over (charged 1 unit, IP
+// advanced, nothing written); one affordable at a full offer but not out of
+// the remainder stops the loop with the IP unchanged for a retry next step.
+// Must match Machine::run_ops in src/chem/machine.rs exactly.
+__device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
+                       int* ops_left, SensorPatch* S) {
     if (n < 4 || ops <= 0 || *ops_left <= 0) return 0;
     int spent = 0;
-    int hard_ip = decode_ip(CAT(C, IP_IDX, agent, pop), n);
+    int hard_ip = decode_ip(load_cell(C, agent, pop, IP_IDX, S), n);
     while (spent < ops && *ops_left > 0) {
         int ip = hard_ip;
-        float op_cell = CAT(C, ip, agent, pop);
-        float d_cell  = CAT(C, (ip + 1) % n, agent, pop);
-        float a_cell  = CAT(C, (ip + 2) % n, agent, pop);
-        float b_cell  = CAT(C, (ip + 3) % n, agent, pop);
+        float op_cell = load_cell(C, agent, pop, ip, S);
+        float d_cell  = load_cell(C, agent, pop, (ip + 1) % n, S);
+        float a_cell  = load_cell(C, agent, pop, (ip + 2) % n, S);
+        float b_cell  = load_cell(C, agent, pop, (ip + 3) % n, S);
         // All three operands decode against the same instruction `ip`, so
         // aliasing by equal cell value resolves to one address and one liveness.
         int opcode = decode_opcode(op_cell);
         int d = decode_addr(d_cell, ip, n);
         int a = decode_addr(a_cell, ip, n);
         int b = decode_addr(b_cell, ip, n);
+        int index = (b >= 0)
+            ? decode_index(load_cell(C, agent, pop, b, S))
+            : 0;
+        int indexed_target = -1;
+        int indexed_base = opcode == OP_INDEXED_LOAD ? a
+                         : opcode == OP_INDEXED_STORE ? d
+                         : -1;
+        if (indexed_base >= 0 && index <= n - 1 - indexed_base)
+            indexed_target = indexed_base + index;
         int mac_ok = (d >= 0 && a >= 0 && b >= 0);
         // A tile op with any base dangling computes nothing but is still
         // charged the optimal 64 — cost is a property of the instruction, not
@@ -299,18 +455,81 @@ __device__ int run_ops(float* C, int agent, int pop, int n, int ops, int* ops_le
             cost = mac_ok ? block_mac_cost(n, a, b, d)
                           : ((K_TILE * K_TILE * K_TILE + GEMM_EFFICIENCY - 1) / GEMM_EFFICIENCY);
         }
+        if (cost > ops) {
+            // Priced above the whole offer, so no future step of this life
+            // could afford it either — stall over it at a price of one unit.
+            // The word was decoded to price it, and the stall it causes is
+            // behaviour a receiver has to reproduce: opcode and addresses are
+            // parameters. The value operands were never read. (machine.rs)
+            note_read(M, agent, pop, ip % n, ROLE_OPCODE);
+            for (int k = 1; k < 4; ++k)
+                note_read(M, agent, pop, (ip + k) % n, ROLE_ADDRESS);
+            hard_ip = (ip + 4) % n;
+            store_cell(C, agent, pop, IP_IDX, encode_ip(hard_ip), S);
+            spent += 1;
+            *ops_left -= 1;
+            continue;
+        }
         if (cost > *ops_left || cost > ops - spent) {
             break;
         }
 
-        float ca = (a >= 0) ? CAT(C, a, agent, pop) : NULL_READ;
-        float cb = (b >= 0) ? CAT(C, b, agent, pop) : NULL_READ;
+        // The instruction word is read the moment it executes: opcode plus
+        // three operand cells, whether or not they resolve. Charged after the
+        // affordability break, so a word that never runs is not a parameter.
+        note_read(M, agent, pop, ip % n, ROLE_OPCODE);
+        for (int k = 1; k < 4; ++k)
+            note_read(M, agent, pop, (ip + k) % n, ROLE_ADDRESS);
+        // Charge the operands the opcode actually *consumes* — JMP/HALT use
+        // `a` as a branch target and never look at the value there, and NOP
+        // uses neither. Mirrors the match in Machine::run_ops.
+        switch (opcode) {
+            case OP_COPY:
+                if (a >= 0) note_read(M, agent, pop, a, ROLE_VALUE);
+                break;
+            case OP_NAND: case OP_AVG: case OP_MUL: case OP_SATADD: case OP_LUT:
+                if (a >= 0) note_read(M, agent, pop, a, ROLE_VALUE);
+                if (b >= 0) note_read(M, agent, pop, b, ROLE_VALUE);
+                break;
+            // These blend into dest, so it is a read as well.
+            case OP_LERP: case OP_NLERP:
+                if (a >= 0) note_read(M, agent, pop, a, ROLE_VALUE);
+                if (b >= 0) note_read(M, agent, pop, b, ROLE_VALUE);
+                if (d >= 0) note_read(M, agent, pop, d, ROLE_VALUE);
+                break;
+            case OP_INDEXED_LOAD:
+                if (b >= 0) note_read(M, agent, pop, b, ROLE_INDEX);
+                if (indexed_target >= 0)
+                    note_read(M, agent, pop, indexed_target, ROLE_VALUE);
+                break;
+            case OP_INDEXED_STORE:
+                if (a >= 0) note_read(M, agent, pop, a, ROLE_VALUE);
+                if (b >= 0) note_read(M, agent, pop, b, ROLE_INDEX);
+                break;
+            case OP_BLOCK_MAC:
+                // Whole tiles, through tile_index exactly as read_tile wraps.
+                if (mac_ok) {
+                    for (int ti = 0; ti < K_TILE; ++ti)
+                        for (int tj = 0; tj < K_TILE; ++tj) {
+                            note_read(M, agent, pop, tile_index(a, ti, tj, n), ROLE_VALUE);
+                            note_read(M, agent, pop, tile_index(b, ti, tj, n), ROLE_VALUE);
+                            note_read(M, agent, pop, tile_index(d, ti, tj, n), ROLE_VALUE);
+                        }
+                }
+                break;
+            default:
+                // NOP, JMP, HALT, reserved: no magnitude consumed.
+                break;
+        }
+
+        float ca = (a >= 0) ? load_cell(C, agent, pop, a, S) : NULL_READ;
+        float cb = (b >= 0) ? load_cell(C, agent, pop, b, S) : NULL_READ;
 
         if (opcode == OP_JMP || opcode == OP_HALT) {
             // JMP/HALT read only src_a, so dest/src_b are never liveness fuses
             // for them; a dangling target falls through to the next word.
             hard_ip = (a >= 0) ? a : (ip + 4) % n;
-            CAT(C, IP_IDX, agent, pop) = encode_ip(hard_ip);
+            store_cell(C, agent, pop, IP_IDX, encode_ip(hard_ip), S);
             spent += cost;
             *ops_left -= cost;
             // HALT is JMP + end-of-step: the organism picks where its share
@@ -323,7 +542,7 @@ __device__ int run_ops(float* C, int agent, int pop, int n, int ops, int* ops_le
         // A dangling destination drops the write; the instruction still runs
         // and is still charged. See NULL_READ in chem/isa.rs for why this is
         // not a skip.
-        #define STORE(v) do { if (d >= 0) { CAT(C, d, agent, pop) = (v); wrote_ip = (d == IP_IDX); } } while (0)
+        #define STORE(v) do { if (d >= 0) { store_cell(C, agent, pop, d, (v), S); note_write(M, agent, pop, d); wrote_ip = (d == IP_IDX); } } while (0)
         switch (opcode) {
             case OP_NOP: break;
             case OP_COPY:
@@ -346,21 +565,40 @@ __device__ int run_ops(float* C, int agent, int pop, int n, int ops, int* ops_le
                 break;
             case OP_NLERP: {
                 // dest += ((1 − src_a) − dest)·src_b. See Opcode::NLerp.
-                float cd = (d >= 0) ? CAT(C, d, agent, pop) : NULL_READ;
+                float cd = (d >= 0) ? load_cell(C, agent, pop, d, S) : NULL_READ;
                 STORE(clamp01f(cd + ((1.0f - ca) - cd) * cb));
                 break;
             }
             case OP_LERP: {
                 // dest += (src_a − dest)·src_b. See Opcode::Lerp in chem/isa.rs.
-                float cd = (d >= 0) ? CAT(C, d, agent, pop) : NULL_READ;
+                float cd = (d >= 0) ? load_cell(C, agent, pop, d, S) : NULL_READ;
                 STORE(clamp01f(cd + (ca - cd) * cb));
                 break;
             }
+            case OP_INDEXED_LOAD: {
+                float value = indexed_target >= 0
+                    ? load_cell(C, agent, pop, indexed_target, S)
+                    : NULL_READ;
+                STORE(value);
+                break;
+            }
+            case OP_INDEXED_STORE:
+                if (indexed_target >= 0) {
+                    store_cell(C, agent, pop, indexed_target, ca, S);
+                    note_write(M, agent, pop, indexed_target);
+                    wrote_ip = indexed_target == IP_IDX;
+                }
+                break;
             case OP_BLOCK_MAC:
-                if (mac_ok) wrote_ip = exec_block_mac(C, agent, pop, n, d, a, b);
+                if (mac_ok) {
+                    wrote_ip = exec_block_mac(C, agent, pop, n, d, a, b, S);
+                    for (int ti = 0; ti < K_TILE; ++ti)
+                        for (int tj = 0; tj < K_TILE; ++tj)
+                            note_write(M, agent, pop, tile_index(d, ti, tj, n));
+                }
                 break;
             default:
-                // Reserved 8, 11..14: NOP
+                // Reserved bins 8 and 14: NOP.
                 break;
         }
         #undef STORE
@@ -369,114 +607,104 @@ __device__ int run_ops(float* C, int agent, int pop, int n, int ops, int* ops_le
             // instruction (dangling -> fall through), then canonicalised.
             // Mirrors Machine::run_ops; decode_ip here would make computed
             // jumps fraction-of-L and break growth invariance.
-            int t = decode_addr(CAT(C, IP_IDX, agent, pop), ip, n);
+            int t = decode_addr(load_cell(C, agent, pop, IP_IDX, S), ip, n);
             hard_ip = (t >= 0) ? t : ((ip + 4) % n);
         } else {
             hard_ip = (ip + 4) % n;
         }
-        CAT(C, IP_IDX, agent, pop) = encode_ip(hard_ip);
+        store_cell(C, agent, pop, IP_IDX, encode_ip(hard_ip), S);
         spent += cost;
         *ops_left -= cost;
     }
     return spent;
 }
 
-/// The `s_bits` stream bits immediately before `pos`, most recent last.
-///
-/// Bits off the front of the window stay at the blank-tape neutral 0.5, which no
-/// real bit can take, so "no history" is distinguishable from "a zero bit". Same
-/// for the unused tail of the patch. Mirrors `Machine::inject_sensor_bits`.
-__device__ void inject_sensor_bits(
-    float* C, int agent, int pop, int n,
-    const uint8_t* bits, int n_bits,
-    int pos, int s_bits
-) {
-    if (n < MOTOR_BASE) return;
-    if (s_bits < 1) s_bits = 1;
-    if (s_bits > SENSOR_BITS_MAX) s_bits = SENSOR_BITS_MAX;
-    for (int i = 0; i < SENSOR_CELLS; ++i)
-        CAT(C, SENSOR_BASE + i, agent, pop) = 0.5f;
-    for (int slot = 0; slot < s_bits; ++slot) {
-        int i = pos - s_bits + slot;
-        if (i < 0 || i >= n_bits) continue;
-        CAT(C, SENSOR_BASE + slot, agent, pop) = (bits[i] != 0) ? 1.0f : 0.0f;
-    }
-}
-
 /// genomes / c_workspace: cell-major [n_max * pop]
 /// lengths: [pop]
+/// result_out: seven cell-major f64 planes (bpb, ops, granted, scored bits,
+/// description bits, steps, motor sketch)
 extern "C" __global__
 void eval_agents(
     const float* __restrict__ genomes,
     const uint32_t* __restrict__ lengths,
     float* __restrict__ c_workspace,
+    uint8_t* __restrict__ meta,
     const uint8_t* __restrict__ bits,
-    double* __restrict__ nll_out,
-    double* __restrict__ bpb_out,
-    uint32_t* __restrict__ ops_out,
-    uint32_t* __restrict__ granted_out,
-    uint32_t* __restrict__ nbits_out,
-    // Per-lexicase-case NLL, case-major [n_cases * pop]. `n_cases == 0` disables.
-    double* __restrict__ case_out,
-    int n_cases,
-    // 0 = contiguous chunks, 1 = bit lanes (p % n_cases). Must match
-    // fitness::score::CasePartition.
-    int case_mode,
+    double* __restrict__ result_out,
+    double* __restrict__ causal_ref,
+    double* __restrict__ causal_l1_out,
     int pop,
     int n_max,
     int n_bits,
     int B,
     int hard_budget,
+    int ablate_cross_byte_history,
+    int causal_mode,
     double eps
 ) {
     int agent = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (agent >= pop) return;
-
-    // Cases with no scored bits must read as zero, not as whatever the buffer
-    // held last generation; the host uses n_scored_bits, not this value, to
-    // tell which those are.
-    //
-    // Accumulated per thread and written once. The lane partition is not
-    // monotone in position, so there is no running-scalar form that covers both
-    // modes; one indexed array keeps the two backends provably identical (same
-    // additions, same order) at the price of MAX_CASES doubles of local memory.
-    double case_nll[MAX_CASES];
-    for (int c = 0; c < n_cases; ++c) case_nll[c] = 0.0;
 
     int L = (int)lengths[agent];
     if (L < BULK_START) L = BULK_START;
     if (L > n_max) L = n_max;
 
     if (n_bits < 1) {
-        for (int c = 0; c < n_cases; ++c) case_out[(size_t)c * pop + agent] = 0.0;
-        if (nll_out) nll_out[agent] = INFINITY;
-        if (bpb_out) bpb_out[agent] = INFINITY;
-        ops_out[agent] = 0;
-        if (granted_out) granted_out[agent] = 0;
-        if (nbits_out) nbits_out[agent] = 0;
+        result_out[agent] = INFINITY;
+        for (int plane = 1; plane < 7; ++plane)
+            result_out[(size_t)plane * (size_t)pop + (size_t)agent] = 0.0;
+        if (causal_l1_out && causal_mode == 2) causal_l1_out[agent] = 0.0;
         return;
     }
 
     // Copy only true length — pad cells are never read (ops use n=L).
-    for (int i = 0; i < L; ++i)
+    // The trace meta persists across launches, so it is re-zeroed per life.
+    for (int i = 0; i < L; ++i) {
         CAT(c_workspace, i, agent, pop) = CAT(genomes, i, agent, pop);
+        // The eager harness overwrites every sensor slot before the first
+        // possible program read. Mark that once per life; the written bit is
+        // persistent trace state, while sensor values themselves are virtual.
+        CAT(meta, i, agent, pop) =
+            (i >= SENSOR_BASE && i < SENSOR_BASE + SENSOR_CELLS)
+                ? (uint8_t)META_WRITTEN
+                : (uint8_t)0;
+    }
 
     int ops_left = hard_budget;
     int ops_done = 0;
     double nll = 0.0;
+    double sketch = 0.0;
+    double causal_l1 = 0.0;
     int n_scored_bits = 0;
 
     int share = ops_per_step(B, hard_budget, n_bits);
     int n_steps = 0;
     int pos = 0;
     while (pos < n_bits) {
+        // The harness decodes these before the program runs, so an organism
+        // that never writes them must ship them. Mirrors note_harness_reads.
+        note_read(meta, agent, pop, IP_IDX, ROLE_IP);
+        note_read(meta, agent, pop, K_IN_IDX, ROLE_PORT_WIDTH);
+        note_read(meta, agent, pop, K_OUT_IDX, ROLE_PORT_WIDTH);
         int s_bits = decode_width(CAT(c_workspace, K_IN_IDX, agent, pop), SENSOR_BITS_MAX);
         int m_bits = decode_width(CAT(c_workspace, K_OUT_IDX, agent, pop), MOTOR_BITS_MAX);
         int remaining = n_bits - pos;
 
-        inject_sensor_bits(c_workspace, agent, pop, L, bits, n_bits, pos, s_bits);
+        SensorPatch sensors;
+        sensors.bits = bits;
+        sensors.n_bits = n_bits;
+        sensors.pos = pos;
+        sensors.s_bits = s_bits;
+        sensors.ablate_cross_byte_history = ablate_cross_byte_history;
+        sensors.dirty0 = 0;
+        sensors.dirty1 = 0;
+        sensors.dirty2 = 0;
+        sensors.dirty3 = 0;
+        sensors.dirty4 = 0;
+        sensors.dirty5 = 0;
         int this_step = share < ops_left ? share : ops_left;
-        ops_done += run_ops(c_workspace, agent, pop, L, this_step, &ops_left);
+        ops_done += run_ops(
+            c_workspace, meta, agent, pop, L, this_step, &ops_left, &sensors);
 
         int take = m_bits < remaining ? m_bits : remaining;
         if (take <= 0) break;
@@ -485,26 +713,72 @@ void eval_agents(
             double p = (double)clamp01f(CAT(c_workspace, MOTOR_BASE + j, agent, pop));
             if (p < eps) p = eps;
             if (p > 1.0 - eps) p = 1.0 - eps;
-            double b = binary_nll_bits(bits[pos + j], p);
-            nll += b;
-            if (n_cases > 0) case_nll[case_of_bit(pos + j, n_cases, n_bits, case_mode)] += b;
+            nll += binary_nll_bits(bits[pos + j], p);
+            // Ascending-position accumulation into its own register, exactly
+            // the order eval_genome adds in. Explicit round-to-nearest
+            // intrinsics because nvcc contracts `a += b * c` into an FMA by
+            // default, which rounds once where the Rust side rounds twice —
+            // the parity tests assert this sum **bit-exact**, not merely close.
+            sketch = __dadd_rn(sketch, __dmul_rn(sketch_weight((uint32_t)(pos + j)), p));
+            size_t causal_i = (size_t)(pos + j) * (size_t)pop + (size_t)agent;
+            if (causal_mode == 1) {
+                causal_ref[causal_i] = p;
+            } else if (causal_mode == 2) {
+                causal_l1 += fabs(p - (double)causal_ref[causal_i]);
+            }
             n_scored_bits += 1;
         }
+        // `take`, not `m_bits`: motor cells past a truncated final emission
+        // are never read by the likelihood. Mirrors note_motor_emission.
+        for (int j = 0; j < take; ++j)
+            note_read(meta, agent, pop, MOTOR_BASE + j, ROLE_VALUE);
         n_steps += 1;
         pos += take;
     }
-    for (int c = 0; c < n_cases; ++c) case_out[(size_t)c * pop + agent] = case_nll[c];
 
+    // Model half of the two-part code: every cell read before it was written
+    // pays a one-bit blank/nonblank flag. Exact inherited 0.5 needs no payload;
+    // a nonblank cell additionally pays for the joint partition of every role
+    // it was read in: log2(sum(2^role_rate)). Must match CellTrace exactly.
+    // NUM_OPCODES and ADDR_UNITS are powers of two, so those log2s are exact
+    // and cannot split parity; the rest agree to libm rounding, which the
+    // parity tests bound.
+    double r_opcode = log2((double)NUM_OPCODES);
+    double r_address = log2((double)ADDR_UNITS);
+    double r_ip = log2((double)(L < 2 ? 2 : L));
+    double r_port = log2((double)MOTOR_BITS_MAX);
+    double r_value = 0.5 * log2((double)(n_steps < 2 ? 2 : n_steps));
+    double r_index = log2((double)ABSOLUTE_N_MAX);
+    double desc = 0.0;
+    for (int i = 0; i < L; ++i) {
+        uint8_t m = CAT(meta, i, agent, pop);
+        if (!(m & META_READ_FIRST)) continue;
+        desc += 1.0;
+        if (CAT(genomes, i, agent, pop) == 0.5f) continue;
+        double intervals = 0.0;
+        if (m & ROLE_OPCODE)     intervals += exp2(r_opcode);
+        if (m & ROLE_ADDRESS)    intervals += exp2(r_address);
+        if (m & ROLE_IP)         intervals += exp2(r_ip);
+        if (m & ROLE_PORT_WIDTH) intervals += exp2(r_port);
+        if (m & ROLE_VALUE)      intervals += exp2(r_value);
+        if (m & ROLE_INDEX)      intervals += exp2(r_index);
+        desc += log2(fmax(intervals, 1.0));
+    }
     // Every stream bit is charged exactly once, so the denominator is exact.
     int n_scored_bytes = n_scored_bits / 8;
-    if (nll_out) nll_out[agent] = nll;
-    if (bpb_out) {
-        if (n_scored_bytes > 0)
-            bpb_out[agent] = nll / (double)n_scored_bytes;
-        else
-            bpb_out[agent] = INFINITY;
+    result_out[agent] = n_scored_bytes > 0
+        ? nll / (double)n_scored_bytes
+        : INFINITY;
+    result_out[(size_t)pop + (size_t)agent] = (double)ops_done;
+    result_out[2ull * (size_t)pop + (size_t)agent] =
+        (double)ops_granted(share, n_steps, hard_budget);
+    result_out[3ull * (size_t)pop + (size_t)agent] = (double)n_scored_bits;
+    result_out[4ull * (size_t)pop + (size_t)agent] = desc;
+    result_out[5ull * (size_t)pop + (size_t)agent] = (double)n_steps;
+    result_out[6ull * (size_t)pop + (size_t)agent] = sketch;
+    if (causal_l1_out && causal_mode == 2) {
+        causal_l1_out[agent] = n_scored_bits > 0
+            ? causal_l1 / (double)n_scored_bits
+            : 0.0;
     }
-    ops_out[agent] = (uint32_t)ops_done;
-    if (granted_out) granted_out[agent] = ops_granted(share, n_steps, hard_budget);
-    if (nbits_out) nbits_out[agent] = (uint32_t)n_scored_bits;
 }

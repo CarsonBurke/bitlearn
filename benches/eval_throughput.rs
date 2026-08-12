@@ -4,8 +4,11 @@ use std::time::Instant;
 
 use bitlearn::config::{Config, Device};
 use bitlearn::data::{BitSlice, ByteStream};
-use bitlearn::eval::{evaluate_pop, evaluate_pop_cpu};
-use bitlearn::genome::init_population;
+use bitlearn::eval::{evaluate_pop, evaluate_pop_cpu, evaluate_pop_cross_byte_l1};
+use bitlearn::genome::{
+    cross_byte_chain_scaffold, init_population, init_population_with_chain_shares,
+    CROSS_BYTE_CHAIN_MIN_LEN,
+};
 use bitlearn::rng::stream_rng;
 
 fn cfg(pop: usize, n: usize, n_max: usize, hard: usize, device: Device) -> Config {
@@ -19,6 +22,7 @@ fn cfg(pop: usize, n: usize, n_max: usize, hard: usize, device: Device) -> Confi
         device,
         parallel: true,
         analytics_every: 0,
+        chain_low5_seed_share: 0.0,
         ..Config::default()
     }
 }
@@ -90,7 +94,7 @@ fn main() {
         (16384, 1024, 16384, "full_n16384_pad"),
     ] {
         let mut rng = stream_rng(1, 0);
-        let genomes = init_population(&mut rng, pop, n, 0.5, 6);
+        let genomes = init_population(&mut rng, pop, n, 0.5, 0.0, 6);
         let c = cfg(pop, n, n_max, hard, Device::Cuda);
         c.validate().unwrap();
         match evaluate_pop(&genomes, &sl, &c) {
@@ -101,7 +105,7 @@ fn main() {
 
     // CPU single-agent val-like: one genome, 4M ops, longer stream
     let mut rng = stream_rng(2, 0);
-    let g = init_population(&mut rng, 1, 1024, 1.0, 6);
+    let g = init_population(&mut rng, 1, 1024, 1.0, 0.0, 6);
     // extend stream for val length
     let long = ByteStream::from_str(&"abcdefghij".repeat(2000));
     let long_whole = long.slice(0, long.n_cp());
@@ -129,7 +133,7 @@ fn main() {
     println!("\n--- emission width sweep (pop=16384, L=1024, n_max=8192) ---");
     for &m in &[1usize, 2, 4, 8, 16, 168] {
         let mut rng = stream_rng(4, 0);
-        let mut genomes = init_population(&mut rng, 16384, 1024, 0.5, 6);
+        let mut genomes = init_population(&mut rng, 16384, 1024, 0.5, 0.0, 6);
         for g in genomes.iter_mut() {
             g[bitlearn::config::K_OUT_IDX] =
                 bitlearn::config::encode_width(m, bitlearn::config::MOTOR_BITS_MAX);
@@ -147,9 +151,10 @@ fn main() {
         // before any timing here is read as an ops story. On this random
         // population it reads 0.0 at every width — the m=8/16 excess below is
         // *not* BlockMac.
+        let share = bitlearn::chem::ops_per_step(c.ops_per_step, c.hard_ops_budget, sl.n_bits());
         let (mut fires, mut ops) = (0u64, 0u64);
         for g in genomes.iter().take(256) {
-            let p = bitlearn::chem::profile_dynamic(g, &sl);
+            let p = bitlearn::chem::profile_dynamic(g, &sl, share);
             fires += p.block_mac_optimal_fires + p.block_mac_suboptimal_fires;
             ops += p.dynamic_cost.iter().sum::<u64>();
         }
@@ -166,7 +171,7 @@ fn main() {
 
     // Longer genomes (mean L growth later in run)
     let mut rng = stream_rng(3, 0);
-    let mut long_g = init_population(&mut rng, 4096, 2048, 0.3, 4);
+    let mut long_g = init_population(&mut rng, 4096, 2048, 0.3, 0.0, 4);
     // pad some to larger L
     for (i, g) in long_g.iter_mut().enumerate() {
         if i % 3 == 0 {
@@ -177,5 +182,37 @@ fn main() {
     match evaluate_pop(&long_g, &sl, &c) {
         Ok(_) => time_cuda("mid_4k_Lmix_2k-4k", &long_g, &sl, &c, 2),
         Err(e) => println!("long genomes: {e}"),
+    }
+
+    println!("\n--- constructed cross-byte and ragged-cohort paths ---");
+    let low5 = (0..1024)
+        .map(|_| cross_byte_chain_scaffold(CROSS_BYTE_CHAIN_MIN_LEN, 0.12))
+        .collect::<Vec<_>>();
+    let low5_cfg = cfg(1024, 1024, 16_384, hard, Device::Cuda);
+    match evaluate_pop(&low5, &sl, &low5_cfg) {
+        Ok(_) => time_cuda("low5_pure_1k", &low5, &sl, &low5_cfg, 2),
+        Err(e) => println!("low5 pure: {e}"),
+    }
+
+    let mut rng = stream_rng(5, 0);
+    let ragged = init_population_with_chain_shares(&mut rng, 4096, 1024, 0.5, 0.5, 0.0, 0.05, 6);
+    let ragged_cfg = cfg(4096, 1024, 16_384, hard, Device::Cuda);
+    match evaluate_pop(&ragged, &sl, &ragged_cfg) {
+        Ok(_) => time_cuda("shipping_ragged_4k", &ragged, &sl, &ragged_cfg, 2),
+        Err(e) => println!("shipping ragged: {e}"),
+    }
+
+    let causal_stream = sl.sub(0, 1024);
+    let causal_pop = &low5[..512];
+    let t0 = Instant::now();
+    match evaluate_pop_cross_byte_l1(causal_pop, &causal_stream, &low5_cfg) {
+        Ok(l1) => println!(
+            "causal_pair_low5: pop={} bytes={} time={:.1} ms mean_l1={:.6}",
+            causal_pop.len(),
+            causal_stream.n_bytes(),
+            t0.elapsed().as_secs_f64() * 1000.0,
+            l1.iter().sum::<f64>() / l1.len() as f64,
+        ),
+        Err(e) => println!("causal pair: {e}"),
     }
 }

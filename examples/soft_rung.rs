@@ -1,7 +1,7 @@
 //! `Lerp` is the soft first rung — so why is the barrier still there?
 //!
-//! `prediction_barrier` measured the *hard* step (`Copy sensor → motor`) at
-//! +9.7 bpb against a ~0.11 bpb prize. But bin 9 is `Lerp dest, src_a, src_b`:
+//! `prediction_barrier` measures the *hard* step (`Copy sensor → motor`), which
+//! costs whole bits. But bin 9 is `Lerp dest, src_a, src_b`:
 //! `dest += (src_a − dest)·src_b`, a blend at strength `src_b`. With
 //! `dest = motor[b]`, `src_a = sensor[b]` and a small rate it is exactly the
 //! gentle context-dependence the ladder needs, and with the right rate it
@@ -13,49 +13,12 @@
 //!
 //! Run: `cargo run --release --example soft_rung`
 
-use bitlearn::chem::isa::{encode_addr_at, encode_opcode, Opcode, INSN_STRIDE};
-use bitlearn::config::{Config, BULK_START, CP_BITS, MOTOR_BASE, SENSOR_BASE};
-use bitlearn::data::{CpSlice, CpStream};
+use bitlearn::chem::isa::{encode_addr_at, encode_opcode, Opcode, ADDR_ABS_WINDOW, INSN_STRIDE};
+use bitlearn::config::{Config, BULK_START, MOTOR_BASE, SENSOR_BASE};
+use bitlearn::data::ByteStream;
 use bitlearn::fitness::score_genome_bpb;
+use bitlearn::genome::reference::{Lag1Fit, LANES};
 use bitlearn::genome::seeds::{blank_genome, predict_entry};
-
-/// Lag-1 conditionals P(bit_b = 1 | previous codepoint's bit b), Laplace.
-fn conditionals(w: &CpSlice<'_>) -> [[f64; 2]; CP_BITS] {
-    let mut cnt = [[[0.0f64; 2]; 2]; CP_BITS];
-    for i in 1..w.n_cp {
-        let (prev, cur) = (w.cp_bits(i - 1), w.cp_bits(i));
-        for b in 0..CP_BITS {
-            cnt[b][prev[b] as usize][cur[b] as usize] += 1.0;
-        }
-    }
-    let mut q = [[0.5f64; 2]; CP_BITS];
-    for b in 0..CP_BITS {
-        for prev in 0..2 {
-            let (n0, n1) = (cnt[b][prev][0], cnt[b][prev][1]);
-            q[b][prev] = (n1 + 1.0) / (n0 + n1 + 2.0);
-        }
-    }
-    q
-}
-
-fn marginals(w: &CpSlice<'_>) -> [f64; CP_BITS] {
-    let mut p = [0.5f64; CP_BITS];
-    for b in 0..CP_BITS {
-        let ones: f64 = (0..w.n_cp).map(|i| w.cp_bits(i)[b] as f64).sum();
-        p[b] = (ones + 1.0) / (w.n_cp as f64 + 2.0);
-    }
-    p
-}
-
-/// Which lanes actually vary — the only ones worth wiring up.
-fn live_lanes(w: &CpSlice<'_>) -> Vec<usize> {
-    (0..CP_BITS)
-        .filter(|&b| {
-            let ones: f64 = (0..w.n_cp).map(|i| w.cp_bits(i)[b] as f64).sum();
-            ones > 0.0 && ones < w.n_cp as f64
-        })
-        .collect()
-}
 
 /// Organism: motor cells at `m`, one `Lerp motor[b], sensor[b], rate_cell[b]`
 /// per live lane, then `Halt` back to entry so the body reruns every step.
@@ -66,10 +29,11 @@ fn live_lanes(w: &CpSlice<'_>) -> Vec<usize> {
 /// **`Lerp` only, so this file is about the correlated lanes.** A caller passing
 /// a negative rate writes a cell outside `[0,1]`; the machine does not clamp on
 /// load so it evaluates, but birth does, so no evolved organism could hold it.
-/// The anti-correlated lanes — 5 of 16 on this corpus — need `NLerp`, and the
-/// in-spec construction for both signs is `genome::reference::lag1_lerp`. This
-/// example's question is what rate a *newly arisen* `Lerp` is born at, which is
-/// unchanged by that; its per-lane totals are not a ceiling.
+/// The anti-correlated lanes need `NLerp`, and the in-spec construction for both
+/// signs is `genome::reference::lag1_lerp`. This example's question is what rate
+/// a *newly arisen* `Lerp` is born at, which is unchanged by that; its per-lane
+/// totals are not a ceiling. Lanes whose wanted rate clamps to 0 below are the
+/// anti-correlated ones, showing up as no-ops rather than as wins.
 ///
 /// The rate/store cells are also placed at the tape's tail, which is only
 /// addressable while the tail falls inside `ADDR_ABS_WINDOW` — fine at the
@@ -77,7 +41,7 @@ fn live_lanes(w: &CpSlice<'_>) -> Vec<usize> {
 /// state absolutely instead. Do not lift this layout into new code.
 fn lerp_organism(
     n: usize,
-    m: &[f64; CP_BITS],
+    m: &[f64; LANES],
     lanes: &[usize],
     rate: &dyn Fn(usize) -> Option<f64>,
 ) -> Vec<f32> {
@@ -88,13 +52,21 @@ fn lerp_organism(
 /// turns the EMA into a true one-shot conditional emitter.
 fn lerp_organism_inner(
     n: usize,
-    m: &[f64; CP_BITS],
+    m: &[f64; LANES],
     lanes: &[usize],
     rate: &dyn Fn(usize) -> Option<f64>,
     reset: bool,
 ) -> Vec<f32> {
+    // The tail layout below is only addressable while the tail is still inside
+    // the absolute window. Every call site here passes `n_init = 1024`; say so
+    // rather than letting `encode_addr_at` panic on an unencodable offset.
+    assert!(
+        n <= ADDR_ABS_WINDOW,
+        "soft_rung's tail-placed state needs n <= {ADDR_ABS_WINDOW}, got {n}; \
+         use genome::reference for a layout that scales"
+    );
     let mut g = blank_genome(n);
-    for b in 0..CP_BITS {
+    for b in 0..LANES {
         g[MOTOR_BASE + b] = m[b] as f32;
     }
     let entry = predict_entry(n);
@@ -134,11 +106,12 @@ fn main() -> anyhow::Result<()> {
     let corpus = bitlearn::data::load_corpus(std::path::Path::new(
         "../parameter-golf/data/tokenizer_corpus",
     ))?;
-    let stream: &CpStream = &corpus.stream;
+    let stream: &ByteStream = &corpus.stream;
     let w = stream.slice_bytes_in_range(0, stream.n_cp(), 4096);
-    let p = marginals(&w);
-    let q = conditionals(&w);
-    let lanes = live_lanes(&w);
+    // The same fit `genome::reference` builds its organisms from, so the rungs
+    // here and the ladder in `selection_snr` are talking about the same lanes.
+    let fit = Lag1Fit::from_window(&w);
+    let (p, q, lanes) = (fit.marginals, fit.conditionals, fit.live.clone());
     let sc = |g: &[f32]| score_genome_bpb(g, &w, 0, cfg.eps, cfg.hard_ops_budget);
 
     let base = sc(&lerp_organism(cfg.n_init, &p, &[], &|_| None));
@@ -160,7 +133,7 @@ fn main() -> anyhow::Result<()> {
     ));
     println!("\nCopy+Lerp per lane (true conditional emitter), rate + base solved to the oracle");
     println!(
-        "  bpb = {ideal:.4}   Δ = {:+.4}   (lag-1 oracle is 5.7455)",
+        "  bpb = {ideal:.4}   Δ = {:+.4}   (the marginal line is byte_pos_marginal)",
         ideal - base
     );
     let ema_ideal = sc(&lerp_organism(cfg.n_init, &m_opt, &lanes, &|b| {

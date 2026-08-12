@@ -13,6 +13,10 @@
 //! window 1 — the same two disjoint windows the `context_dependence` probe uses
 //! — so nothing here is an in-sample oracle.
 //!
+//! Every model here emits a whole **byte** per step, conditioned on whole
+//! previous bytes. Shortening the emission is a different and larger lever —
+//! see `examples/representation_tax.rs` — and none of these rows can see it.
+//!
 //! Ladder, cheapest first:
 //!   * marginal            — the free static prior (what the population found)
 //!   * best single prev bit — one sensor lane → one motor lane; the cheapest
@@ -22,17 +26,27 @@
 //!     fitting of a log-loss objective is a mismatched criterion and the fit
 //!     overfits badly above `k_in = 1`, so this row lower-bounds what the shape
 //!     could do, it does not bound it from above.
-//!   * order-1 lookup      — P(cp | prev cp) with backoff. Nonlinear ceiling at
+//!   * order-1 lookup      — P(byte | prev byte) with backoff. Nonlinear ceiling at
 //!     `k_in = 1`; not directly expressible, but bounds the prize.
 //!
 //! Run: `cargo run --release --example context_landscape`
 
-use bitlearn::config::{CP_BITS, DEFAULT_EPS};
-use bitlearn::data::{CpSlice, CpStream};
+use bitlearn::config::DEFAULT_EPS;
+use bitlearn::data::{BitSlice, ByteStream};
+use bitlearn::genome::reference::LANES;
 use std::collections::HashMap;
 
-/// Rows of a fit/score split: `x` is the flattened previous-`k_in` codepoint
-/// bits (context), `y` the current codepoint's bits (target).
+/// The `LANES` bits of byte `t`, MSB-first — the symbol every model here codes.
+fn sym_bits(w: &BitSlice<'_>, t: usize) -> [u8; LANES] {
+    let mut out = [0u8; LANES];
+    for (j, o) in out.iter_mut().enumerate() {
+        *o = w.bit(t * LANES + j);
+    }
+    out
+}
+
+/// Rows of a fit/score split: `x` is the flattened previous-`k_in` bytes'
+/// bits (context), `y` the current byte's bits (target).
 struct Rows {
     x: Vec<f64>,
     y: Vec<u8>,
@@ -41,20 +55,20 @@ struct Rows {
     n_bytes: usize,
 }
 
-/// Build design rows from a window, dropping the first `k_in` codepoints (no
-/// context available) so `n_bytes` counts only the codepoints actually scored.
-fn rows(w: &CpSlice<'_>, k_in: usize) -> Rows {
-    let d = k_in * CP_BITS;
-    let n = w.n_cp.saturating_sub(k_in);
+/// Build design rows from a window, dropping the first `k_in` bytes (no
+/// context available) so `n_bytes` counts only the bytes actually scored.
+fn rows(w: &BitSlice<'_>, k_in: usize) -> Rows {
+    let d = k_in * LANES;
+    let n = w.n_bytes().saturating_sub(k_in);
     let mut x = Vec::with_capacity(n * d);
-    let mut y = Vec::with_capacity(n * CP_BITS);
+    let mut y = Vec::with_capacity(n * LANES);
     let mut n_bytes = 0usize;
-    for t in k_in..w.n_cp {
+    for t in k_in..w.n_bytes() {
         for back in (1..=k_in).rev() {
-            x.extend(w.cp_bits(t - back).iter().map(|&b| f64::from(b)));
+            x.extend(sym_bits(w, t - back).iter().map(|&b| f64::from(b)));
         }
-        y.extend_from_slice(w.cp_bits(t));
-        n_bytes += w.byte_lens[t] as usize;
+        y.extend_from_slice(&sym_bits(w, t));
+        n_bytes += 1;
     }
     Rows {
         x,
@@ -75,10 +89,10 @@ fn nll_bits(p: f64, bit: u8) -> f64 {
 }
 
 /// Laplace-smoothed P(bit=1) per lane, fit on `r`.
-fn marginals(r: &Rows) -> [f64; CP_BITS] {
-    let mut p = [0.5; CP_BITS];
+fn marginals(r: &Rows) -> [f64; LANES] {
+    let mut p = [0.5; LANES];
     for (j, p) in p.iter_mut().enumerate() {
-        let ones: usize = (0..r.n).filter(|&t| r.y[t * CP_BITS + j] != 0).count();
+        let ones: usize = (0..r.n).filter(|&t| r.y[t * LANES + j] != 0).count();
         *p = (ones as f64 + 1.0) / (r.n as f64 + 2.0);
     }
     p
@@ -88,8 +102,8 @@ fn marginals(r: &Rows) -> [f64; CP_BITS] {
 fn score<F: Fn(usize, usize) -> f64>(r: &Rows, f: F) -> f64 {
     let mut bits = 0.0;
     for t in 0..r.n {
-        for j in 0..CP_BITS {
-            bits += nll_bits(f(t, j), r.y[t * CP_BITS + j]);
+        for j in 0..LANES {
+            bits += nll_bits(f(t, j), r.y[t * LANES + j]);
         }
     }
     bits / r.n_bytes as f64
@@ -135,10 +149,10 @@ fn ridge_solve(a: &mut [f64], b: &mut [f64], d: usize, lambda: f64) -> Option<()
 }
 
 /// Ridge least-squares of each target lane on `[context bits, 1]`, fit on `fit`.
-/// Returns weights `[CP_BITS][d+1]`.
+/// Returns weights `[LANES][d+1]`.
 fn fit_affine(fit: &Rows, lambda: f64) -> Vec<Vec<f64>> {
     let d = fit.d + 1; // + intercept
-                       // Gram matrix is shared across all 21 lanes; only the rhs changes.
+                       // Gram matrix is shared across all lanes; only the rhs changes.
     let mut gram = vec![0.0; d * d];
     for t in 0..fit.n {
         let row = &fit.x[t * fit.d..(t + 1) * fit.d];
@@ -153,11 +167,11 @@ fn fit_affine(fit: &Rows, lambda: f64) -> Vec<Vec<f64>> {
             }
         }
     }
-    (0..CP_BITS)
+    (0..LANES)
         .map(|j| {
             let mut b = vec![0.0; d];
             for t in 0..fit.n {
-                let yv = f64::from(fit.y[t * CP_BITS + j]);
+                let yv = f64::from(fit.y[t * LANES + j]);
                 if yv == 0.0 {
                     continue;
                 }
@@ -182,7 +196,7 @@ fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "../parameter-golf/data/tokenizer_corpus".to_string());
     let corpus = bitlearn::data::load_corpus(std::path::Path::new(&path))?;
-    let stream = CpStream::from_utf8_bytes(&corpus.bytes);
+    let stream = ByteStream::from_utf8_bytes(&corpus.bytes);
     // `load_dir` concatenates train.jsonl then val.jsonl and `split_val_bytes`
     // takes the tail, so slicing from 0 measures the very pool `evolve` draws
     // its train windows from. Start at the val boundary: these must be the two
@@ -194,10 +208,8 @@ fn main() -> anyhow::Result<()> {
     let w_fit = windows.next().expect("window 0");
     let w_val = windows.next().expect("window 1");
     println!(
-        "fit window: {} cp / {} B   score window: {} cp / {} B\n",
-        w_fit.n_cp,
+        "fit window: {} B   score window: {} B\n",
         w_fit.n_bytes(),
-        w_val.n_cp,
         w_val.n_bytes()
     );
 
@@ -219,27 +231,27 @@ fn main() -> anyhow::Result<()> {
     );
 
     // --- cheapest possible context read: one sensor lane per motor lane ------
-    // For each target lane pick the previous-codepoint lane with the best
+    // For each target lane pick the previous-byte lane with the best
     // *fit-window* conditional bpb, then score that choice out of sample. This
     // is the whole prize available to "one instruction per lane" programs.
-    let mut best_src = [0usize; CP_BITS];
-    let mut tbl = [[0.5f64; 2]; CP_BITS];
-    let mut per_lane_gain = [0.0f64; CP_BITS];
-    for j in 0..CP_BITS {
+    let mut best_src = [0usize; LANES];
+    let mut tbl = [[0.5f64; 2]; LANES];
+    let mut per_lane_gain = [0.0f64; LANES];
+    for j in 0..LANES {
         let mut best = (f64::INFINITY, 0usize, [0.5f64; 2]);
-        for k in 0..CP_BITS {
+        for k in 0..LANES {
             let mut ones = [1.0f64; 2];
             let mut tot = [2.0f64; 2];
             for t in 0..f1.n {
                 let c = usize::from(f1.x[t * f1.d + k] != 0.0);
                 tot[c] += 1.0;
-                ones[c] += f64::from(f1.y[t * CP_BITS + j]);
+                ones[c] += f64::from(f1.y[t * LANES + j]);
             }
             let p = [ones[0] / tot[0], ones[1] / tot[1]];
             let bits: f64 = (0..f1.n)
                 .map(|t| {
                     let c = usize::from(f1.x[t * f1.d + k] != 0.0);
-                    nll_bits(p[c], f1.y[t * CP_BITS + j])
+                    nll_bits(p[c], f1.y[t * LANES + j])
                 })
                 .sum();
             if bits < best.0 {
@@ -247,7 +259,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         let marg_bits: f64 = (0..f1.n)
-            .map(|t| nll_bits(marg[j], f1.y[t * CP_BITS + j]))
+            .map(|t| nll_bits(marg[j], f1.y[t * LANES + j]))
             .sum();
         per_lane_gain[j] = (marg_bits - best.0) / f1.n_bytes as f64;
         best_src[j] = best.1;
@@ -272,7 +284,7 @@ fn main() -> anyhow::Result<()> {
         let a_fit = score(&f, |t, j| predict_affine(&w, &f, t, j));
         let a_val = score(&v, |t, j| predict_affine(&w, &v, t, j));
         // Mismatched criterion (squared error fit, log loss scored) and only
-        // ~4k rows against d = 21·k_in + 1, so k_in ≥ 2 overfits: this is a
+        // ~4k rows against d = 8·k_in + 1, so k_in ≥ 2 overfits: this is a
         // lower bound on the shape's capacity, not an upper one.
         println!(
             "{:>22}  {a_fit:>10.4}  {a_val:>10.4}  {:>9.4}",
@@ -281,37 +293,33 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    // --- nonlinear ceiling at k_in = 1: full previous-codepoint lookup -------
-    let mut table: HashMap<u32, [f64; CP_BITS]> = HashMap::new();
+    // --- nonlinear ceiling at k_in = 1: full previous-byte lookup -------
+    let mut table: HashMap<u32, [f64; LANES]> = HashMap::new();
     let mut counts: HashMap<u32, f64> = HashMap::new();
-    let cp_of = |w: &CpSlice<'_>, t: usize| {
-        w.cp_bits(t)
-            .iter()
-            .fold(0u32, |acc, &b| (acc << 1) | u32::from(b != 0))
-    };
-    for t in 1..w_fit.n_cp {
+    let cp_of = |w: &BitSlice<'_>, t: usize| u32::from(w.bytes[t]);
+    for t in 1..w_fit.n_bytes() {
         let prev = cp_of(&w_fit, t - 1);
-        let e = table.entry(prev).or_insert([0.0; CP_BITS]);
+        let e = table.entry(prev).or_insert([0.0; LANES]);
         for (j, e) in e.iter_mut().enumerate() {
-            *e += f64::from(w_fit.cp_bits(t)[j]);
+            *e += f64::from(sym_bits(&w_fit, t)[j]);
         }
         *counts.entry(prev).or_insert(0.0) += 1.0;
     }
     // Additive backoff to the marginal with pseudo-count 1 (Dirichlet prior).
-    let lookup = |w: &CpSlice<'_>, t: usize, j: usize| {
+    let lookup = |w: &BitSlice<'_>, t: usize, j: usize| {
         let prev = cp_of(w, t - 1);
         let n = counts.get(&prev).copied().unwrap_or(0.0);
         let ones = table.get(&prev).map_or(0.0, |e| e[j]);
         (ones + marg[j]) / (n + 1.0)
     };
-    let l_fit: f64 = (1..w_fit.n_cp)
-        .flat_map(|t| (0..CP_BITS).map(move |j| (t, j)))
-        .map(|(t, j)| nll_bits(lookup(&w_fit, t, j), w_fit.cp_bits(t)[j]))
+    let l_fit: f64 = (1..w_fit.n_bytes())
+        .flat_map(|t| (0..LANES).map(move |j| (t, j)))
+        .map(|(t, j)| nll_bits(lookup(&w_fit, t, j), sym_bits(&w_fit, t)[j]))
         .sum::<f64>()
         / f1.n_bytes as f64;
-    let l_val: f64 = (1..w_val.n_cp)
-        .flat_map(|t| (0..CP_BITS).map(move |j| (t, j)))
-        .map(|(t, j)| nll_bits(lookup(&w_val, t, j), w_val.cp_bits(t)[j]))
+    let l_val: f64 = (1..w_val.n_bytes())
+        .flat_map(|t| (0..LANES).map(move |j| (t, j)))
+        .map(|(t, j)| nll_bits(lookup(&w_val, t, j), sym_bits(&w_val, t)[j]))
         .sum::<f64>()
         / v1.n_bytes as f64;
     println!(
@@ -325,9 +333,9 @@ fn main() -> anyhow::Result<()> {
         "\nper-lane (fit window): p(1), marginal bits/byte, gain from its best single prev bit"
     );
     let mut total = 0.0;
-    for j in 0..CP_BITS {
+    for j in 0..LANES {
         let cost: f64 = (0..f1.n)
-            .map(|t| nll_bits(marg[j], f1.y[t * CP_BITS + j]))
+            .map(|t| nll_bits(marg[j], f1.y[t * LANES + j]))
             .sum::<f64>()
             / f1.n_bytes as f64;
         total += cost;
@@ -377,7 +385,7 @@ fn main() -> anyhow::Result<()> {
         for t in 0..r.n {
             let c = usize::from(r.x[t * r.d + k] != 0.0);
             n[c] += 1.0;
-            ones[c] += f64::from(r.y[t * CP_BITS + j]);
+            ones[c] += f64::from(r.y[t * LANES + j]);
         }
         (n, ones)
     };
@@ -402,7 +410,7 @@ fn main() -> anyhow::Result<()> {
     let mut totals = [0.0f64; 6];
     let (mut total_opt, mut total_one_sided) = (0.0, 0.0);
     let mut lanes = Vec::new();
-    for j in 13..CP_BITS {
+    for j in 0..LANES {
         let k = best_src[j];
         let (nf, of) = counts(&f1, j, k);
         let (nv, ov) = counts(&v1, j, k);

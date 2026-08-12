@@ -36,22 +36,35 @@
 //! ## What it found
 //!
 //! Under role-derived costing, with every subject refit on the window it is
-//! scored on and 64 windows averaged per row, the two-part code ranks the
-//! degenerate `static/marginal_emitter` **above** `learner/lag1_lerp` only at
-//! `train_bytes = 4096`. The crossover is between 4096 and 8192:
+//! scored on, 64 windows averaged per row, and the budget scaled with the row
+//! (`ops_per_step · n_bits`, the `--hard-ops-budget 0` rule), the two-part
+//! code cannot separate the degenerate `static/marginal_emitter` from
+//! `learner/lag1_lerp` at 4096 bytes, and ranks the learner above it from
+//! 8192 up — by a margin that grows monotonically with the window. Measured on
+//! the raw bit substrate under the fixed 128-unit share:
 //!
 //! ```text
 //! window   static - learner     verdict
-//!   4096   -0.0413 +- 0.0095    static emitter wins
-//!   8192   +0.0255 +- 0.0117    learner wins
-//!  16384   +0.0580 +- 0.0077    learner wins
-//!  65536   +0.0936 +- 0.0066    learner wins
+//!   4096   -0.0172 +- 0.0138    unresolved
+//!   8192   +0.0558 +- 0.0164    learner wins
+//!  16384   +0.0836 +- 0.0060    learner wins
+//!  65536   +0.1252 +- 0.0100    learner wins
 //! ```
 //!
-//! So description length is **window-dependent**, and the shipping
-//! `train_bytes = 4096` is the one setting on the wrong side of the crossover.
-//! Charging it there would rank the constant emitter above every organism worth
-//! having; charging it at 8192 or above would not.
+//! An earlier version of this table showed 65536 *regressing* (+0.037), and
+//! the docs blamed starvation: `ops_per_step` was auto-derived as
+//! `hard_ops_budget / n_bits`, which at 65536 bytes under the old 4194304
+//! budget was 8 units/step — too poor to fire a tile op, per-step behaviour a
+//! function of the window size. The share is now a fixed physics constant
+//! (128) and the budget scales instead, so that regime is unreachable from the
+//! shipping config; the monotone column above is what the charge actually
+//! does when the physics is held still.
+//!
+//! So description length is **window-dependent**: charging it at 4096 would
+//! rank the constant emitter above every organism worth having. The shipping
+//! `train_bytes = 8192` is the smallest window on the right side; larger
+//! windows separate better still, and buying them is purely an eval-cost
+//! decision (`hard_ops_budget = 0` keeps rent invariant while doing so).
 //!
 //! This table used to be read off **one** window per row, and said something
 //! different — that the crossover sat between 16384 and 65536. It did not: the
@@ -59,33 +72,38 @@
 //! by several tenths, so one draw per row was reporting noise with four decimal
 //! places. That is what the `+-` columns are for.
 //!
-//! The `ceiling/` rows are why it barely matters either way. Every subject in
-//! this table, seeds included, is a product of 21 independent Bernoullis over a
-//! codepoint's bit expansion, and no such product can represent a categorical
-//! distribution. The whole prize inside that head is ~0.11 bpb and is
-//! essentially flat in window size, while a one-table categorical unigram —
-//! charged in full for its own alphabet and parameters, on the same line —
-//! clears the best organism by 0.75-0.90 bpb. The head is the binding
-//! constraint, not the score. See `fitness::score::description_rent` and
-//! `fitness::baseline::categorical_bpb`.
+//! The `ceiling/` rows used to be the reason none of this mattered: under the
+//! 21-lane codepoint head every subject was a product of independent Bernoullis
+//! over a codepoint's bit expansion, no such product can represent a
+//! categorical distribution, and the whole prize inside that head was ~0.11 bpb
+//! against a categorical unigram that beat it outright. That ceiling is gone.
+//! On the raw bit stream the emission length is the organism's own choice, and
+//! at one bit per step the sensor holds the true prefix, so the chain rule
+//! makes `cat_unigram` — and every finer conditional — **expressible**. The
+//! rows are still worth printing, but as *rungs of the ladder the substrate
+//! climbs* rather than as a wall: `cat_unigram` sits 0.9-1.1 bpb below the
+//! subjects here, and `cat_markov1` a further 0.9 below that. Both are still
+//! charged their own alphabet and parameters on the same line, so the
+//! comparison is like-for-like. See `fitness::baseline`.
 //!
 //! Run: `cargo run --release --example description_length [genome.json ...]`
 
 use bitlearn::chem::CellRole;
 use bitlearn::chem::{eval_genome, eval_genome_traced};
-use bitlearn::config::{Config, CP_BITS};
-use bitlearn::data::{CpSlice, CpStream};
+use bitlearn::config::Config;
+use bitlearn::data::{BitSlice, ByteStream};
 use bitlearn::fitness::description_rent;
-use bitlearn::genome::reference::{lag1_lerp, marginal_emitter, Lag1Fit};
+use bitlearn::genome::reference::{lag1_lerp, marginal_emitter, Lag1Fit, LANES};
+
 use bitlearn::genome::seeds::{
     seed_predictor_identity_replicator, seed_predictor_mutating_replicator,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-/// Windows averaged per row. The static-vs-learner margin is a few hundredths of
-/// a bpb while single-window totals swing by several tenths, so one draw decides
-/// nothing — see the `+-` column, which is the spread this exists to expose.
+/// Windows drawn per row. The margins here are a few hundredths of a bpb while
+/// single-window totals swing by several tenths, so one draw per row reports
+/// noise with four decimal places.
 const WINDOWS: usize = 64;
 
 /// Mean and standard error of the mean.
@@ -109,13 +127,48 @@ struct Row {
     total: Vec<f64>,
 }
 
+/// The subjects, refit on `window`. Refitting per window is the point: an
+/// organism carrying another window's statistics is a different organism, and
+/// scoring it here would measure generalisation while claiming to measure
+/// description length.
+fn subjects_for(
+    window: &BitSlice<'_>,
+    cfg: &Config,
+    extra: &[(String, Vec<f32>)],
+) -> Vec<(String, Vec<f32>)> {
+    let fit = Lag1Fit::from_window(window);
+    let mut out: Vec<(String, Vec<f32>)> = vec![
+        (
+            "seed/identity_replicator".into(),
+            seed_predictor_identity_replicator(cfg.n_init),
+        ),
+        (
+            "seed/mutating_replicator".into(),
+            seed_predictor_mutating_replicator(cfg.n_init, cfg.seed_mut_sites),
+        ),
+        ("static/blank_tape".into(), vec![0.5f32; cfg.n_init]),
+        (
+            "static/marginal_emitter".into(),
+            marginal_emitter(cfg.n_init, &fit),
+        ),
+        (
+            "learner/lag1_lerp".into(),
+            lag1_lerp(cfg.n_init, &fit, &fit.live),
+        ),
+    ];
+    out.extend(extra.iter().cloned());
+    out
+}
+
 fn main() -> anyhow::Result<()> {
     let corpus = bitlearn::data::load_corpus(std::path::Path::new(
         "../parameter-golf/data/tokenizer_corpus",
     ))?;
-    let stream: &CpStream = &corpus.stream;
+    let stream: &ByteStream = &corpus.stream;
     let cfg = Config::default();
-    let (pool, _) = corpus.train_pool_and_val(cfg.train_bytes, cfg.val_bytes)?;
+    // Codepoint index of the pool's end; `slice_bytes_in_range` speaks
+    // codepoints, so a drawn window never begins mid-character.
+    let (pool_n_cp, _) = stream.split_val_bytes(cfg.val_bytes);
 
     let extra: Vec<(String, Vec<f32>)> = std::env::args()
         .skip(1)
@@ -126,176 +179,153 @@ fn main() -> anyhow::Result<()> {
         .collect::<anyhow::Result<_>>()?;
 
     println!(
-        "each row is {WINDOWS} windows drawn at random from the train pool, \
-         mean +- standard error.\n\
-         Every subject is refitted on each window before being scored on it: a \
-         static emitter\ncarrying another window's marginals is a different \
-         organism, and comparing it would\nmeasure generalisation while claiming \
-         to measure description length."
+        "each row is {WINDOWS} windows drawn at random from the train pool, mean +- \
+         standard error.\nEvery subject is refitted on each window before being scored \
+         on it."
     );
 
     // The answer depends on how much data the model is amortised over, so sweep
-    // it. Windows are *drawn*, not taken from the head of the corpus: the four
-    // sizes would otherwise be nested prefixes of one passage, and "window
-    // dependence" would conflate size with content.
-    for bytes in [cfg.train_bytes, 8192, cfg.val_bytes, 4 * cfg.val_bytes] {
-        let max_start = stream.max_window_start(pool.n_cp, bytes);
-        let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
-        let mut rows: Vec<(String, Row)> = Vec::new();
-        let mut n_cp = Vec::new();
-        let (mut uni_total, mut uni_model_v, mut m1) = (Vec::new(), Vec::new(), Vec::new());
+    // it. Literal window sizes, not config-derived: the sweep exists to place
+    // the shipping `train_bytes` on this curve, so its rows cannot move when
+    // the default does.
+    for bytes in [4096, 8192, 16384, 65536] {
+        let max_start = stream.max_window_start(pool_n_cp, bytes);
+        let mut rng = ChaCha8Rng::seed_from_u64(0xD_E5C + bytes as u64);
+
+        let probe = stream.slice_bytes_in_range(0, pool_n_cp, bytes);
+        let names: Vec<String> = subjects_for(&probe, &cfg, &extra)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        let mut rows: Vec<(String, Row)> =
+            names.iter().map(|n| (n.clone(), Row::default())).collect();
+        let (mut cat_uni, mut cat_m1, mut uni_model) = (Vec::new(), Vec::new(), Vec::new());
 
         for _ in 0..WINDOWS {
-            let off = if max_start == 0 {
-                0
-            } else {
-                rng.gen_range(0..=max_start)
-            };
-            let window = stream.slice_bytes_in_range(off, pool.n_cp, bytes);
-            let fit = Lag1Fit::from_window(&window);
-            n_cp.push(window.n_cp as f64);
-
-            let mut subjects: Vec<(String, Vec<f32>)> = vec![
-                (
-                    "seed/identity_replicator".into(),
-                    seed_predictor_identity_replicator(cfg.n_init),
-                ),
-                (
-                    "seed/mutating_replicator".into(),
-                    seed_predictor_mutating_replicator(cfg.n_init, cfg.seed_mut_sites),
-                ),
-                ("static/blank_tape".into(), vec![0.5f32; cfg.n_init]),
-                (
-                    "static/marginal_emitter".into(),
-                    marginal_emitter(cfg.n_init, &fit),
-                ),
-                (
-                    "learner/lag1_lerp".into(),
-                    lag1_lerp(cfg.n_init, &fit, &fit.live),
-                ),
-            ];
-            subjects.extend(extra.iter().cloned());
-            if rows.is_empty() {
-                rows = subjects
-                    .iter()
-                    .map(|(n, _)| (n.clone(), Row::default()))
-                    .collect();
-            }
+            let off = rng.gen_range(0..=max_start);
+            let window = stream.slice_bytes_in_range(off, pool_n_cp, bytes);
+            let subjects = subjects_for(&window, &cfg, &extra);
             accumulate(&subjects, &window, &cfg, &mut rows);
 
-            let (cat_uni, cat_m1) = bitlearn::fitness::baseline::categorical_bpb(&window, cfg.eps);
+            let (u, m) = bitlearn::fitness::baseline::categorical_bpb(&window, cfg.eps);
+            cat_uni.push(u);
+            cat_m1.push(m);
             // Charged the same way: the alphabet is part of a categorical
             // model's description, and quoting it uncharged against a charged
             // organism is the exact protocol mismatch this file exists to avoid.
             let v = alphabet_size(&window) as f64;
-            let um = (v * CP_BITS as f64 + v * CellRole::Value.bits(cfg.n_init, window.n_cp))
-                / window.n_bytes() as f64;
-            uni_model_v.push(um);
-            uni_total.push(cat_uni + um);
-            m1.push(cat_m1);
-        }
-
-        let (cp_mean, _) = mean_sem(&n_cp);
-        println!(
-            "\n=== ~{bytes} bytes / ~{cp_mean:.0} cp per window ===\n\
-             {:<30} {:>7} {:>19} {:>9} {:>17} {:>17}",
-            "subject", "params", "op/addr/ip/k/val", "model_bpb", "bpb", "total"
-        );
-        for (name, r) in &rows {
-            let (p, _) = mean_sem(&r.params);
-            let roles: Vec<String> = r
-                .roles
-                .iter()
-                .map(|v| format!("{:.0}", mean_sem(v).0))
-                .collect();
-            let (mb, _) = mean_sem(&r.model_bpb);
-            let (b, b_se) = mean_sem(&r.bpb);
-            let (t, t_se) = mean_sem(&r.total);
-            println!(
-                "{name:<30} {p:>7.0} {:>19} {mb:>9.4} {:>17} {:>17}",
-                roles.join("/"),
-                format!("{b:.4}+-{b_se:.4}"),
-                format!("{t:.4}+-{t_se:.4}"),
+            let steps = window.n_bits();
+            uni_model.push(
+                (v * LANES as f64 + v * CellRole::Value.bits(cfg.n_init, steps))
+                    / window.n_bytes() as f64,
             );
         }
-        let (um, _) = mean_sem(&uni_model_v);
-        let (ut, ut_se) = mean_sem(&uni_total);
-        let (cu, cu_se) = mean_sem(
-            &uni_total
-                .iter()
-                .zip(&uni_model_v)
-                .map(|(t, m)| t - m)
-                .collect::<Vec<_>>(),
-        );
-        let (cm, cm_se) = mean_sem(&m1);
+
         println!(
-            "{:<30} {:>7} {:>19} {um:>9.4} {:>17} {:>17}  <- unreachable under this head\n\
-             {:<30} {:>7} {:>19} {:>9} {:>17} {:>17}  <- in-sample bound only",
+            "\nwindow: {bytes} bytes  |  a fitted magnitude costs {:.2} bits \
+             (0.5*log2(steps))",
+            CellRole::Value.bits(cfg.n_init, probe.n_bits()),
+        );
+        println!(
+            "{:<30} {:>7} {:>19} {:>9} {:>17} {:>17}",
+            "subject", "params", "op/addr/ip/k/val", "model_bpb", "bpb", "total"
+        );
+        for (name, row) in &rows {
+            let (params, _) = mean_sem(&row.params);
+            let roles: Vec<String> = row
+                .roles
+                .iter()
+                .map(|r| format!("{:.0}", mean_sem(r).0))
+                .collect();
+            let (model, _) = mean_sem(&row.model_bpb);
+            let (bpb, bpb_e) = mean_sem(&row.bpb);
+            let (total, total_e) = mean_sem(&row.total);
+            println!(
+                "{name:<30} {params:>7.0} {:>19} {model:>9.4} {bpb:>10.4}+-{bpb_e:<6.4} \
+                 {total:>10.4}+-{total_e:<6.4}",
+                roles.join("/"),
+            );
+        }
+        // The comparison the file exists to make, with its own error bar.
+        if let (Some(st), Some(le)) = (
+            rows.iter().find(|(n, _)| n == "static/marginal_emitter"),
+            rows.iter().find(|(n, _)| n == "learner/lag1_lerp"),
+        ) {
+            let diff: Vec<f64> =
+                st.1.total
+                    .iter()
+                    .zip(&le.1.total)
+                    .map(|(a, b)| a - b)
+                    .collect();
+            let (d, e) = mean_sem(&diff);
+            println!(
+                "  static - learner: {d:>+7.4} +- {e:.4}  ({})",
+                if d.abs() < 2.0 * e {
+                    "unresolved at this sample"
+                } else if d > 0.0 {
+                    "learner wins"
+                } else {
+                    "static wins"
+                }
+            );
+        }
+        let (u, ue) = mean_sem(&cat_uni);
+        let (um, _) = mean_sem(&uni_model);
+        let (m, me) = mean_sem(&cat_m1);
+        println!(
+            "{:<30} {:>7} {:>19} {um:>9.4} {u:>10.4}+-{ue:<6.4} {:>10.4}\
+             {:<7}  <- expressible rung, charged in full",
             "ceiling/cat_unigram",
             "-",
             "-",
-            format!("{cu:.4}+-{cu_se:.4}"),
-            format!("{ut:.4}+-{ut_se:.4}"),
-            "ceiling/cat_markov1",
-            "-",
-            "-",
-            "-",
-            format!("{cm:.4}+-{cm_se:.4}"),
-            "-",
+            u + um,
+            "",
         );
-
-        // The verdict this file exists to deliver, stated against its own noise.
-        let find = |k: &str| rows.iter().find(|(n, _)| n == k).map(|(_, r)| r);
-        if let (Some(s), Some(l)) = (find("static/marginal_emitter"), find("learner/lag1_lerp")) {
-            let d: Vec<f64> = s.total.iter().zip(&l.total).map(|(a, b)| a - b).collect();
-            let (m, se) = mean_sem(&d);
-            let verdict = if m.abs() < 2.0 * se {
-                "UNRESOLVED at this sample"
-            } else if m > 0.0 {
-                "learner wins"
-            } else {
-                "static emitter wins"
-            };
-            println!(
-                "  two-part verdict: static - learner = {m:+.4} +- {se:.4} bpb  ->  {verdict}"
-            );
-        }
+        println!(
+            "{:<30} {:>7} {:>19} {:>9} {m:>10.4}+-{me:<6.4} {:>10}{:<7}  <- in-sample bound only",
+            "ceiling/cat_markov1", "-", "-", "-", "-", "",
+        );
     }
     println!(
         "\nparams = cells read before ever being written: what a receiver has to be \n\
-         handed. Each is charged at the resolution the physics decodes it at \n\
-         (opcode 4 bits, address 11, ip log2(n), port width 3, fitted magnitude \n\
-         0.5*log2(steps)) — not at one rate someone picked. total = model_bpb + bpb.\n\
-         `+-` is the standard error of the mean over windows; a verdict smaller than \n\
-         2x it is noise, however many decimals it is printed to."
+         handed. Each pays a one-bit blank/nonblank prefix; nonblank cells then pay at \n\
+         their decoder-role partition (opcode 4 bits, address 11, ip log2(n), port \n\
+         width log2(168), fitted magnitude 0.5*log2(steps); joint roles merge). \n\
+         total = model_bpb + bpb."
     );
     Ok(())
 }
 
-fn alphabet_size(w: &CpSlice<'_>) -> usize {
-    let mut seen = std::collections::HashSet::new();
-    for i in 0..w.n_cp {
-        seen.insert(w.cp(i));
+/// Distinct **bytes** in the window: the alphabet a byte-categorical model has
+/// to hand its receiver, matching what `categorical_bpb` fits.
+fn alphabet_size(w: &BitSlice<'_>) -> usize {
+    let mut seen = [false; 256];
+    for &b in w.bytes {
+        seen[b as usize] = true;
     }
-    seen.len()
+    seen.iter().filter(|&&b| b).count()
 }
 
 fn accumulate(
     subjects: &[(String, Vec<f32>)],
-    window: &CpSlice<'_>,
+    window: &BitSlice<'_>,
     cfg: &Config,
     rows: &mut [(String, Row)],
 ) {
+    // Budget scales with the row (`--hard-ops-budget 0` semantics): a fixed
+    // budget caps sub-byte emitters on windows past 8192, and a starved row
+    // measures the cap, not description length.
+    let hard_ops_budget = cfg.ops_per_step * 8 * window.bytes.len();
     for ((name, g), (row_name, row)) in subjects.iter().zip(rows.iter_mut()) {
         debug_assert_eq!(
             name, row_name,
             "subject order must be stable across windows"
         );
         let (stats, trace) =
-            eval_genome_traced(g, window, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget);
+            eval_genome_traced(g, window, cfg.ops_per_step, cfg.eps, hard_ops_budget);
         // Physics parity: the traced path must score exactly what the hot path
         // scores, or every number below is about a different organism.
-        let plain = eval_genome(g, window, cfg.ops_per_bit, cfg.eps, cfg.hard_ops_budget);
+        let plain = eval_genome(g, window, cfg.ops_per_step, cfg.eps, hard_ops_budget);
         assert_eq!(
             (stats.nll_bits, stats.n_bytes, stats.ops_executed),
             (plain.nll_bits, plain.n_bytes, plain.ops_executed),

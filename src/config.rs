@@ -115,11 +115,6 @@ pub fn encode_width(w: usize, max: usize) -> f32 {
     ((w - 1) as f32 + 0.5) / max.max(1) as f32
 }
 
-// Per-thread lexicase accumulator bound in the CUDA kernel (`MAX_CASES` in
-// `kernels/eval_agents.cu`). `build.rs` owns the number and emits it for both
-// languages, so the Rust bound and the device array cannot drift apart.
-include!(concat!(env!("OUT_DIR"), "/limits.rs"));
-
 /// Evaluation device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -141,24 +136,31 @@ impl Device {
     }
 }
 
-/// Which parent-selection scheme runs. Both are order-based; see
-/// [`crate::pop::select`] for why the old score softmax is gone.
+/// Parent-selection scheme. See [`crate::pop::select`] (rank) and
+/// [`crate::pop::archive`] (qd) for why each exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Selection {
-    /// Hard top-`select_frac` gate, exponential weights in rank units.
+    /// Order-based rank selection: hard top-`select_frac` gate + exponential
+    /// rank weights. The default and the design lock's baseline.
     #[default]
     Rank,
-    /// ε-lexicase over per-chunk case errors; no gate, no aggregate.
-    Lexicase,
+    /// MAP-Elites quality-diversity: parents drawn uniformly over the occupied
+    /// cells of a behaviour archive (emission width × context dependence ×
+    /// description bits), best charged score per cell. Exists because the
+    /// clock plateau is deception — the objective ranks every intermediate on
+    /// the road to conditioning *below* the clock, so any objective-ranked
+    /// scheme starves the road. Opt-in; the champion and early stop stay keyed
+    /// on held-out val bpb either way.
+    Qd,
 }
 
 impl Selection {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "rank" => Ok(Self::Rank),
-            "lexicase" | "lex" => Ok(Self::Lexicase),
-            other => Err(format!("unknown selection {other:?}; use rank|lexicase")),
+            "qd" | "map-elites" | "mapelites" => Ok(Self::Qd),
+            other => Err(format!("unknown selection {other:?}; use rank|qd")),
         }
     }
 }
@@ -175,9 +177,17 @@ pub struct Config {
     pub pop: usize,
     /// Generations to run.
     pub gens: usize,
-    /// If > 0: fixed ops to attempt per prediction *step* (one emission).
-    /// If 0 (default): **auto** — `hard_ops_budget / train_bits`, the allowance
-    /// at which a one-bit emitter exactly exhausts the budget over the window.
+    /// Fixed ops to attempt per prediction *step* (one emission). **Default
+    /// 128** — a physics constant, not a derived quantity: it affords an
+    /// optimally aligned `BlockMac` (64, fires every step) but not a badly
+    /// misaligned one (up to 2160, reads as a stall), and it equals the auto
+    /// share at the default window and budget (`8388608 / 65536`), so the two
+    /// modes agree at the shipping config.
+    ///
+    /// `0` = auto: `hard_ops_budget / train_bits`. Auto made the per-step
+    /// physics a function of `--train-bytes` — the share at 65536 bytes was 8
+    /// units, which cannot fire any tile op — so the fixed default is
+    /// preferred; scale [`Config::hard_ops_budget`] with the window instead.
     /// See [`crate::chem::ops_per_step`] for why the allowance is per step and
     /// not a split of a per-life pot: it is the only thing in the objective that
     /// prices emission length.
@@ -187,7 +197,11 @@ pub struct Config {
     /// written under the old name still load.
     #[serde(alias = "ops_per_bit")]
     pub ops_per_step: usize,
-    /// Hard total ISA ops per prediction life.
+    /// Hard total ISA ops per prediction life. `0` = derive as
+    /// `ops_per_step × train_bits` ([`Config::resolve_hard_ops_budget`]) — the
+    /// scaling that keeps compute rent *invariant* when the window grows,
+    /// since rent only ever enters as `compute / hard_ops_budget` and granted
+    /// compute scales with the window's step count.
     ///
     /// **Not a throughput knob — it is part of the semantics.** The IP persists
     /// across steps, so under the auto allowance a looping body of `B`
@@ -207,17 +221,32 @@ pub struct Config {
     /// halving the budget *or* doubling the window doubles it, silently, with
     /// `--mem-coeff` unchanged on the command line. Cutting the budget 30× is
     /// how it got 30× too steep. [`Config::DEFAULT_MEM_COEFF`] is derived at
-    /// `hard_ops_budget = 4194304` and `train_bytes = 4096`, which is now also
-    /// the default — it used to be `128e6`, so the shipped default rent was 30×
-    /// off from the shipped default budget. Re-derive on any of the three.
+    /// `hard_ops_budget = 4194304` and `train_bytes = 4096`; the shipping
+    /// defaults are `8388608` and `8192`, the same ratio, so the rent is
+    /// unchanged — that invariance is why the description-length window move
+    /// could scale both together. The budget used to be `128e6`, so the
+    /// shipped default rent was 30× off from the shipped default budget.
+    /// Re-derive on any change that moves the *ratio* of the three.
     pub mem_coeff: f64,
     /// κ: bits-per-byte charged per e-fold of compute above `hard_ops_budget`.
     /// Score is `bpb + κ·ln(1 + compute/budget)`. See [`crate::fitness::score`].
     pub efficiency_kappa: f64,
-    /// Ops in the replication phase (thermal noise on sensor).
+    /// Instructions offered to the parent's replication-chemistry walk at
+    /// birth (one per injected noise bit). **Default 0 = off**: the chemistry
+    /// is opt-in, so the harness dose below is the *entire* birth mutation
+    /// load and its expressed consequence is measurable
+    /// (`birth/expressed_frac`).
+    ///
+    /// It defaulted to 128, and that made the mutation load unspecifiable: on
+    /// an unstructured tape the walk executed ~128 random words per birth and
+    /// was 95–99% of all cell changes, so `birth_mutation_cells` — the knob
+    /// the Eigen error-threshold reasoning is hung on — governed 1–5% of the
+    /// actual dose. Chemistry is a research direction on top of a working
+    /// loop, not a default physics.
     pub replication_ops: usize,
-    /// Harness last-resort mutation dose: expected **cells** changed per birth,
-    /// as a floor on what the parent's own replication chemistry managed.
+    /// Harness mutation dose: expected **cells** changed per birth. With the
+    /// replication chemistry opt-in (off by default), this is the whole birth
+    /// mutation load.
     ///
     /// An absolute count, deliberately not a fraction of `L`. A fraction is a
     /// per-cell rate, so mutations per genome scale with length and the
@@ -229,6 +258,21 @@ pub struct Config {
     /// `L=512`) left the `full_cp6` champion with **0 of 256** children that
     /// reproduced its bpb. See [`crate::genome::replicate`].
     pub birth_mutation_cells: f64,
+    /// Probability that a birth draws its content dose from a heavy-tailed
+    /// power law (`min(⌊u⁻²⌋, 64)`, tail exponent β = 1.5 — the fast-GA
+    /// operator) instead of `birth_mutation_cells`. Default `0.1`.
+    ///
+    /// This is the variation half of the answer to the measured clock plateau:
+    /// the step out of the byte-position marginal needs several *coordinated*
+    /// cell changes whose intermediates do not pay (`examples/first_step.rs`
+    /// found no single-cell rescue at all), which is a jump function, and
+    /// heavy-tailed mutation is the canonical operator for jump functions. A
+    /// `1 − heavy_p` share of births still carries the base dose, so the
+    /// error-threshold ceiling the base dose was sized against survives; the
+    /// mean dose rises from 2.0 to ≈ 3.3. `0` = off, restoring the constant
+    /// dose exactly. See [`crate::genome::replicate`].
+    #[serde(default = "Config::default_birth_heavy_tail_p")]
+    pub birth_heavy_tail_p: f64,
     /// Share of harness mutation events that fully re-randomize their cell
     /// (opcode / structural jumps) rather than take a log-uniform step. Full
     /// randomization is the destructive mode: it discards the cell's value, so a
@@ -259,11 +303,28 @@ pub struct Config {
     pub birth_length_p: f64,
     /// Fraction of gen-0 population that receives seed organisms.
     pub seed_frac: f64,
+    /// Share of the handcrafted seed allocation occupied by the adaptive
+    /// within-byte chain scaffold. The scaffold supplies control flow and
+    /// address arithmetic and an untyped executable garden: its probability
+    /// table starts at 1/2 and is learned online during every prediction life,
+    /// so initialization never reads corpus statistics or specifies cross-byte
+    /// wiring. The remainder keeps the legacy predictor species. Default 0.5.
+    #[serde(default = "Config::default_chain_seed_share")]
+    pub chain_seed_share: f64,
+    /// Share of adaptive-chain seeds whose neutral code garden is prewired as
+    /// the typed lag-8 bridge control. Default 0: cross-byte wiring is not
+    /// supplied to discovery runs. Set to 1 for the activation control.
+    #[serde(default)]
+    pub chain_bridge_seed_share: f64,
+    /// Share of adaptive-chain seeds replaced by the constructed low5
+    /// previous-byte learner. It learns its blank table online and supplies no
+    /// corpus statistics, but does supply the cross-byte architecture. Fresh
+    /// default 0.05; old serialized configs replay with 0.
+    #[serde(default)]
+    pub chain_low5_seed_share: f64,
     /// Mutation-site count planted in mutating-replicator seeds.
     pub seed_mut_sites: usize,
-    /// Which parent-selection scheme to run. Default [`Selection::Rank`].
-    pub selection: Selection,
-    /// **Hard gate** (rank scheme only): only the top `select_frac` of the
+    /// **Hard gate**: only the top `select_frac` of the
     /// ranked population may parent (default `0.25` = top quarter). Bottom ranks
     /// get zero reproductive weight.
     pub select_frac: f64,
@@ -279,21 +340,14 @@ pub struct Config {
     ///
     /// `0` ⇒ argmax; `≥ 1` ⇒ effectively uniform on the gate. Default `0.1`.
     pub select_rank_temp: f64,
-    /// How the train window is cut into lexicase cases. Default
-    /// [`CasePartition::Lane`].
-    pub lexicase_case_mode: crate::fitness::CasePartition,
-    /// Cases the train window is cut into for lexicase selection.
-    /// Ignored by the rank scheme; producing them costs one accumulator per
-    /// case in the eval loop. Default `16`.
-    pub lexicase_cases: usize,
-    /// Multiplier on lexicase's automatic per-case ε (the population's median
-    /// absolute deviation on that case). `1.0` is the published λ-ε-lexicase
-    /// default; `0.0` is strict lexicase, which on continuous errors selects on
-    /// noise. Default `1.0`.
-    pub lexicase_eps_scale: f64,
     /// Optional exact clones of the best (no replication). Default **0**:
     /// selection already prefers winners; free elites are a thick extra law.
     pub elite: usize,
+    /// Parent-selection scheme: `rank` (default) or `qd` (MAP-Elites archive).
+    /// See [`Selection`]. Under `qd`, `select_frac`/`select_rank_temp` still
+    /// shape the reported rank diagnostics but no longer choose parents.
+    #[serde(default)]
+    pub selection: Selection,
     /// Train slice length in UTF-8 bytes (window ≈ this many bytes of codepoints).
     pub train_bytes: usize,
     /// Val slice length in UTF-8 bytes.
@@ -308,15 +362,24 @@ pub struct Config {
     pub seed: u64,
     /// Data root (jsonl dir or file).
     pub data: PathBuf,
-    /// Optional two-parent soft crossover probability after replication.
+    /// Optional two-parent crossover probability after replication. **Default
+    /// 0 = off.** As implemented it is a two-point transplant at independent
+    /// uniform offsets — expected segment `L/3`, ~341 cells of an *unrelated*
+    /// program — and measured on the reference organism at `p = 1` it is
+    /// overwhelmingly destructive, not recombination. Keep the knob for
+    /// reproducing that measurement; do not ship it on.
     pub crossover_p: f64,
     /// Validate elites every this many gens (0 = only final).
     pub val_every: usize,
-    /// Parallel evaluation (rayon). Off forces deterministic single-thread order.
+    /// Parallel CPU evaluation (rayon). Not a CLI flag — eval is deterministic
+    /// either way; tests and the GPU-parity harness turn it off to keep their
+    /// CPU reference runs out of nested rayon pools.
     pub parallel: bool,
     /// JSONL metrics path (optional; off by default — prefer TensorBoard).
     pub metrics_jsonl: Option<PathBuf>,
-    /// TensorBoard logdir (default `runs/tb/seed{N}`). Native tfevents, no postprocess.
+    /// TensorBoard logdir (default `runs/seed{N}/tb`, so each seed's
+    /// checkpoints — written to the logdir's parent — get their own directory).
+    /// Native tfevents, no postprocess.
     pub tb_logdir: Option<PathBuf>,
     /// How many individuals to probe for program-activity stats when analytics run.
     pub analytics_sample: usize,
@@ -340,6 +403,14 @@ pub struct Config {
     /// `early_stop_keys_on_held_out_val_not_the_rotating_window`.
     pub early_stop_patience: usize,
     /// Minimum improvement in held-out val bpb to reset patience.
+    ///
+    /// Default 0.05: sized against the measured window noise, not machine
+    /// epsilon. Successive val readings of a *changing* champion move by the
+    /// window-difficulty sd (~0.077 bpb per 4096-byte window,
+    /// `examples/selection_snr.rs`), so a threshold of 1e-4 — the old default —
+    /// let sub-noise wiggle reset patience forever and the stop never fired.
+    /// The rungs worth waiting for are larger than this (byte alignment alone
+    /// is ~1.9 bpb; the first context rung ~0.11).
     pub early_stop_delta: f64,
 }
 
@@ -366,6 +437,21 @@ impl Config {
     /// budget and window — is unchanged, which is the thing the derivation
     /// above actually fixed.
     pub const DEFAULT_MEM_COEFF: f64 = 0.00525;
+
+    /// serde default for [`Config::birth_heavy_tail_p`]: **0, not the shipping
+    /// 0.1.** A config JSON written before the field existed describes a run
+    /// whose births all carried the constant dose; loading it with the tail on
+    /// would silently change the physics it records. Fresh configs get 0.1
+    /// from [`Default`] and the CLI.
+    fn default_birth_heavy_tail_p() -> f64 {
+        0.0
+    }
+
+    /// Old serialized configs predate the adaptive chain scaffold and must
+    /// replay their original generation-zero population exactly.
+    fn default_chain_seed_share() -> f64 {
+        0.0
+    }
 }
 
 impl Default for Config {
@@ -379,36 +465,47 @@ impl Default for Config {
             n_max: 16_384,
             pop: 10_000,
             gens: 100,
-            // 0 = auto: hard_ops_budget / train_bits units per step.
-            ops_per_step: 0,
-            // The budget `DEFAULT_MEM_COEFF` and every documented run are
-            // calibrated at. It used to be 128e6, which made the default config
-            // internally inconsistent — rent 30× too steep for its own budget —
-            // and gave a different meaning to every looping program (see the
-            // field docs and `Opcode::Halt`).
-            hard_ops_budget: 4_194_304,
+            // Fixed physics constant; equals the auto share at this window
+            // and budget (8388608 / 65536). See the field docs.
+            ops_per_step: 128,
+            // `ops_per_step × train_bits` — the ratio `DEFAULT_MEM_COEFF` and
+            // compute rent are calibrated against, at the 8192-byte window the
+            // description-length charge requires (see `fitness::score`).
+            // Doubling window and budget together left the rent invariant. It
+            // used to be 128e6, which made the default config internally
+            // inconsistent — rent 30× too steep for its own budget — and gave
+            // a different meaning to every looping program (see the field docs
+            // and `Opcode::Halt`).
+            hard_ops_budget: 8_388_608,
             mem_coeff: Self::DEFAULT_MEM_COEFF,
             efficiency_kappa: crate::fitness::score::DEFAULT_KAPPA,
-            replication_ops: 128,
+            replication_ops: 0,
             birth_mutation_cells: 2.0,
+            birth_heavy_tail_p: 0.1,
             birth_mutation_jump_p: 0.25,
             birth_mutation_min_step: 1e-4,
             birth_length_p: 0.02,
             seed_frac: 0.5,
+            chain_seed_share: 0.5,
+            chain_bridge_seed_share: 0.0,
+            chain_low5_seed_share: 0.05,
             seed_mut_sites: 6,
-            selection: Selection::Rank,
             select_frac: 0.25,
             select_rank_temp: 0.1,
-            lexicase_case_mode: crate::fitness::CasePartition::default(),
-            lexicase_cases: 16,
-            lexicase_eps_scale: 1.0,
             elite: 0,
-            train_bytes: 4096,
-            val_bytes: 16_384,
+            selection: Selection::default(),
+            // The window at which charging description length is *resolved* in
+            // the learner's favour: +0.058 ± 0.012 bpb at 8192 vs −0.011 ±
+            // 0.010 (noise) at the old 4096. See `fitness::description_rent`.
+            train_bytes: 8192,
+            // Nearly the whole official 4,008,800-byte validation text. The
+            // named split remains outside the rotating train pool regardless;
+            // this size removes the old two-window champion lottery.
+            val_bytes: 4_000_000,
             eps: DEFAULT_EPS,
             seed: 1,
             data: PathBuf::from("../parameter-golf/data/tokenizer_corpus"),
-            crossover_p: 0.25,
+            crossover_p: 0.0,
             val_every: 5,
             parallel: true,
             metrics_jsonl: None,
@@ -418,7 +515,7 @@ impl Default for Config {
             device: Device::Auto,
             birth_threads: 16,
             early_stop_patience: 200,
-            early_stop_delta: 1e-4,
+            early_stop_delta: 0.05,
         }
     }
 }
@@ -449,20 +546,49 @@ impl Config {
         if self.pop == 0 {
             return Err("pop must be > 0".into());
         }
-        // The mutating-replicator island writes to targets placed just past its
-        // own code. Every one of those must be *nameable* from the instruction
-        // that writes it, which means the island plus its first target has to
-        // fit inside `ADDR_ABS_WINDOW` — past that the sites are silently
-        // dropped (see `genome::seeds::plant_mutating_replicator`), and a seed
-        // that quietly has fewer mutators than asked for is a worse failure
-        // than a rejected config.
+        // Mutator-site words must fit on the tape after the replicate entry,
+        // with one word reserved for the terminal jump — a seed that quietly
+        // plants fewer mutators than asked for is a worse failure than a
+        // rejected config. Targets do not bound this: they cycle over the
+        // predictor island, which is inside the absolute window and nameable
+        // from anywhere (see `genome::seeds::plant_mutating_replicator`).
         let re = crate::genome::seeds::replicate_entry(self.n_init);
-        let max_sites =
-            crate::chem::isa::ADDR_ABS_WINDOW.saturating_sub(re + 2 * INSN_STRIDE) / INSN_STRIDE;
+        let max_sites = self.n_init.saturating_sub(re).saturating_sub(INSN_STRIDE) / INSN_STRIDE;
         if self.seed_mut_sites > max_sites {
             return Err(format!(
-                "seed_mut_sites={} exceeds what the seed layout can name; need <= {max_sites}",
-                self.seed_mut_sites
+                "seed_mut_sites={} exceeds what fits between replicate entry and the tape end; \
+                 need <= {max_sites} at n_init={}",
+                self.seed_mut_sites, self.n_init
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.seed_frac) || !self.seed_frac.is_finite() {
+            return Err("seed_frac must be finite and in [0, 1]".into());
+        }
+        if !(0.0..=1.0).contains(&self.chain_seed_share) || !self.chain_seed_share.is_finite() {
+            return Err("chain_seed_share must be finite and in [0, 1]".into());
+        }
+        if !(0.0..=1.0).contains(&self.chain_bridge_seed_share)
+            || !self.chain_bridge_seed_share.is_finite()
+        {
+            return Err("chain_bridge_seed_share must be finite and in [0, 1]".into());
+        }
+        if !(0.0..=1.0).contains(&self.chain_low5_seed_share)
+            || !self.chain_low5_seed_share.is_finite()
+        {
+            return Err("chain_low5_seed_share must be finite and in [0, 1]".into());
+        }
+        if self.chain_bridge_seed_share + self.chain_low5_seed_share > 1.0 {
+            return Err("chain_bridge_seed_share + chain_low5_seed_share must be <= 1".into());
+        }
+        if self.seed_frac > 0.0
+            && self.chain_seed_share > 0.0
+            && self.chain_low5_seed_share > 0.0
+            && self.n_max < crate::genome::CROSS_BYTE_CHAIN_MIN_LEN
+        {
+            return Err(format!(
+                "chain_low5_seed_share > 0 requires n_max >= {} (got {})",
+                crate::genome::CROSS_BYTE_CHAIN_MIN_LEN,
+                self.n_max
             ));
         }
         if !(0.0 < self.select_frac && self.select_frac <= 1.0) || !self.select_frac.is_finite() {
@@ -472,23 +598,6 @@ impl Config {
             return Err(
                 "select_rank_temp must be finite and >= 0 (decay length / gate size)".into(),
             );
-        }
-        // A lexicase run with zero cases has nothing to filter on and would
-        // silently degrade to uniform parent sampling.
-        if self.selection == Selection::Lexicase && self.lexicase_cases == 0 {
-            return Err("lexicase_cases must be > 0 under --selection lexicase".into());
-        }
-        // The CUDA kernel accumulates cases in a fixed per-thread array
-        // (`MAX_CASES` in kernels/eval_agents.cu). Exceeding it would corrupt a
-        // thread's local frame on device while the CPU path quietly agreed with
-        // itself, so it is a config error, not a backend difference.
-        if self.lexicase_cases > MAX_LEXICASE_CASES {
-            return Err(format!(
-                "lexicase_cases must be <= {MAX_LEXICASE_CASES} (CUDA per-thread accumulator)"
-            ));
-        }
-        if self.lexicase_eps_scale < 0.0 || !self.lexicase_eps_scale.is_finite() {
-            return Err("lexicase_eps_scale must be finite and >= 0".into());
         }
         if self.elite > self.pop {
             return Err("elite cannot exceed pop".into());
@@ -507,12 +616,64 @@ impl Config {
                 "efficiency_kappa must be finite and >= 0 (bpb per e-fold of compute)".into(),
             );
         }
-        // ops_per_step == 0 means auto allocation; allowed.
-        if self.hard_ops_budget == 0 {
-            return Err("hard_ops_budget must be > 0".into());
+        // ops_per_step == 0 means auto allocation; hard_ops_budget == 0 means
+        // derive from the share and window (`resolve_hard_ops_budget`). Both
+        // at once is circular.
+        if self.hard_ops_budget == 0 && self.ops_per_step == 0 {
+            return Err(
+                "hard_ops_budget and ops_per_step cannot both be 0 (auto): each derives from the other".into(),
+            );
         }
         if self.train_bytes == 0 {
             return Err("train_bytes must be > 0".into());
+        }
+        // The CUDA kernel takes the budget as `i32`; past 2^31 the two
+        // backends would run genuinely different machines.
+        if self.hard_ops_budget > i32::MAX as usize {
+            return Err(format!(
+                "hard_ops_budget {} exceeds the CUDA kernel's i32 range ({})",
+                self.hard_ops_budget,
+                i32::MAX
+            ));
+        }
+        // A per-step share below the *optimal* tile-op price cannot fire a
+        // BlockMac, ever: every tile word — live or dangling, both priced at
+        // 64 minimum — stalls for the whole run. That silently deletes the op
+        // from the expressible ISA while ops accounting still reads near-full
+        // (a stall charges 1 unit and walks on). It is exactly how the
+        // `train_bytes = 65536` description-length row got starved: the auto
+        // share there was 8 units/step. Under the locked physics the share is
+        // a constant (128); reject the degenerate region instead of evolving
+        // inside it unawares. To scale the window, scale the budget with it
+        // (`hard_ops_budget = 0` derives it) rather than diluting the share.
+        let share = if self.ops_per_step > 0 {
+            self.ops_per_step
+        } else {
+            self.hard_ops_budget / self.train_bits()
+        };
+        let mac_min = crate::chem::block_mac_cost_optimal();
+        if share < mac_min {
+            return Err(format!(
+                "per-step ops share {share} cannot fire even an optimally aligned tile op \
+                 (BLOCK_MAC costs {mac_min}): every tile word would stall for the whole run. \
+                 Raise ops_per_step / hard_ops_budget, or shrink train_bytes"
+            ));
+        }
+        // The dual degeneracy: a budget below `share * train_bits` runs out
+        // partway through a one-bit emitter's life (its `n_steps` is
+        // `train_bits`) while an eight-bit emitter never feels it, silently
+        // tilting the emission-width trade the cost model exists to price. At
+        // the defaults the two sides are exactly equal, so equality must pass.
+        if self.hard_ops_budget > 0
+            && share.saturating_mul(self.train_bits()) > self.hard_ops_budget
+        {
+            return Err(format!(
+                "hard_ops_budget {} is below ops_per_step * train_bits = {}: a one-bit emitter \
+                 exhausts the budget partway through every life while wider emitters never do. \
+                 Scale the budget with the window (`hard_ops_budget = 0` derives it)",
+                self.hard_ops_budget,
+                share.saturating_mul(self.train_bits()),
+            ));
         }
         // Val is scored as train-length lives. A val slice shorter than one
         // window would be scored as a single short life at a larger per-step op
@@ -536,6 +697,10 @@ impl Config {
         if !(0.0..=64.0).contains(&self.birth_mutation_cells) {
             return Err("birth_mutation_cells must be in [0, 64] (cells per birth)".into());
         }
+        // Reaches `rng.gen_bool` in the birth loop, which panics outside [0,1].
+        if !(0.0..=1.0).contains(&self.birth_heavy_tail_p) {
+            return Err("birth_heavy_tail_p must be in [0, 1]".into());
+        }
         if !(0.0..=1.0).contains(&self.birth_mutation_jump_p) {
             return Err("birth_mutation_jump_p must be in [0, 1]".into());
         }
@@ -554,6 +719,7 @@ impl Config {
     pub fn mutation_physics(&self) -> crate::genome::MutationPhysics {
         crate::genome::MutationPhysics {
             cells: self.birth_mutation_cells,
+            heavy_p: self.birth_heavy_tail_p,
             jump_p: self.birth_mutation_jump_p,
             min_step: self.birth_mutation_min_step,
             length_p: self.birth_length_p,
@@ -579,5 +745,82 @@ impl Config {
 
     pub fn val_bits(&self) -> usize {
         self.val_bytes.saturating_mul(8)
+    }
+
+    /// Resolve a `hard_ops_budget` of `0` to `ops_per_step × train_bits` — the
+    /// budget at which a one-bit emitter running its full share every step
+    /// exactly exhausts the life.
+    ///
+    /// This is the scaling that keeps rent invariant when the window changes:
+    /// rent only ever enters the score as `compute / hard_ops_budget`
+    /// ([`crate::fitness::score`]) and granted compute scales with the
+    /// window's step count, so deriving the budget from the window cancels the
+    /// window out. Growing `--train-bytes` with an unchanged explicit budget
+    /// silently steepens rent instead (see [`Config::mem_coeff`]).
+    ///
+    /// Called at the top of [`crate::pop::evolve`]; harmless to call twice.
+    pub fn resolve_hard_ops_budget(&mut self) {
+        if self.hard_ops_budget == 0 {
+            self.hard_ops_budget = self.ops_per_step.saturating_mul(self.train_bits());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The defaults sit exactly on the boundary (`128 · 65536 = 8388608`), so
+    /// equality must pass; doubling the window without the budget must not.
+    #[test]
+    fn validate_rejects_a_budget_below_one_full_bit_life() {
+        let cfg = Config::default();
+        assert_eq!(cfg.ops_per_step * cfg.train_bits(), cfg.hard_ops_budget);
+        cfg.validate().expect("defaults must validate");
+
+        let doubled_window = Config {
+            train_bytes: 2 * cfg.train_bytes,
+            val_bytes: 4 * cfg.val_bytes,
+            ..cfg.clone()
+        };
+        let err = doubled_window
+            .validate()
+            .expect_err("a budget half a one-bit life short must be rejected");
+        assert!(err.contains("hard_ops_budget"), "wrong error: {err}");
+
+        // The prescribed fix — derive the budget from the window — validates.
+        let mut rescaled = doubled_window;
+        rescaled.hard_ops_budget = 0;
+        rescaled.resolve_hard_ops_budget();
+        rescaled.validate().expect("derived budget must validate");
+    }
+
+    #[test]
+    fn low5_seed_share_requires_room_and_a_disjoint_chain_allocation() {
+        let too_short = Config {
+            n_max: crate::genome::CROSS_BYTE_CHAIN_MIN_LEN - 1,
+            ..Config::default()
+        };
+        assert!(too_short.validate().unwrap_err().contains("n_max"));
+
+        Config {
+            n_max: 2048,
+            chain_seed_share: 0.0,
+            ..Config::default()
+        }
+        .validate()
+        .expect("disabled chain allocation must not require low5 tape room");
+
+        let overlapping = Config {
+            chain_bridge_seed_share: 0.96,
+            chain_low5_seed_share: 0.05,
+            ..Config::default()
+        };
+        assert!(overlapping.validate().unwrap_err().contains("must be <= 1"));
+
+        let mut old = serde_json::to_value(Config::default()).unwrap();
+        old.as_object_mut().unwrap().remove("chain_low5_seed_share");
+        let replay: Config = serde_json::from_value(old).unwrap();
+        assert_eq!(replay.chain_low5_seed_share, 0.0);
     }
 }

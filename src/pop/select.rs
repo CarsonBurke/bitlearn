@@ -1,8 +1,8 @@
 //! Parent selection.
 //!
-//! Both schemes here are **order-based**: neither reads the numeric spacing of
-//! scores, only their ranking (or, for lexicase, their per-case ordering). That
-//! is the whole point of the module, and it is worth being explicit about why.
+//! Selection here is **order-based**: it never reads the numeric spacing of
+//! scores, only their ranking. That is the whole point of the module, and it is
+//! worth being explicit about why.
 //!
 //! # The bug this replaces
 //!
@@ -60,13 +60,13 @@
 //! generation. So equal scores get the mean of the weights their rank block
 //! spans.
 //!
-//! # `Selection::Lexicase`
-//!
-//! See [`super::lexicase`].
+//! ε-lexicase over per-case errors was implemented and measured against this
+//! scheme (`runs/`, job 1632: realised `effective_n` 8–38 for its best case
+//! partition against 140–320 for rank, because one text window does not supply
+//! genuinely disagreeing test cases). It lost and was removed; revisit only
+//! with disjoint corpora as cases.
 
 use rand::Rng;
-
-use super::lexicase::LexicaseSampler;
 
 /// Return indices sorted by ascending score (lower better).
 pub fn rank_indices(scores: &[f64]) -> Vec<usize> {
@@ -200,68 +200,22 @@ impl RankSampler {
             .copied()
             .unwrap_or(0)
     }
-}
 
-/// The generation's parent-sampling scheme.
-#[derive(Debug, Clone)]
-pub enum ParentSampler {
-    Rank(RankSampler),
-    Lexicase(LexicaseSampler),
-}
-
-impl ParentSampler {
-    /// Number of genomes with nonzero reproductive weight.
-    pub fn pool(&self) -> usize {
-        match self {
-            Self::Rank(s) => s.pool,
-            Self::Lexicase(s) => s.pool(),
-        }
-    }
-
-    /// Design-time effective parent count (see [`RankSampler::effective_n`]).
-    /// Lexicase has no closed form, so it reports its distinct-behaviour count;
-    /// the comparable number for both schemes is the *realised*
-    /// [`realized_effective_n`] over the generation's actual draws.
-    pub fn effective_n(&self) -> f64 {
-        match self {
-            Self::Rank(s) => s.effective_n,
-            Self::Lexicase(s) => s.n_groups() as f64,
-        }
-    }
-
-    /// Decay length in ranks (rank scheme) or mean cases consulted (lexicase).
-    pub fn intensity_readout(&self) -> f64 {
-        match self {
-            Self::Rank(s) => s.rank_tau,
-            Self::Lexicase(s) => s.n_cases() as f64,
-        }
-    }
-
-    /// Draw `n` `(parent_a, parent_b)` pairs. Owning the loop lets lexicase keep
-    /// one scratch buffer for the whole generation instead of one per draw.
+    /// Draw `n` `(parent_a, parent_b)` pairs.
     pub fn sample_pairs<R: Rng + ?Sized>(
         &self,
         rng: &mut R,
         ranked: &[usize],
         n: usize,
     ) -> Vec<(usize, usize)> {
-        let mut out = Vec::with_capacity(n);
-        match self {
-            Self::Rank(s) => {
-                for _ in 0..n {
-                    out.push((s.sample_parent(rng, ranked), s.sample_parent(rng, ranked)));
-                }
-            }
-            Self::Lexicase(s) => {
-                let mut scratch = s.scratch();
-                for _ in 0..n {
-                    let a = s.sample_parent(rng, &mut scratch);
-                    let b = s.sample_parent(rng, &mut scratch);
-                    out.push((a, b));
-                }
-            }
-        }
-        out
+        (0..n)
+            .map(|_| {
+                (
+                    self.sample_parent(rng, ranked),
+                    self.sample_parent(rng, ranked),
+                )
+            })
+            .collect()
     }
 }
 
@@ -525,11 +479,11 @@ mod tests {
         const POP: usize = 16384;
         let scores: Vec<f64> = (0..POP).map(|i| i as f64 * 0.001).collect();
         let ranked = rank_indices(&scores);
-        let s = ParentSampler::Rank(RankSampler::new(&scores, &ranked, 0.25, 0.1));
+        let s = RankSampler::new(&scores, &ranked, 0.25, 0.1);
         let mut rng = ChaCha8Rng::seed_from_u64(4);
         let pairs = s.sample_pairs(&mut rng, &ranked, POP);
         let realized = realized_effective_n(&pairs, POP);
-        let design = s.effective_n();
+        let design = s.effective_n;
         assert!(
             (realized - design).abs() / design < 0.05,
             "realized {realized:.1} vs design {design:.1} — corrected estimate \

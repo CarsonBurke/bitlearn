@@ -161,7 +161,7 @@ pub struct PairDistance {
     /// program structure they destroy.
     pub changed_cells: usize,
     /// Of those, cells that survive [`finalize_zygote`] into the next
-    /// generation. See [`is_heritable`].
+    /// generation. See `is_heritable`.
     pub heritable_changed: usize,
 }
 
@@ -241,7 +241,7 @@ pub fn pair_distance(parent: &[f32], child: &[f32]) -> PairDistance {
     }
 }
 
-/// Content-only change ∈ [0,1]: mean |Δ| on shared indices (min length).
+/// Content-only change in `[0, 1]`: mean |Δ| on shared indices (min length).
 pub fn content_change_fraction(parent: &[f32], child: &[f32]) -> f64 {
     pair_distance(parent, child).content
 }
@@ -410,7 +410,7 @@ pub fn finalize_zygote(child: &mut [f32]) {
 /// matters. Absolute references inside the copy still name the original cells.
 ///
 /// Two of the displaced absolutes are the **harness's**, not the organism's:
-/// `seeds::predict_entry` (= `BULK_START`) and `seeds::replicate_entry` (= 432)
+/// `seeds::predict_entry` (= `BULK_START`) and `seeds::replicate_entry` (= 976)
 /// are restamped on every child, so a step landing below them leaves the germline
 /// program somewhere other than where the harness will jump. Measured over real
 /// draws, `replicate_entry` is displaced on 6.2% of steps at `n_min`, 6.6% at
@@ -607,6 +607,31 @@ fn extend_by_cyclic_copy(child: &mut Vec<f32>, new_len: usize) {
     }
 }
 
+/// Hard cap on a heavy-tailed dose draw, matching the `birth_mutation_cells`
+/// bound in [`crate::config::Config::validate`]: past a few tens of cells a
+/// birth is a re-randomization, not a variant.
+pub const HEAVY_DOSE_MAX: usize = 64;
+
+/// One heavy-tailed dose draw: `min(⌊u⁻²⌋, 64)` for uniform `u`, i.e. a
+/// discretized Pareto with tail `P(K ≥ k) ≈ k^(−1/2)` — density exponent
+/// `β = 1.5`, squarely in the `β ∈ (1, 2)` band the fast-GA analysis
+/// (Doerr, Le, Makhmara, Nguyen 2017) proves out on jump functions.
+///
+/// Why this exists: the measured barrier out of the byte-position marginal is
+/// jump-shaped. The clock→conditioning step needs several *coordinated* cell
+/// changes (a sensor read, an address, the combine), and its intermediates are
+/// neutral or worse — `examples/first_step.rs` found no single-cell rescue of
+/// the `full_cp7` champion at all. A near-constant dose of 2 can never write
+/// that construction in one birth; a heavy tail makes an 8–30-cell birth a
+/// rare but recurring event while `P(K = 1) ≈ 0.29` keeps most heavy draws
+/// mild. Mean of the capped draw ≈ 14.6 cells.
+fn heavy_dose<R: Rng + ?Sized>(rng: &mut R) -> usize {
+    // gen::<f64>() is in [0, 1); guard the 0 endpoint, where u⁻² is +inf.
+    let u = rng.gen::<f64>().max(1e-9);
+    let k = (u * u).recip().floor();
+    (k as usize).clamp(1, HEAVY_DOSE_MAX)
+}
+
 /// Knobs for the harness's background mutation. See the module docs for why
 /// the dose is a **cell count** and why steps are log-uniform.
 #[derive(Debug, Clone, Copy)]
@@ -616,11 +641,19 @@ pub struct MutationPhysics {
     /// and holding it constant lets the maintainable-complexity ceiling grow
     /// with genome length rather than shrink.
     pub cells: f64,
+    /// Probability that a birth draws its content dose from `heavy_dose`'s
+    /// power law instead of `cells`. The error-threshold arithmetic above is
+    /// about how often a working program's copies are *faithful*, and a
+    /// `1 − heavy_p` share of births still carries the base dose, so the
+    /// maintainable-complexity ceiling survives; what the tail buys is the
+    /// occasional coordinated multi-cell write that a constant dose can never
+    /// produce. `0` restores the pure base-dose physics exactly.
+    pub heavy_p: f64,
     /// Share of mutation events that fully re-randomize a cell (a clean uniform
     /// draw, useful to escape a saturated cell). The rest take a log-uniform
     /// signed step of at least `min_step`.
     pub jump_p: f64,
-    /// Smallest step magnitude, in cell units (cells live in [0,1]). Sets how
+    /// Smallest step magnitude, in cell units (cells live in `[0, 1]`). Sets how
     /// many decades the log-uniform magnitude spans.
     pub min_step: f64,
     /// Probability of one length step (an in-frame tandem duplication, or its
@@ -696,20 +729,39 @@ pub fn apply_residual_entropy<R: Rng + ?Sized>(
     let content_before = before.content;
     let length_before = length_log2_ratio(parent_len, child.len());
 
+    // Content dose first, drawn unconditionally, so its stream positions can
+    // never depend on what the chemistry did. The old order gated a
+    // `gen_bool` on `child.len() == parent_len` *before* the dose — a
+    // chemistry outcome decided whether a draw was consumed, so it silently
+    // reshuffled every content mutation downstream and coupled two channels
+    // that are supposed to be independent. A mutated cell that lands in a
+    // segment the length step below then duplicates is simply copied with it.
+    let dose = phys.cells.max(0.0);
+    // The heavy roll is drawn first, every birth — including at `heavy_p = 0`
+    // — so the base-dose draws that follow sit at the same stream offsets for
+    // every value of `heavy_p` and the ablation compares doses, not shuffled
+    // streams. (Replay against builds that predate the roll is *not*
+    // preserved: they never consumed this draw.)
+    let heavy = rng.gen_bool(phys.heavy_p.clamp(0.0, 1.0));
+    let events = if heavy {
+        heavy_dose(rng)
+    } else {
+        dose.floor() as usize + usize::from(rng.gen_bool(dose.fract().min(1.0)))
+    };
+    for _ in 0..events {
+        mutate_cell(rng, child, phys.jump_p, phys.min_step);
+    }
+
     // Length: the chemistry either moved L or it did not. No target to chase —
     // the old fraction-of-(n_max−n_min) target was unreachable by the ±words
     // stepper, so it fired every birth and made L a forced random walk whose
     // magnitude scaled with `--n-max`, a search bound the organism cannot see.
-    let length_needed = child.len() == parent_len && rng.gen_bool(phys.length_p.clamp(0.0, 1.0));
-    let edit = length_needed
+    // The roll is drawn every birth (fixed stream position); only the step is
+    // conditional, and nothing draws after it.
+    let length_roll = rng.gen_bool(phys.length_p.clamp(0.0, 1.0));
+    let edit = (child.len() == parent_len && length_roll)
         .then(|| length_step(rng, child, n_min, n_max))
         .flatten();
-
-    let dose = phys.cells.max(0.0);
-    let events = dose.floor() as usize + usize::from(rng.gen_bool(dose.fract().min(1.0)));
-    for _ in 0..events {
-        mutate_cell(rng, child, phys.jump_p, phys.min_step);
-    }
 
     // Against a parent re-cut by the same structural step, so a tandem
     // insertion's displacement lands in `length_after` (rungs) instead of
@@ -751,13 +803,23 @@ fn run_replication_chemistry<R: Rng + ?Sized>(
         tape[LEN_IDX] = encode_length(parent_n);
     }
 
+    // Chemistry is opt-in (`replication_ops = 0` by default): the child starts
+    // as a faithful copy and the harness dose downstream is the entire birth
+    // mutation load. With zero noise bits the walk would execute nothing, so
+    // skip the machine outright.
+    if cfg.replication_ops == 0 {
+        return (tape, ChemistryStats::default());
+    }
+
     // Units, not instructions — one instruction per injected bit, but an
     // expensive one costs many units, so a program that reaches for tile ops
     // gets fewer of them. The same rent life pays.
     //
     // The floor is what makes the phase terminate honestly rather than abort.
-    // `run_ops` refuses an unaffordable instruction with the IP unchanged, so
-    // any budget below `block_mac_cost_max()` has words it can *never* afford:
+    // `run_ops` parks (IP unchanged) on a word priced above the remaining
+    // tank — the driver below offers each word its exact price, so the tank is
+    // the only ceiling here — and any budget below `block_mac_cost_max()` has
+    // words it can *never* afford:
     // at `replication_ops = 128` the old `×8` gave 1024 against a worst case of
     // 2160, and one such word at the entry killed the phase at instruction 0
     // with the whole tank unspent. That is not rare at the length floor —
@@ -791,14 +853,12 @@ fn run_replication_chemistry<R: Rng + ?Sized>(
         m.inject_sensor(bit);
         // One instruction per injected bit, priced at what that instruction
         // actually costs. A hardcoded share of 1 cannot pay for a `BlockMac`,
-        // and `run_ops` breaks on an unaffordable instruction *without
-        // advancing the IP* — so it parked the whole phase on the first tile op
-        // it reached: every later iteration re-read the same word, refused it
-        // again, and the replication chemistry was silently dead for the rest
-        // of the birth. Bin 15 is 1 word in 16 of an unstructured tape, so that
-        // is ~16 instructions in, and the readout it produced —
-        // `birth/cells_before ≈ 0` — reads as "the chemistry is quiet" rather
-        // than "the chemistry is jammed".
+        // and `run_ops` treats a word priced above its whole offer as a
+        // charged one-unit stall — so an under-priced share would silently
+        // *skip* every tile op instead of executing it, which breaks this
+        // driver's one-executed-word-per-bit contract just as surely as the
+        // old park-forever semantics jammed it. Bin 15 is 1 word in 16 of an
+        // unstructured tape, so a fixed share goes wrong ~16 instructions in.
         //
         // `Halt` is not honoured here, and that is deliberate: it means "end
         // this step", and the replication phase has no steps — it is one walk
@@ -913,12 +973,39 @@ pub fn replicate_chemistry<R: Rng + ?Sized>(
     run_replication_chemistry(rng, parent, cfg)
 }
 
-pub fn replicate_with_stats<R: Rng + ?Sized>(
+/// One complete birth, exactly as the evolution loop runs it: chemistry →
+/// optional crossover → harness residual entropy → length clamps → finalize.
+///
+/// This is the **only** implementation of the birth sequence — the loop calls
+/// it and so do the heritability tests, so what they measure is by construction
+/// the path production children are born through. (It used to exist twice, and
+/// the test copy had no crossover and no clamps.)
+///
+/// `partner` is the second parent for crossover; the roll happens in here
+/// (`cfg.crossover_p`, drawn from `rng` only when a partner is supplied, so a
+/// crossover-off run consumes an identical stream to one with no partner
+/// wired). Crossover splices **between** the organism's chemistry and the
+/// harness background, so every birth gets exactly one dose of each channel;
+/// a dose applied before the transplant would be partly overwritten by it.
+///
+/// The clamps sit *before* [`finalize_zygote`]: it stamps `LEN_IDX` from
+/// `child.len()`, so trimming afterwards would leave the cell describing a
+/// length the tape no longer has. Both are belt-and-braces — chemistry clamps
+/// through `decode_length`, crossover keeps the first parent's length, and
+/// `length_step` refuses steps outside the band — so neither is expected to
+/// fire.
+pub fn birth<R: Rng + ?Sized>(
     rng: &mut R,
     parent: &[f32],
+    partner: Option<&[f32]>,
     cfg: &Config,
 ) -> (Vec<f32>, BirthEntropy) {
     let (mut child, chem) = replicate_chemistry(rng, parent, cfg);
+    if let Some(pb) = partner {
+        if cfg.crossover_p > 0.0 && rng.gen_bool(cfg.crossover_p) {
+            child = crate::genome::crossover(rng, &child, pb, 1.0);
+        }
+    }
     let before = pair_distance(parent, &child);
     let stats = apply_residual_entropy(
         rng,
@@ -929,12 +1016,27 @@ pub fn replicate_with_stats<R: Rng + ?Sized>(
         cfg.n_max,
         before,
     );
+    if child.len() > cfg.n_max {
+        child.truncate(cfg.n_max);
+    }
+    while child.len() < cfg.n_min {
+        child.push(0.5);
+    }
     finalize_zygote(&mut child);
     (child, BirthEntropy { chem, ..stats })
 }
 
+/// [`birth`] without a crossover partner — the asexual default.
+pub fn replicate_with_stats<R: Rng + ?Sized>(
+    rng: &mut R,
+    parent: &[f32],
+    cfg: &Config,
+) -> (Vec<f32>, BirthEntropy) {
+    birth(rng, parent, None, cfg)
+}
+
 pub fn replicate<R: Rng + ?Sized>(rng: &mut R, parent: &[f32], cfg: &Config) -> Vec<f32> {
-    replicate_with_stats(rng, parent, cfg).0
+    birth(rng, parent, None, cfg).0
 }
 
 #[cfg(test)]
@@ -1022,6 +1124,9 @@ mod tests {
             n_max: 2048,
             replication_ops: 4,
             birth_mutation_cells: 2.0,
+            // Base physics only: a heavy draw can legitimately be a single
+            // event, and this test pins the *base* floor of 2.
+            birth_heavy_tail_p: 0.0,
             ..Config::default()
         };
         // No lineage may freeze: every birth gets the background, whatever the
@@ -1041,6 +1146,7 @@ mod tests {
     fn sub_epsilon_writes_cannot_suppress_the_background() {
         let phys = MutationPhysics {
             cells: 2.0,
+            heavy_p: 0.0,
             jump_p: 0.25,
             min_step: 1e-4,
             length_p: 0.0,
@@ -1070,6 +1176,7 @@ mod tests {
     fn mutation_load_is_independent_of_genome_length() {
         let phys = MutationPhysics {
             cells: 2.0,
+            heavy_p: 0.0,
             jump_p: 0.25,
             min_step: 1e-4,
             length_p: 0.0,
@@ -1093,6 +1200,89 @@ mod tests {
             (large - small).abs() < 0.4,
             "load scales with length: L=512 → {small}, L=8192 → {large}"
         );
+    }
+
+    /// `heavy_p = 0` must be the base physics *exactly* — same events, same
+    /// child — so the tail can be ablated without touching anything else.
+    #[test]
+    fn zero_heavy_p_is_the_base_dose_exactly() {
+        let base = MutationPhysics {
+            cells: 2.0,
+            heavy_p: 0.0,
+            jump_p: 0.25,
+            min_step: 1e-4,
+            length_p: 0.0,
+        };
+        let parent = vec![0.5f32; 512];
+        for seed in 0..32 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut child = parent.clone();
+            let before = pair_distance(&parent, &child);
+            let st = apply_residual_entropy(&mut rng, &mut child, &parent, base, 512, 512, before);
+            assert_eq!(st.mutation_events, 2, "seed {seed}");
+        }
+    }
+
+    /// The tail must be the documented power law: `P(K = 1) ≈ 0.29`, a real
+    /// share of draws in the 8..=31 coordinated-write band, the 64 cap never
+    /// exceeded, and the capped mean ≈ 14.6. Every one of those four is what
+    /// makes the operator a fast-GA tail rather than a second constant dose.
+    #[test]
+    fn heavy_dose_is_the_documented_power_law() {
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        const N: usize = 100_000;
+        let (mut ones, mut mid, mut sum, mut max) = (0usize, 0usize, 0usize, 0usize);
+        for _ in 0..N {
+            let k = heavy_dose(&mut rng);
+            assert!((1..=HEAVY_DOSE_MAX).contains(&k));
+            ones += usize::from(k == 1);
+            mid += usize::from((8..32).contains(&k));
+            sum += k;
+            max = max.max(k);
+        }
+        let f1 = ones as f64 / N as f64;
+        // P(K=1) = P(u > 1/sqrt(2)) = 1 - 0.7071.
+        assert!((f1 - 0.2929).abs() < 0.01, "P(K=1) = {f1}");
+        // P(8 <= K < 32) = 8^-0.5 - 32^-0.5 ≈ 0.177.
+        let fm = mid as f64 / N as f64;
+        assert!((fm - 0.177).abs() < 0.01, "P(8<=K<32) = {fm}");
+        assert_eq!(max, HEAVY_DOSE_MAX, "the cap must be reachable");
+        let mean = sum as f64 / N as f64;
+        // E[min(floor(u^-2), 64)] = sum_{k=1..64} k^-1/2 ≈ 14.6.
+        let expect: f64 = (1..=HEAVY_DOSE_MAX)
+            .map(|k| (k as f64).sqrt().recip())
+            .sum();
+        assert!((mean - expect).abs() < 0.15, "mean {mean} vs {expect:.2}");
+    }
+
+    /// Under the tail no birth is ever event-free — the no-freeze guarantee
+    /// weakens from "at least the base dose" to "at least one event", never to
+    /// zero — and the birth stream stays deterministic per (seed, stream id).
+    #[test]
+    fn heavy_births_still_mutate_and_replay_deterministically() {
+        let phys = MutationPhysics {
+            cells: 2.0,
+            heavy_p: 1.0,
+            jump_p: 0.25,
+            min_step: 1e-4,
+            length_p: 0.0,
+        };
+        let parent = vec![0.5f32; 512];
+        for seed in 0..64 {
+            let run = |seed: u64| {
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
+                let mut child = parent.clone();
+                let before = pair_distance(&parent, &child);
+                let st =
+                    apply_residual_entropy(&mut rng, &mut child, &parent, phys, 512, 512, before);
+                (child, st.mutation_events)
+            };
+            let (child_a, events_a) = run(seed);
+            let (child_b, events_b) = run(seed);
+            assert!(events_a >= 1);
+            assert_eq!(events_a, events_b);
+            assert_eq!(child_a, child_b, "seed {seed}: heavy birth not replayable");
+        }
     }
 
     /// Step magnitudes must span decades, not cluster at one scale: an address

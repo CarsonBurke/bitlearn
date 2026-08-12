@@ -29,13 +29,13 @@ fn byte_ports(g: &mut [f32]) {
 #[test]
 fn opcode_roundtrip() {
     // Named scalar opcodes 0..7, LERP at 9, HALT at 10, NLERP at 11,
-    // BLOCK_MAC at 15; reserved 8 and 12..14 → Nop.
-    for code in (0..=7u8).chain([9u8, 10, 11]) {
+    // indexed memory at 12/13, BLOCK_MAC at 15; reserved 8 and 14 → Nop.
+    for code in (0..=7u8).chain([9u8, 10, 11, 12, 13]) {
         let op = Opcode::from_u8(code);
         let cell = encode_opcode(op);
         assert_eq!(decode_opcode(cell), op);
     }
-    for code in [8u8, 12, 13, 14] {
+    for code in [8u8, 14] {
         assert_eq!(Opcode::from_u8(code), Opcode::Nop);
         // Bin center of reserved slot still decodes as Nop.
         let cell = (code as f32 + 0.5) / NUM_OPCODES as f32;
@@ -195,13 +195,16 @@ fn live_address_fraction_rises_with_length() {
 }
 
 /// The property the quadratic relative map exists to provide: at any length,
-/// from any instruction, **every** cell of the tape is nameable.
+/// from any instruction, every cell of the tape has a nameable **neighbor**
+/// within the coarsest rung spacing — the far map is quadratic (`384 + j²`),
+/// so its rungs are up to 255 cells apart and exact far addressing is not
+/// promised (see `ADDR_MAX_REACH` in `chem::isa`).
 ///
-/// This is what the old linear ±512 reach could not do — at `n_max` a
-/// head-resident program could form addresses for 1024 of 16384 cells, so an
+/// The *span* is what the old linear ±512 reach could not provide — at `n_max`
+/// a head-resident program could form addresses for 1024 of 16384 cells, so an
 /// appended duplicate was outside its entire address space by construction.
 #[test]
-fn every_cell_is_nameable_from_anywhere() {
+fn every_cell_has_a_nameable_neighbor_within_the_coarsest_rung() {
     let n = bitlearn::config::ABSOLUTE_N_MAX;
     for ip in [0usize, 340, 1024, 8192, n - 1] {
         for target in [0usize, 1, 1023, 1024, 5000, n / 2, n - 1] {
@@ -1082,9 +1085,15 @@ fn a_dangling_tile_op_costs_the_same_as_a_live_one() {
     let mut m = Machine::from_genome(&short, 1000);
     assert_eq!(m.run_ops(opt), opt, "dangling tile op was not charged");
     assert_eq!(m.null_ops, 1, "dangling tile op must count as inert");
-    // …and it is unaffordable below that, exactly like a live one.
+    // …and below that price it is stalled over — one unit charged, never
+    // executed — exactly like a live one.
     let mut m = Machine::from_genome(&short, 1000);
-    assert_eq!(m.run_ops(opt - 1), 0);
+    m.run_ops(opt - 1);
+    assert_eq!(m.stalled_ops, 1, "an unpayable dangling tile op must stall");
+    assert_eq!(
+        m.null_ops, 0,
+        "a stalled word never ran, so it is not inert"
+    );
 
     // Grow the tape until every base resolves: the charge is unchanged.
     let long = build(1024);
@@ -1096,4 +1105,8 @@ fn a_dangling_tile_op_costs_the_same_as_a_live_one() {
         "growth changed what the same word costs"
     );
     assert_eq!(m.null_ops, 0);
+    // …and the stall behaviour below the price is unchanged by growth too.
+    let mut m = Machine::from_genome(&long, 1000);
+    m.run_ops(opt - 1);
+    assert_eq!(m.stalled_ops, 1, "growth changed the stall behaviour");
 }

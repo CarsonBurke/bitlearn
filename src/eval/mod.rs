@@ -6,9 +6,11 @@ mod cuda;
 
 use crate::config::{Config, Device};
 use crate::data::BitSlice;
-use crate::fitness::{AgentScore, CaseErrors, CasePartition};
+use crate::fitness::AgentScore;
 
-pub use cpu::{evaluate_pop_cpu, evaluate_pop_cpu_cases};
+pub use cpu::{
+    evaluate_pop_cpu, evaluate_pop_cpu_cross_byte_ablated, evaluate_pop_cpu_cross_byte_l1,
+};
 
 /// Whether a CUDA device is present and the kernel loaded.
 ///
@@ -26,57 +28,14 @@ pub fn cuda_available() -> bool {
     }
 }
 
-/// One generation's evaluation: scalar scores plus, when lexicase selection is
-/// running, the per-case errors those scores aggregate.
-#[derive(Debug, Clone, Default)]
-pub struct PopEval {
-    pub scores: Vec<AgentScore>,
-    pub cases: CaseErrors,
-}
-
 /// Score every genome; returns per-agent selection bundles (lower `score` better).
 pub fn evaluate_pop(
     genomes: &[Vec<f32>],
     stream: &BitSlice<'_>,
     cfg: &Config,
 ) -> anyhow::Result<Vec<AgentScore>> {
-    evaluate_pop_cases(genomes, stream, cfg, 0, CasePartition::default()).map(|e| e.scores)
-}
-
-/// [`evaluate_pop`], additionally splitting each life's code length across
-/// `n_cases` cases of the window, cut by `case_mode` (see [`CaseErrors`]).
-///
-/// `n_cases == 0` skips the extra output entirely, so the default rank scheme
-/// pays nothing for lexicase existing.
-pub fn evaluate_pop_cases(
-    genomes: &[Vec<f32>],
-    stream: &BitSlice<'_>,
-    cfg: &Config,
-    n_cases: usize,
-    case_mode: CasePartition,
-) -> anyhow::Result<PopEval> {
-    // The CUDA kernel accumulates cases in a fixed per-thread `double[MAX_CASES]`,
-    // so a larger `n_cases` is an out-of-bounds device write that produces no
-    // error and no CPU-side symptom. `Config::validate` catches it for a
-    // configured run, but this function takes `n_cases` as a bare argument and is
-    // called directly by tests and examples, so the bound is enforced where the
-    // value is actually used.
-    anyhow::ensure!(
-        n_cases <= crate::config::MAX_LEXICASE_CASES,
-        "n_cases {n_cases} exceeds MAX_LEXICASE_CASES {}",
-        crate::config::MAX_LEXICASE_CASES
-    );
-    let n_bits = stream.n_bits();
-    let finish = |scores: Vec<AgentScore>, nll: Vec<f64>| PopEval {
-        cases: CaseErrors::from_case_nll(n_cases, n_bits, case_mode, &nll, &scores),
-        scores,
-    };
-    let on_cpu = || {
-        let (s, nll) = evaluate_pop_cpu_cases(genomes, stream, cfg, n_cases, case_mode);
-        finish(s, nll)
-    };
     match cfg.device {
-        Device::Cpu => Ok(on_cpu()),
+        Device::Cpu => Ok(evaluate_pop_cpu(genomes, stream, cfg)),
         // Explicit `--device cuda` does **not** fall back. Silently running on
         // CPU turns a GPU-sized run into one that will not finish, and it makes
         // every CUDA/CPU parity test compare CPU against CPU and pass green
@@ -85,12 +44,8 @@ pub fn evaluate_pop_cases(
         Device::Cuda => {
             #[cfg(feature = "cuda")]
             {
-                let (s, nll) =
-                    cuda::evaluate_pop_cuda_cases(genomes, stream, cfg, n_cases, case_mode)
-                        .map_err(|e| {
-                            e.context("cuda eval failed (--device cuda does not fall back)")
-                        })?;
-                Ok(finish(s, nll))
+                cuda::evaluate_pop_cuda(genomes, stream, cfg)
+                    .map_err(|e| e.context("cuda eval failed (--device cuda does not fall back)"))
             }
             #[cfg(not(feature = "cuda"))]
             {
@@ -101,13 +56,84 @@ pub fn evaluate_pop_cases(
             #[cfg(feature = "cuda")]
             {
                 if cuda::cuda_available() {
-                    match cuda::evaluate_pop_cuda_cases(genomes, stream, cfg, n_cases, case_mode) {
-                        Ok((s, nll)) => return Ok(finish(s, nll)),
+                    match cuda::evaluate_pop_cuda(genomes, stream, cfg) {
+                        Ok(s) => return Ok(s),
                         Err(e) => eprintln!("cuda auto failed ({e}); using CPU"),
                     }
                 }
             }
-            Ok(on_cpu())
+            Ok(evaluate_pop_cpu(genomes, stream, cfg))
+        }
+    }
+}
+
+/// Score every genome after causally masking sensor history preceding the
+/// current byte. Used by the QD behavior descriptor, never by fitness.
+pub fn evaluate_pop_cross_byte_ablated(
+    genomes: &[Vec<f32>],
+    stream: &BitSlice<'_>,
+    cfg: &Config,
+) -> anyhow::Result<Vec<AgentScore>> {
+    match cfg.device {
+        Device::Cpu => Ok(evaluate_pop_cpu_cross_byte_ablated(genomes, stream, cfg)),
+        Device::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                cuda::evaluate_pop_cuda_cross_byte_ablated(genomes, stream, cfg).map_err(|e| {
+                    e.context("cuda ablated eval failed (--device cuda does not fall back)")
+                })
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                anyhow::bail!("binary built without `cuda` feature")
+            }
+        }
+        Device::Auto => {
+            #[cfg(feature = "cuda")]
+            {
+                if cuda::cuda_available() {
+                    if let Ok(s) = cuda::evaluate_pop_cuda_cross_byte_ablated(genomes, stream, cfg)
+                    {
+                        return Ok(s);
+                    }
+                }
+            }
+            Ok(evaluate_pop_cpu_cross_byte_ablated(genomes, stream, cfg))
+        }
+    }
+}
+
+/// Mean per-bit L1 prediction change under causal removal of lag-8-and-older
+/// history. Used only as a QD behavior descriptor, never as fitness.
+pub fn evaluate_pop_cross_byte_l1(
+    genomes: &[Vec<f32>],
+    stream: &BitSlice<'_>,
+    cfg: &Config,
+) -> anyhow::Result<Vec<f64>> {
+    match cfg.device {
+        Device::Cpu => Ok(evaluate_pop_cpu_cross_byte_l1(genomes, stream, cfg)),
+        Device::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                cuda::evaluate_pop_cuda_cross_byte_l1(genomes, stream, cfg).map_err(|e| {
+                    e.context("cuda causal-L1 eval failed (--device cuda does not fall back)")
+                })
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                anyhow::bail!("binary built without `cuda` feature")
+            }
+        }
+        Device::Auto => {
+            #[cfg(feature = "cuda")]
+            {
+                if cuda::cuda_available() {
+                    if let Ok(d) = cuda::evaluate_pop_cuda_cross_byte_l1(genomes, stream, cfg) {
+                        return Ok(d);
+                    }
+                }
+            }
+            Ok(evaluate_pop_cpu_cross_byte_l1(genomes, stream, cfg))
         }
     }
 }

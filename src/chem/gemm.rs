@@ -52,7 +52,16 @@ pub fn gemm_waste_milli(n: usize, a_base: usize, b_base: usize, c_base: usize) -
         }
     }
     let span = tile_span();
-    let overlap = |x: usize, y: usize| x < y.saturating_add(span) && y < x.saturating_add(span);
+    // Tile footprints are circular arcs — `tile_index` wraps past `n` — so
+    // overlap has to be tested circularly too. The old linear test
+    // `x < y + span && y < x + span` missed exactly the aliased case the
+    // pre-op snapshot in [`write_tile_mac`] exists for: a tile wrapping past
+    // the end lands on low addresses the linear test calls far away.
+    let m = n.max(1);
+    let overlap = |x: usize, y: usize| {
+        let d = (x % m + m - y % m) % m;
+        d < span || m - d < span
+    };
     if overlap(c_base, a_base) || overlap(c_base, b_base) {
         w = w.saturating_mul(5) / 4;
     }
@@ -84,11 +93,14 @@ pub fn block_mac_cost_optimal() -> usize {
 /// bases — 2160, i.e. 33.75× the optimal 64.
 ///
 /// This is a floor on any op budget that must be able to *finish*. Because
-/// [`crate::chem::Machine::run_ops`] refuses an unaffordable instruction with
-/// the IP unchanged, a budget below this number has words it can never afford
-/// from a full tank, and a driver holding one aborts at instruction 0 with
-/// everything unspent — indistinguishable, in the readout, from a program that
-/// ran to completion and did nothing. See `run_replication_chemistry`.
+/// [`crate::chem::Machine::run_ops`] parks (IP unchanged) on a word priced
+/// above the **remaining life budget**, a driver whose tank starts below this
+/// number has words it can never afford at all, and one at the entry aborts
+/// the phase at instruction 0 with everything unspent — indistinguishable, in
+/// the readout, from a program that ran to completion and did nothing. See
+/// `run_replication_chemistry`. (A word priced above the per-call *offer* is a
+/// different case — `run_ops` stalls over it — but the exact-price drivers
+/// this floor protects never present one.)
 #[inline]
 pub fn block_mac_cost_max() -> usize {
     let flops = (K_TILE * K_TILE * K_TILE) as u64;
@@ -269,6 +281,21 @@ mod tests {
             let v = c[2 * span + i];
             assert!((0.0..=1.0).contains(&v), "cell {i} = {v}");
         }
+    }
+
+    /// A tile at the end of the tape wraps onto the low addresses, so it can
+    /// alias a tile parked there. The linear overlap test called those two
+    /// disjoint — the one geometry `write_tile_mac`'s pre-op snapshot exists
+    /// for was the one geometry the cost model didn't charge.
+    #[test]
+    fn a_wrapping_tile_that_aliases_low_cells_pays_the_overlap_penalty() {
+        let n = 1024;
+        // C at n−1 wraps onto cells 0..255; A at 0 sits inside that footprint.
+        let aliased = gemm_waste_milli(n, 0, 512, n - 1);
+        // Same geometry with A moved just past the wrapped footprint.
+        let clear = gemm_waste_milli(n, 256, 512, n - 1);
+        assert_eq!(clear, 3000, "misaligned + non-contiguous C");
+        assert_eq!(aliased, clear * 5 / 4);
     }
 
     #[test]

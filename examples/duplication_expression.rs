@@ -41,7 +41,7 @@
 //! Run: `cargo run --release --example duplication_expression [genome.json]`
 
 use bitlearn::config::{Config, ABSOLUTE_N_MAX, BULK_START};
-use bitlearn::data::{CpSlice, CpStream};
+use bitlearn::data::{BitSlice, ByteStream};
 use bitlearn::fitness::score_genome_bpb;
 use bitlearn::genome::length_step;
 use bitlearn::genome::seeds::{
@@ -66,7 +66,7 @@ struct Reading {
     bpb: f64,
 }
 
-fn read(g: &[f32], window: &CpSlice<'_>, cfg: &Config) -> Reading {
+fn read(g: &[f32], window: &BitSlice<'_>, cfg: &Config) -> Reading {
     let p = probe_program(g, window, 0, cfg.hard_ops_budget, 256);
     Reading {
         eff_len: p.eff_prog_len,
@@ -80,7 +80,7 @@ fn main() -> anyhow::Result<()> {
     let corpus = bitlearn::data::load_corpus(std::path::Path::new(
         "../parameter-golf/data/tokenizer_corpus",
     ))?;
-    let stream: &CpStream = &corpus.stream;
+    let stream: &ByteStream = &corpus.stream;
     let window = stream.slice_bytes_in_range(0, stream.n_cp(), 4096);
     let cfg = Config::default();
 

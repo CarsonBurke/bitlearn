@@ -12,7 +12,4 @@ pub use baseline::{
 pub use bpb::{
     bits_per_byte, score_genome, score_genome_bpb, score_genome_full, score_genome_windowed_full,
 };
-pub use score::{
-    case_bit_count, case_of_bit, compute_granted, description_rent, selection_score, AgentScore,
-    CaseErrors, CasePartition, LifeCost,
-};
+pub use score::{compute_granted, description_rent, selection_score, AgentScore, LifeCost};
