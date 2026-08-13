@@ -449,8 +449,8 @@ fn block_mac_cpu_cuda_tile_parity() {
 /// sensor writes, opcode/operand fetch from dirty sensor cells, and the reset of
 /// those dirty cells at the following step.
 #[test]
-fn virtual_sensor_self_modifying_code_cpu_cuda_parity() {
-    if !gpu_or_skip("virtual_sensor_self_modifying_code_cpu_cuda_parity") {
+fn eager_sensor_self_modifying_code_cpu_cuda_parity() {
+    if !gpu_or_skip("eager_sensor_self_modifying_code_cpu_cuda_parity") {
         return;
     }
 
@@ -489,8 +489,9 @@ fn virtual_sensor_self_modifying_code_cpu_cuda_parity() {
     g[jmp_at + 2] = encode_addr_at(SENSOR_BASE, jmp_at);
     g[jmp_at + 3] = encode_addr_at(0, jmp_at);
 
-    let stream =
-        ByteStream::from_str("virtual sensors must preserve self modifying execution across steps");
+    let stream = ByteStream::from_str(
+        "sensor injection must preserve self modifying execution across steps",
+    );
     let sl = stream.slice(0, stream.n_cp());
     let mut cpu_cfg = cfg_dev(Device::Cpu);
     let mut gpu_cfg = cfg_dev(Device::Cuda);
@@ -501,13 +502,13 @@ fn virtual_sensor_self_modifying_code_cpu_cuda_parity() {
     let genomes = vec![g];
     let cpu = evaluate_pop_cpu(&genomes, &sl, &cpu_cfg);
     let Some(gpu) = gpu_ok(
-        "virtual_sensor_self_modifying_code_cpu_cuda_parity",
+        "eager_sensor_self_modifying_code_cpu_cuda_parity",
         evaluate_pop(&genomes, &sl, &gpu_cfg),
     ) else {
         return;
     };
-    assert_description_parity(&cpu, &gpu, "virtual_sensor_self_modifying_code");
-    assert_behavior_parity(&cpu, &gpu, "virtual_sensor_self_modifying_code");
+    assert_description_parity(&cpu, &gpu, "eager_sensor_self_modifying_code");
+    assert_behavior_parity(&cpu, &gpu, "eager_sensor_self_modifying_code");
     assert_eq!(cpu[0].ops_executed, gpu[0].ops_executed);
     assert!(
         (cpu[0].bpb - gpu[0].bpb).abs() < 1e-4,
@@ -523,8 +524,8 @@ fn virtual_sensor_self_modifying_code_cpu_cuda_parity() {
 /// step. C starts at the sensor patch; the following Copy exposes C[0] through
 /// the scored motor.
 #[test]
-fn block_mac_virtual_sensor_overlap_cpu_cuda_parity() {
-    if !gpu_or_skip("block_mac_virtual_sensor_overlap_cpu_cuda_parity") {
+fn block_mac_eager_sensor_overlap_cpu_cuda_parity() {
+    if !gpu_or_skip("block_mac_eager_sensor_overlap_cpu_cuda_parity") {
         return;
     }
 
@@ -573,13 +574,13 @@ fn block_mac_virtual_sensor_overlap_cpu_cuda_parity() {
     let genomes = vec![g];
     let cpu = evaluate_pop_cpu(&genomes, &sl, &cpu_cfg);
     let Some(gpu) = gpu_ok(
-        "block_mac_virtual_sensor_overlap_cpu_cuda_parity",
+        "block_mac_eager_sensor_overlap_cpu_cuda_parity",
         evaluate_pop(&genomes, &sl, &gpu_cfg),
     ) else {
         return;
     };
-    assert_description_parity(&cpu, &gpu, "block_mac_virtual_sensor_overlap");
-    assert_behavior_parity(&cpu, &gpu, "block_mac_virtual_sensor_overlap");
+    assert_description_parity(&cpu, &gpu, "block_mac_eager_sensor_overlap");
+    assert_behavior_parity(&cpu, &gpu, "block_mac_eager_sensor_overlap");
     assert_eq!(cpu[0].ops_executed, gpu[0].ops_executed);
     assert!(
         (cpu[0].bpb - gpu[0].bpb).abs() < 1e-4,

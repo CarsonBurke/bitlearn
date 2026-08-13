@@ -261,95 +261,29 @@ __device__ __forceinline__ uint32_t ops_granted(int share, int n_steps, int hard
 // Cell-major: C[cell * pop + agent]
 #define CAT(base, cell, agent, pop) ((base)[(size_t)(cell) * (size_t)(pop) + (size_t)(agent)])
 
-// Per-step virtual sensor overlay. The harness logically replaces the whole
-// 168-cell patch before every instruction runs, but materialising that state
-// costs 168 coalesced workspace stores per prediction step. Keep the injected
-// view implicit instead: a read computes its corpus/absent value, while a
-// program write stores into the ordinary workspace and marks that slot dirty
-// for the remainder of this step. Six words cover ceil(168/32) slots and are
-// deliberately local to one agent so nvcc can scalarise them into registers.
-struct SensorPatch {
-    const uint8_t* bits;
-    int n_bits;
-    int pos;
-    int s_bits;
-    int ablate_cross_byte_history;
-    // Named scalars rather than an indexed array: nvcc can keep these in
-    // registers even though the sensor slot is dynamic. An array here spills
-    // the entire overlay state to thread-local memory.
-    uint32_t dirty0;
-    uint32_t dirty1;
-    uint32_t dirty2;
-    uint32_t dirty3;
-    uint32_t dirty4;
-    uint32_t dirty5;
-};
-
-__device__ __forceinline__ int sensor_slot(int cell) {
-    int slot = cell - SENSOR_BASE;
-    return (slot >= 0 && slot < SENSOR_CELLS) ? slot : -1;
-}
-
-__device__ __forceinline__ int sensor_is_dirty(const SensorPatch* S, int slot) {
-    uint32_t word;
-    switch (slot >> 5) {
-        case 0: word = S->dirty0; break;
-        case 1: word = S->dirty1; break;
-        case 2: word = S->dirty2; break;
-        case 3: word = S->dirty3; break;
-        case 4: word = S->dirty4; break;
-        default: word = S->dirty5; break;
-    }
-    return (word & (1u << (slot & 31))) != 0;
-}
-
-__device__ __forceinline__ void sensor_mark_dirty(SensorPatch* S, int slot) {
-    uint32_t bit = 1u << (slot & 31);
-    switch (slot >> 5) {
-        case 0: S->dirty0 |= bit; break;
-        case 1: S->dirty1 |= bit; break;
-        case 2: S->dirty2 |= bit; break;
-        case 3: S->dirty3 |= bit; break;
-        case 4: S->dirty4 |= bit; break;
-        default: S->dirty5 |= bit; break;
-    }
-}
-
-/// Read one machine cell through the current step's virtual sensor overlay.
-/// This is the only value-load primitive used by the interpreter, including
-/// instruction fetch and BlockMac tiles: code is allowed to execute in the
-/// sensor patch, and a tile is allowed to overlap it.
-__device__ __forceinline__ float load_cell(
-    const float* C, int agent, int pop, int cell, const SensorPatch* S
+/// Materialise the harness sensor view once per prediction step. Cell-major
+/// layout makes each slot a coalesced warp store. This is deliberately eager:
+/// the former virtual overlay put sensor-range and dirty-mask branches on every
+/// VM load/store, expanding the hot interpreter PTX by 2.5x and slowing normal
+/// populations more than the avoided stores saved.
+__device__ __forceinline__ void inject_sensor_bits(
+    float* C, int agent, int pop,
+    const uint8_t* bits, int n_bits, int pos, int s_bits,
+    int ablate_cross_byte_history
 ) {
-    int slot = sensor_slot(cell);
-    if (slot < 0 || sensor_is_dirty(S, slot))
-        return CAT(C, cell, agent, pop);
-
-    // Unused slots and history before the start of the stream carry the absent
-    // marker. This mirrors Machine::inject_sensor_bits exactly.
-    if (slot >= S->s_bits) return 0.5f;
-    int stream_i = S->pos - S->s_bits + slot;
-    if (stream_i < 0 || stream_i >= S->n_bits) return 0.5f;
-
-    // Causal ablation preserves the newest truth and the revealed prefix of
-    // the current byte, replacing lag-8-and-older history with the same absent
-    // marker as the eager implementation.
-    int phase = S->pos & 7;
+    int phase = pos & 7;
     int preserve = phase > 0 ? phase : 1;
-    if (S->ablate_cross_byte_history && stream_i < S->pos - preserve)
-        return 0.5f;
-    return S->bits[stream_i] != 0 ? 1.0f : 0.0f;
-}
-
-/// Store one machine cell, making a sensor write override the injected view
-/// until the next step resets the six dirty words.
-__device__ __forceinline__ void store_cell(
-    float* C, int agent, int pop, int cell, float value, SensorPatch* S
-) {
-    CAT(C, cell, agent, pop) = value;
-    int slot = sensor_slot(cell);
-    if (slot >= 0) sensor_mark_dirty(S, slot);
+    for (int slot = 0; slot < SENSOR_CELLS; ++slot) {
+        float value = 0.5f;
+        if (slot < s_bits) {
+            int stream_i = pos - s_bits + slot;
+            bool present = stream_i >= 0 && stream_i < n_bits;
+            bool preserved = !ablate_cross_byte_history || stream_i >= pos - preserve;
+            if (present && preserved)
+                value = bits[stream_i] != 0 ? 1.0f : 0.0f;
+        }
+        CAT(C, SENSOR_BASE + slot, agent, pop) = value;
+    }
 }
 
 __device__ __forceinline__ int tile_index(int base, int i, int j, int n) {
@@ -375,20 +309,16 @@ __device__ __forceinline__ void note_write(uint8_t* M, int agent, int pop, int i
 // Must match chem/gemm.rs::write_tile_mac exactly (see tests/gpu_parity.rs).
 // Returns 1 if any written cell was IP_IDX.
 __device__ int exec_block_mac(float* C, int agent, int pop, int n,
-                              int c_base, int a_base, int b_base,
-                              SensorPatch* S) {
+                              int c_base, int a_base, int b_base) {
     float a_tile[K_TILE * K_TILE];
     float b_tile[K_TILE * K_TILE];
     float c_tile[K_TILE * K_TILE];
     for (int i = 0; i < K_TILE; ++i) {
         for (int j = 0; j < K_TILE; ++j) {
             int t = i * K_TILE + j;
-            a_tile[t] = clamp01f(load_cell(
-                C, agent, pop, tile_index(a_base, i, j, n), S));
-            b_tile[t] = clamp01f(load_cell(
-                C, agent, pop, tile_index(b_base, i, j, n), S));
-            c_tile[t] = clamp01f(load_cell(
-                C, agent, pop, tile_index(c_base, i, j, n), S));
+            a_tile[t] = clamp01f(CAT(C, tile_index(a_base, i, j, n), agent, pop));
+            b_tile[t] = clamp01f(CAT(C, tile_index(b_base, i, j, n), agent, pop));
+            c_tile[t] = clamp01f(CAT(C, tile_index(c_base, i, j, n), agent, pop));
         }
     }
     const float inv_k = 1.0f / (float)K_TILE;
@@ -401,9 +331,8 @@ __device__ int exec_block_mac(float* C, int agent, int pop, int n,
                      * (2.0f * b_tile[p * K_TILE + j] - 1.0f);
             }
             int idx = tile_index(c_base, i, j, n);
-            store_cell(
-                C, agent, pop, idx,
-                clamp01f(c_tile[i * K_TILE + j] + dot * inv_k), S);
+            CAT(C, idx, agent, pop) =
+                clamp01f(c_tile[i * K_TILE + j] + dot * inv_k);
             if (idx == IP_IDX) wrote_ip = 1;
         }
     }
@@ -417,31 +346,22 @@ __device__ int exec_block_mac(float* C, int agent, int pop, int n,
 // the remainder stops the loop with the IP unchanged for a retry next step.
 // Must match Machine::run_ops in src/chem/machine.rs exactly.
 __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
-                       int* ops_left, SensorPatch* S) {
+                       int* ops_left) {
     if (n < 4 || ops <= 0 || *ops_left <= 0) return 0;
     int spent = 0;
-    int hard_ip = decode_ip(load_cell(C, agent, pop, IP_IDX, S), n);
+    int hard_ip = decode_ip(CAT(C, IP_IDX, agent, pop), n);
     while (spent < ops && *ops_left > 0) {
         int ip = hard_ip;
-        float op_cell = load_cell(C, agent, pop, ip, S);
-        float d_cell  = load_cell(C, agent, pop, (ip + 1) % n, S);
-        float a_cell  = load_cell(C, agent, pop, (ip + 2) % n, S);
-        float b_cell  = load_cell(C, agent, pop, (ip + 3) % n, S);
+        float op_cell = CAT(C, ip, agent, pop);
+        float d_cell  = CAT(C, (ip + 1) % n, agent, pop);
+        float a_cell  = CAT(C, (ip + 2) % n, agent, pop);
+        float b_cell  = CAT(C, (ip + 3) % n, agent, pop);
         // All three operands decode against the same instruction `ip`, so
         // aliasing by equal cell value resolves to one address and one liveness.
         int opcode = decode_opcode(op_cell);
         int d = decode_addr(d_cell, ip, n);
         int a = decode_addr(a_cell, ip, n);
         int b = decode_addr(b_cell, ip, n);
-        int index = (b >= 0)
-            ? decode_index(load_cell(C, agent, pop, b, S))
-            : 0;
-        int indexed_target = -1;
-        int indexed_base = opcode == OP_INDEXED_LOAD ? a
-                         : opcode == OP_INDEXED_STORE ? d
-                         : -1;
-        if (indexed_base >= 0 && index <= n - 1 - indexed_base)
-            indexed_target = indexed_base + index;
         int mac_ok = (d >= 0 && a >= 0 && b >= 0);
         // A tile op with any base dangling computes nothing but is still
         // charged the optimal 64 — cost is a property of the instruction, not
@@ -465,7 +385,7 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
             for (int k = 1; k < 4; ++k)
                 note_read(M, agent, pop, (ip + k) % n, ROLE_ADDRESS);
             hard_ip = (ip + 4) % n;
-            store_cell(C, agent, pop, IP_IDX, encode_ip(hard_ip), S);
+            CAT(C, IP_IDX, agent, pop) = encode_ip(hard_ip);
             spent += 1;
             *ops_left -= 1;
             continue;
@@ -473,6 +393,20 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
         if (cost > *ops_left || cost > ops - spent) {
             break;
         }
+
+        float ca = (a >= 0) ? CAT(C, a, agent, pop) : NULL_READ;
+        float cb = (b >= 0) ? CAT(C, b, agent, pop) : NULL_READ;
+        // Reuse `cb`: it is already the index-register value for indexed
+        // instructions. The first implementation loaded that cell twice.
+        int index = (opcode == OP_INDEXED_LOAD || opcode == OP_INDEXED_STORE)
+            ? decode_index(cb)
+            : 0;
+        int indexed_target = -1;
+        int indexed_base = opcode == OP_INDEXED_LOAD ? a
+                         : opcode == OP_INDEXED_STORE ? d
+                         : -1;
+        if (indexed_base >= 0 && index <= n - 1 - indexed_base)
+            indexed_target = indexed_base + index;
 
         // The instruction word is read the moment it executes: opcode plus
         // three operand cells, whether or not they resolve. Charged after the
@@ -522,14 +456,11 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
                 break;
         }
 
-        float ca = (a >= 0) ? load_cell(C, agent, pop, a, S) : NULL_READ;
-        float cb = (b >= 0) ? load_cell(C, agent, pop, b, S) : NULL_READ;
-
         if (opcode == OP_JMP || opcode == OP_HALT) {
             // JMP/HALT read only src_a, so dest/src_b are never liveness fuses
             // for them; a dangling target falls through to the next word.
             hard_ip = (a >= 0) ? a : (ip + 4) % n;
-            store_cell(C, agent, pop, IP_IDX, encode_ip(hard_ip), S);
+            CAT(C, IP_IDX, agent, pop) = encode_ip(hard_ip);
             spent += cost;
             *ops_left -= cost;
             // HALT is JMP + end-of-step: the organism picks where its share
@@ -542,7 +473,7 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
         // A dangling destination drops the write; the instruction still runs
         // and is still charged. See NULL_READ in chem/isa.rs for why this is
         // not a skip.
-        #define STORE(v) do { if (d >= 0) { store_cell(C, agent, pop, d, (v), S); note_write(M, agent, pop, d); wrote_ip = (d == IP_IDX); } } while (0)
+        #define STORE(v) do { if (d >= 0) { CAT(C, d, agent, pop) = (v); note_write(M, agent, pop, d); wrote_ip = (d == IP_IDX); } } while (0)
         switch (opcode) {
             case OP_NOP: break;
             case OP_COPY:
@@ -565,33 +496,33 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
                 break;
             case OP_NLERP: {
                 // dest += ((1 − src_a) − dest)·src_b. See Opcode::NLerp.
-                float cd = (d >= 0) ? load_cell(C, agent, pop, d, S) : NULL_READ;
+                float cd = (d >= 0) ? CAT(C, d, agent, pop) : NULL_READ;
                 STORE(clamp01f(cd + ((1.0f - ca) - cd) * cb));
                 break;
             }
             case OP_LERP: {
                 // dest += (src_a − dest)·src_b. See Opcode::Lerp in chem/isa.rs.
-                float cd = (d >= 0) ? load_cell(C, agent, pop, d, S) : NULL_READ;
+                float cd = (d >= 0) ? CAT(C, d, agent, pop) : NULL_READ;
                 STORE(clamp01f(cd + (ca - cd) * cb));
                 break;
             }
             case OP_INDEXED_LOAD: {
                 float value = indexed_target >= 0
-                    ? load_cell(C, agent, pop, indexed_target, S)
+                    ? CAT(C, indexed_target, agent, pop)
                     : NULL_READ;
                 STORE(value);
                 break;
             }
             case OP_INDEXED_STORE:
                 if (indexed_target >= 0) {
-                    store_cell(C, agent, pop, indexed_target, ca, S);
+                    CAT(C, indexed_target, agent, pop) = ca;
                     note_write(M, agent, pop, indexed_target);
                     wrote_ip = indexed_target == IP_IDX;
                 }
                 break;
             case OP_BLOCK_MAC:
                 if (mac_ok) {
-                    wrote_ip = exec_block_mac(C, agent, pop, n, d, a, b, S);
+                    wrote_ip = exec_block_mac(C, agent, pop, n, d, a, b);
                     for (int ti = 0; ti < K_TILE; ++ti)
                         for (int tj = 0; tj < K_TILE; ++tj)
                             note_write(M, agent, pop, tile_index(d, ti, tj, n));
@@ -607,12 +538,12 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
             // instruction (dangling -> fall through), then canonicalised.
             // Mirrors Machine::run_ops; decode_ip here would make computed
             // jumps fraction-of-L and break growth invariance.
-            int t = decode_addr(load_cell(C, agent, pop, IP_IDX, S), ip, n);
+            int t = decode_addr(CAT(C, IP_IDX, agent, pop), ip, n);
             hard_ip = (t >= 0) ? t : ((ip + 4) % n);
         } else {
             hard_ip = (ip + 4) % n;
         }
-        store_cell(C, agent, pop, IP_IDX, encode_ip(hard_ip), S);
+        CAT(C, IP_IDX, agent, pop) = encode_ip(hard_ip);
         spent += cost;
         *ops_left -= cost;
     }
@@ -663,7 +594,7 @@ void eval_agents(
         CAT(c_workspace, i, agent, pop) = CAT(genomes, i, agent, pop);
         // The eager harness overwrites every sensor slot before the first
         // possible program read. Mark that once per life; the written bit is
-        // persistent trace state, while sensor values themselves are virtual.
+        // persistent trace state; eager injection supplies sensor values.
         CAT(meta, i, agent, pop) =
             (i >= SENSOR_BASE && i < SENSOR_BASE + SENSOR_CELLS)
                 ? (uint8_t)META_WRITTEN
@@ -690,21 +621,11 @@ void eval_agents(
         int m_bits = decode_width(CAT(c_workspace, K_OUT_IDX, agent, pop), MOTOR_BITS_MAX);
         int remaining = n_bits - pos;
 
-        SensorPatch sensors;
-        sensors.bits = bits;
-        sensors.n_bits = n_bits;
-        sensors.pos = pos;
-        sensors.s_bits = s_bits;
-        sensors.ablate_cross_byte_history = ablate_cross_byte_history;
-        sensors.dirty0 = 0;
-        sensors.dirty1 = 0;
-        sensors.dirty2 = 0;
-        sensors.dirty3 = 0;
-        sensors.dirty4 = 0;
-        sensors.dirty5 = 0;
+        inject_sensor_bits(
+            c_workspace, agent, pop, bits, n_bits, pos, s_bits,
+            ablate_cross_byte_history);
         int this_step = share < ops_left ? share : ops_left;
-        ops_done += run_ops(
-            c_workspace, meta, agent, pop, L, this_step, &ops_left, &sensors);
+        ops_done += run_ops(c_workspace, meta, agent, pop, L, this_step, &ops_left);
 
         int take = m_bits < remaining ? m_bits : remaining;
         if (take <= 0) break;

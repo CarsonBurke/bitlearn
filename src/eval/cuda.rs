@@ -91,17 +91,49 @@ fn length_cohorts(genomes: &[Vec<f32>]) -> Vec<Vec<usize>> {
         .map(|(i, g)| (g.len().max(1).next_power_of_two(), i))
         .collect::<Vec<_>>();
     keyed.sort_unstable();
-    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
     for (key, i) in keyed {
-        if out
+        if buckets
             .last()
             .and_then(|bucket| bucket.first())
             .map(|&first| genomes[first].len().max(1).next_power_of_two())
             != Some(key)
         {
-            out.push(Vec::new());
+            buckets.push(Vec::new());
         }
-        out.last_mut().unwrap().push(i);
+        buckets.last_mut().unwrap().push(i);
+    }
+
+    // Separate launches preserve memory for extreme raggedness (the 9K low5
+    // species among 1K tapes), but synchronously launching every adjacent
+    // power-of-two bucket can leave only a handful of blocks resident. Merge
+    // neighbouring buckets when one launch costs at most 50% padding over the
+    // actual cells. This recovers cross-bucket occupancy for ordinary gradual
+    // growth while still isolating architectural outliers.
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for bucket in buckets {
+        let Some(prev) = out.last_mut() else {
+            out.push(bucket);
+            continue;
+        };
+        let active_cells = prev
+            .iter()
+            .chain(&bucket)
+            .map(|&i| genomes[i].len())
+            .sum::<usize>();
+        let merged_pop = prev.len() + bucket.len();
+        let merged_stride = prev
+            .iter()
+            .chain(&bucket)
+            .map(|&i| genomes[i].len())
+            .max()
+            .unwrap_or(0);
+        let padded_cells = merged_pop.saturating_mul(merged_stride);
+        if padded_cells.saturating_mul(2) <= active_cells.saturating_mul(3) {
+            prev.extend(bucket);
+        } else {
+            out.push(bucket);
+        }
     }
     out
 }
@@ -616,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn ragged_population_uses_logarithmic_length_cohorts() {
+    fn ragged_population_merges_modest_padding_and_isolates_large_gaps() {
         let lengths = [1024, 1025, 1800, 2048, 2049, 9184, 16384];
         let genomes = lengths.iter().map(|&n| vec![0.5; n]).collect::<Vec<_>>();
         let cohorts = length_cohorts(&genomes);
@@ -626,12 +658,28 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             got,
-            vec![
-                vec![1024],
-                vec![1025, 1800, 2048],
-                vec![2049],
-                vec![9184, 16384],
-            ]
+            vec![vec![1024, 1025, 1800, 2048, 2049], vec![9184, 16384],]
         );
+    }
+
+    #[test]
+    fn mixed_two_and_four_k_tapes_share_one_occupancy_friendly_launch() {
+        let genomes = (0..4096)
+            .map(|i| vec![0.5; if i % 3 == 0 { 4096 } else { 2048 }])
+            .collect::<Vec<_>>();
+        let cohorts = length_cohorts(&genomes);
+        assert_eq!(cohorts.len(), 1);
+        assert_eq!(cohorts[0].len(), genomes.len());
+    }
+
+    #[test]
+    fn sparse_low5_architectures_do_not_pad_the_short_population() {
+        let genomes = (0..4096)
+            .map(|i| vec![0.5; if i < 52 { 9184 } else { 1024 }])
+            .collect::<Vec<_>>();
+        let cohorts = length_cohorts(&genomes);
+        assert_eq!(cohorts.len(), 2);
+        assert_eq!(cohorts[0].len(), 4096 - 52);
+        assert_eq!(cohorts[1].len(), 52);
     }
 }

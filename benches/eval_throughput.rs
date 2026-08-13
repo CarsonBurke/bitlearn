@@ -69,6 +69,7 @@ fn time_cuda(label: &str, genomes: &[Vec<f32>], stream: &BitSlice<'_>, c: &Confi
 }
 
 fn main() {
+    let focused = std::env::args().any(|arg| arg == "--focused");
     let hard = 4_194_304usize;
     // The shipped `train_bytes`. Work in bytes rather than codepoints: a step
     // costs the same whatever character it lands in the middle of.
@@ -87,12 +88,17 @@ fn main() {
     // Shipped early-gen shape: L = n_min = 1024 (an absolute address names any
     // cell in `ADDR_ABS_WINDOW`, so `Config::validate` rejects shorter tapes),
     // pop=16384.
-    for &(pop, n, n_max, label) in &[
-        (1024usize, 1024usize, 8192usize, "small_smoke"),
-        (4096, 1024, 8192, "mid_4k"),
-        (16384, 1024, 8192, "full_cp2_like_n8192"),
-        (16384, 1024, 16384, "full_n16384_pad"),
-    ] {
+    let population_shapes: &[(usize, usize, usize, &str)] = if focused {
+        &[(16384, 1024, 8192, "full_cp2_like_n8192")]
+    } else {
+        &[
+            (1024usize, 1024usize, 8192usize, "small_smoke"),
+            (4096, 1024, 8192, "mid_4k"),
+            (16384, 1024, 8192, "full_cp2_like_n8192"),
+            (16384, 1024, 16384, "full_n16384_pad"),
+        ]
+    };
+    for &(pop, n, n_max, label) in population_shapes {
         let mut rng = stream_rng(1, 0);
         let genomes = init_population(&mut rng, pop, n, 0.5, 0.0, 6);
         let c = cfg(pop, n, n_max, hard, Device::Cuda);
@@ -131,7 +137,12 @@ fn main() {
     // fixed s/gen estimate can capture. Sweep it so the run planner has both
     // ends of the range.
     println!("\n--- emission width sweep (pop=16384, L=1024, n_max=8192) ---");
-    for &m in &[1usize, 2, 4, 8, 16, 168] {
+    let emission_widths: &[usize] = if focused {
+        &[1, 8]
+    } else {
+        &[1, 2, 4, 8, 16, 168]
+    };
+    for &m in emission_widths {
         let mut rng = stream_rng(4, 0);
         let mut genomes = init_population(&mut rng, 16384, 1024, 0.5, 0.0, 6);
         for g in genomes.iter_mut() {
@@ -202,17 +213,19 @@ fn main() {
         Err(e) => println!("shipping ragged: {e}"),
     }
 
-    let causal_stream = sl.sub(0, 1024);
-    let causal_pop = &low5[..512];
-    let t0 = Instant::now();
-    match evaluate_pop_cross_byte_l1(causal_pop, &causal_stream, &low5_cfg) {
-        Ok(l1) => println!(
-            "causal_pair_low5: pop={} bytes={} time={:.1} ms mean_l1={:.6}",
-            causal_pop.len(),
-            causal_stream.n_bytes(),
-            t0.elapsed().as_secs_f64() * 1000.0,
-            l1.iter().sum::<f64>() / l1.len() as f64,
-        ),
-        Err(e) => println!("causal pair: {e}"),
+    if !focused {
+        let causal_stream = sl.sub(0, 1024);
+        let causal_pop = &low5[..512];
+        let t0 = Instant::now();
+        match evaluate_pop_cross_byte_l1(causal_pop, &causal_stream, &low5_cfg) {
+            Ok(l1) => println!(
+                "causal_pair_low5: pop={} bytes={} time={:.1} ms mean_l1={:.6}",
+                causal_pop.len(),
+                causal_stream.n_bytes(),
+                t0.elapsed().as_secs_f64() * 1000.0,
+                l1.iter().sum::<f64>() / l1.len() as f64,
+            ),
+            Err(e) => println!("causal pair: {e}"),
+        }
     }
 }
