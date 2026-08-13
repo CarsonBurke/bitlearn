@@ -214,8 +214,9 @@ Key defaults:
 | `--hard-ops-budget` | 8388608 | total instruction budget per life |
 | `--n-min` / `--n-max` | 1024 / 16384 | genome length range |
 | `--selection` | `rank` | parent-selection strategy |
-| `--select-frac` | 0.25 | fraction allowed to reproduce |
+| `--select-frac` | 0.25 | exponential exploit-gate fraction |
 | `--select-rank-temp` | 0.1 | exponential decay length in rank space |
+| `--select-explore-frac` | 0.05 | systematic full-support birth reserve for noisy-window survival |
 | `--elite` | 0 | free elite copies |
 | `--replication-ops` | 0 | organism-run replication chemistry |
 | `--crossover-p` | 0 | two-parent crossover |
@@ -276,11 +277,16 @@ This demonstrates activation of hand-specified wiring, not discovery. Cross
 `--chain-bridge-seed-share 0|1` with `--selection rank|qd` for the 2×2 ablation,
 holding `--chain-low5-seed-share 0` in every arm.
 
-The default rank selector gates the top `select_frac` of the population and
-weights parents exponentially by rank. Score spacing never affects reproductive
-pressure. The most useful selection health metric is
-`select/effective_n_realized`; a value below the configured design scale is the
-alarm, while ties can move it upward.
+The default rank selector spends 95% of births inside the top-`select_frac`
+exploit gate, weighted exponentially by rank. The remaining 5% are sampled by a
+randomly shifted systematic grid over the full finite ranking. This exploration
+reserve adds no evaluations and creates no elites—every child still mutates—but
+lets a broad lineage survive an atypical rotating window and recover when later
+windows correct its rank. It uses an independent RNG stream, so turning it on
+does not change future training windows or baseline parent draws. Score spacing
+never affects reproductive pressure. Compare `select/effective_n_realized` to
+the complete mixture target `select/effective_n`; the gated-only target remains
+available as `select/exploit_effective_n`.
 
 `--selection qd` enables a MAP-Elites archive over behavior descriptors. It is
 experimental: its context axis now measures the causal prediction change when
@@ -313,7 +319,9 @@ Watch these groups first:
 |---|---|
 | `fitness/best_val_bpb` | held-out progress and champion key |
 | `fitness/best_train_bpb` | progress on the rotating training window |
-| `select/effective_n_realized` | realized lineage diversity |
+| `select/effective_n` / `select/effective_n_realized` | configured mixture diversity / realized lineage diversity |
+| `select/explore_birth_frac` | actual offspring share spent on full-support reliability |
+| `select/below_gate_birth_frac` | births that preserved lineages outside the exploit gate |
 | `birth/expressed_frac` | births whose predictions actually changed |
 | `program/mean_eff_len` | executed program size |
 | `program/mean_params` | read-before-write parameter count |
@@ -350,9 +358,13 @@ rent, and selection that can retain charged-worse stepping stones. See the
 “chain-rule tape” and “prefix-tree depth ladder” sections of
 [PLAN.md](./PLAN.md) for the evidence.
 
-CUDA evaluation injects the 168-bit sensor patch lazily, groups ragged tapes by
-length, warp-packs identical execution prefixes, transfers only active buffers,
-and removes redundant synchronization from paired causal probes. Tensor cores
+CUDA evaluation injects the 168-bit sensor patch with one coalesced eager pass
+per prediction step. A virtual per-cell overlay was measured and removed: its
+range/dirty-mask branches expanded the interpreter hot path enough to lose
+26–72% throughput. Ragged tapes are grouped by length, with adjacent groups
+merged when padding is at most 50%, identical execution prefixes are warp-packed,
+only active buffers are transferred, and paired causal probes avoid redundant
+synchronization. Tensor cores
 are not a good match today: each warp executes 32 divergent organisms, current
 runs do not use `BLOCK_MAC` productively, and WMMA precision would break exact
 CPU/GPU parity. They become worthwhile only with enough real matrix traffic to

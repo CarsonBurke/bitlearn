@@ -35,7 +35,7 @@ Evolutionary discovery of **bit programs** that compress a language bitstream un
 | Predict | Teacher-forced; advance by \(k_{\mathrm{out}}\) bits (partial tail OK) |
 | Fitness | \(\mathrm{bpb} = \mathrm{NLL}_{\mathrm{bits}} / n_{\mathrm{utf8\_bytes}}\) of **scored** bits |
 | Budget | Fixed per-step allowance `hard_ops_budget / n_bits`; a life is granted `allowance × steps` |
-| Selection | Rank by efficiency score; V-MPO-style top-half gate + score softmax; no elite clones by default |
+| Selection | Rank by charged score; 95% gated exponential exploitation + 5% systematic full-support exploration; no elite clones |
 | Recurrence | Emergent: \(C\) is **not** wiped between steps |
 | Code/data split | Emergent only (locality + cost pressure) |
 
@@ -899,13 +899,19 @@ dropping instead is at most `target − 1` bytes and exactly zero at the shippin
 Selection reads the *ordering* of scores, never their numeric spacing. Two
 schemes ship (`--selection`, default `rank`):
 
-- **`rank`** — hard top-`select_frac` gate, then exponential ranking
-  inside it with the decay length in ranks:
+- **`rank`** — 95% exponential exploitation inside the top-`select_frac` gate,
+  with the decay length in ranks:
   `w_r ∝ exp(−r / (select_rank_temp · pool))`. The effective parent count is
   `≈ e · select_rank_temp · pool` — set by the configuration, with ties the only
   thing that moves it and moving it *up* (a fully tied gate reads `pool`). Tied
   scores share weight, because a converged population ties constantly and the
-  sort order is the genome index.
+  sort order is the genome index. The remaining 5% of births use one randomly
+  shifted systematic grid across the full finite ranking. This costs no extra
+  evaluations, but does spend offspring slots; it is not an elite, and every
+  descendant takes the full mutation process. Its RNG is generation-namespaced,
+  so enabling it leaves future rotating windows and baseline parent pairs
+  identical. Broad lineages can bridge transient rank reversals, while narrow
+  or repeatedly losing lineages can still disappear.
 
 - **`qd`** — a MAP-Elites behaviour archive (`pop/archive.rs`). This is the
   selection half of the answer to the clock plateau, and it exists because that
@@ -1018,7 +1024,10 @@ draws — is the statistic to watch. It counts
 `pa` only (the lineage the child continues; `pb` donates material to the
 `crossover_p` share of births), and it carries a Miller-Madow correction, without
 which one draw per child over a whole gate reads a permanent ~8% low against the
-design value at `pop = 16384` — and ~22% low at a 512-agent pool.
+design value at `pop = 16384` — and ~22% low at a 512-agent pool. That correction
+is exact for iid exploit draws and only approximate for the systematic reserve;
+compare it to the complete mixture target `select/effective_n`, while
+`select/exploit_effective_n` retains the gated-only diagnostic.
 
 Default knobs (CLI-overridable):
 
@@ -1036,8 +1045,9 @@ Default knobs (CLI-overridable):
 | `chain_seed_share` | **0.5** (share of handcrafted seeds using the corpus-blind online chain scaffold; 0 restores legacy initialization) |
 | `chain_bridge_seed_share` | **0** (share of chain seeds with the typed lag-8 activation control; 0 leaves the executable garden fully untyped) |
 | `chain_low5_seed_share` | **0.05** (share of chain seeds using the constructed previous-byte-low5 learner; old serialized configs default to 0) |
-| `select_frac` | 0.25 (hard top-quarter gate) |
+| `select_frac` | 0.25 (top-quarter exponential exploit gate) |
 | `select_rank_temp` | 0.1 (decay length / gate size, in ranks → τ_r = 409.6 ranks, ~1113 effective parents at pop 16384; ties raise it, ceiling 4096) |
+| `select_explore_frac` | **0.05** (systematic full-support birth reserve; no extra eval, no elites; old serialized configs default to 0) |
 | `selection` | `rank` (default) or `qd` — MAP-Elites behaviour archive; see *Parent selection is order-based* |
 | `birth_heavy_tail_p` | 0.1 (share of births drawing the fast-GA power-law dose `min(⌊u^-2⌋, 64)`; the rest keep the constant `birth_mutation_cells`) |
 | selection score | `bpb + κ·ln(1 + compute/B_ref) + description_bits/bytes`, κ = 0.25 (additive compute rent + the model half of the two-part code, both priced in bpb) |
@@ -1642,13 +1652,17 @@ slowly.
   - Build: `build.rs` → PTX (`sm_120` preferred); load via `cudarc`.
   - Feature: `cuda` (default on). CLI `--device auto|cpu|cuda`.
   - Birth/replication still CPU (thermal noise + self-mod); eval is the hot path.
-  - Sensor injection is virtual: six per-agent dirty masks replace 168 float
-    clears plus 168 trace-meta read/modify/writes on every prediction step.
-    Every VM access path, including self-modifying instruction fetch and
-    `BLOCK_MAC`, goes through the overlay, preserving CPU semantics.
-  - Populations are split into power-of-two length cohorts and exact entry-body
-    siblings are warp-packed. Transfers and allocations use each cohort's real
-    active stride, so a few 9K tapes do not inflate every 1K organism to 9K.
+  - Sensor injection is one eager, coalesced 168-cell pass per prediction step.
+    The attempted six-dirty-mask virtual overlay preserved semantics but routed
+    every VM access through range and mask branches; measured throughput fell
+    26% at the full-pop byte-emitter path and 72% at one-bit emitters, so it was
+    removed. Direct workspace access keeps self-modifying sensor code and
+    `BLOCK_MAC` overlap exact without taxing every ordinary load.
+  - Populations are split into length cohorts and exact entry-body siblings are
+    warp-packed. Adjacent cohorts merge when the combined launch adds at most
+    50% padding, retaining occupancy for ordinary 2K–4K growth while isolating
+    sparse 9K architectural seeds. Transfers and allocations use each cohort's
+    real active stride, so a few 9K tapes do not inflate every 1K organism to 9K.
     Paired causal evaluation keeps genomes resident and downloads only its L1
     result; redundant launch synchronization and fourteen unused score copies
     are gone.
