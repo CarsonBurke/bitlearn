@@ -105,19 +105,31 @@ pub struct GenMetrics {
     /// Reproductive-weight decay length **in ranks**. Constant by construction —
     /// if this moves, the config changed, not the population.
     pub select_rank_tau: f64,
-    /// Genomes with nonzero reproductive weight (the gate).
+    /// Genomes in the exponential exploit gate. Systematic exploration may
+    /// give ranks outside it descendants.
     pub select_pool: usize,
-    /// Design-time effective parent count. See
-    /// [`GenMetrics::select_effective_n_realized`] for the comparable realised
-    /// number.
+    /// Design-time marginal effective parent count of the complete
+    /// exploit/exploration mixture.
     pub select_effective_n: f64,
+    /// Design-time effective parent count of the gated exploit distribution.
+    pub select_exploit_effective_n: f64,
     /// `exp(H)` over the generation's *actual* parent draws. `None` on the
     /// generation a run stops on, which never reaches birth.
     ///
     /// The one selection statistic worth watching. Its collapse to ~2 under the
     /// old score softmax is what this run's selection scheme exists to prevent,
-    /// and it is measured the same way whichever scheme is running.
+    /// and it is measured the same way whichever scheme is running. Under rank
+    /// selection it should track the mixture design value above. Its
+    /// Miller-Madow correction is approximate for systematic (non-iid) draws.
     pub select_effective_n_realized: Option<f64>,
+    /// Fraction of births assigned to full-support systematic exploration.
+    /// Zero under QD, where archive-uniform selection remains its own law.
+    pub select_explore_birth_frac: Option<f64>,
+    /// Distinct replicating parents selected by exploration.
+    pub select_explore_unique_pa: Option<usize>,
+    /// Fraction of all births whose replicating parent came from below the
+    /// exploit gate via exploration.
+    pub select_below_gate_birth_frac: Option<f64>,
     /// Occupied MAP-Elites cells (`--selection qd` only) — the parent pool
     /// size under quality-diversity selection.
     pub qd_cells: Option<usize>,
@@ -251,12 +263,22 @@ pub(super) fn log_gen_tb(tb: &mut TbLogger, step: i64, m: &GenMetrics) {
         ("select/rank_tau", m.select_rank_tau),
         ("select/pool", m.select_pool as f64),
         ("select/effective_n", m.select_effective_n),
+        ("select/exploit_effective_n", m.select_exploit_effective_n),
     ];
     for (tag, v) in pairs {
         let _ = tb.add_scalar(tag, v, step);
     }
     if let Some(v) = m.select_effective_n_realized {
         let _ = tb.add_scalar("select/effective_n_realized", v, step);
+    }
+    if let Some(v) = m.select_explore_birth_frac {
+        let _ = tb.add_scalar("select/explore_birth_frac", v, step);
+    }
+    if let Some(v) = m.select_explore_unique_pa {
+        let _ = tb.add_scalar("select/explore_unique_pa", v as f64, step);
+    }
+    if let Some(v) = m.select_below_gate_birth_frac {
+        let _ = tb.add_scalar("select/below_gate_birth_frac", v, step);
     }
     for (tag, v) in [
         ("qd/cells", m.qd_cells.map(|v| v as f64)),

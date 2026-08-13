@@ -365,12 +365,13 @@ pub fn evolve(
         100.0 * cfg.chain_bridge_seed_share,
     );
     eprintln!(
-        "selection: rank  gate=top {:.0}% ({} agents)  rank_temp={} (τ_r={:.1} ranks, effective parents ≈ {:.0})  elite_clones={} (0=off)",
+        "selection: rank  exploit=top {:.0}% ({} agents)  rank_temp={} (τ_r={:.1} ranks, exploit effective parents ≈ {:.0})  full-support explore={:.1}% of births  elite_clones={} (0=off)",
         100.0 * cfg.select_frac,
         gate_n,
         cfg.select_rank_temp,
         cfg.select_rank_temp * gate_n as f64,
         (std::f64::consts::E * cfg.select_rank_temp * gate_n as f64).min(gate_n as f64),
+        100.0 * cfg.select_explore_frac,
         elite_n,
     );
     eprintln!(
@@ -381,7 +382,7 @@ pub fn evolve(
         eprintln!(
             "selection: qd (MAP-Elites) — parents uniform over occupied behaviour cells \
              (emit × causal-lag8 ctx × desc, {} grid; normal/ablated probe {}B at cp 0); \
-             the rank lines above describe diagnostics only",
+             systematic rank exploration is ignored; the rank lines above describe diagnostics only",
             crate::pop::archive::GRID_CELLS,
             qd_probe.n_bytes(),
         );
@@ -777,6 +778,12 @@ pub fn evolve(
             }
         }
 
+        let n_rank_births = cfg.pop.saturating_sub(elite_n);
+        let design_explore_frac = if qd || n_rank_births == 0 {
+            0.0
+        } else {
+            (n_rank_births as f64 * cfg.select_explore_frac).round() / n_rank_births as f64
+        };
         let metrics = GenMetrics {
             generation,
             best_score,
@@ -833,9 +840,17 @@ pub fn evolve(
             train_offset_cp: off,
             select_rank_tau: sampler.rank_tau,
             select_pool: sampler.pool,
-            select_effective_n: sampler.effective_n,
+            select_effective_n: sampler.effective_n_with_exploration(
+                &scores,
+                &ranked,
+                design_explore_frac,
+            ),
+            select_exploit_effective_n: sampler.effective_n,
             // Patched in after birth, where the draws actually happen.
             select_effective_n_realized: None,
+            select_explore_birth_frac: None,
+            select_explore_unique_pa: None,
+            select_below_gate_birth_frac: None,
             qd_cells: qd.then(|| archive.len()),
             qd_ctx_cells: qd.then(|| archive.ctx_nonzero_cells()),
             qd_ctx_nonzero_frac: qd_ctx
@@ -965,19 +980,32 @@ pub fn evolve(
         // --- Birth ---
         let t_birth = Instant::now();
         let n_children = cfg.pop - elite_n;
-        let parent_pairs = if qd {
+        let (parent_pairs, exploration) = if qd {
             // Uniform over occupied cells. The archive was rebuilt from this
             // very batch, so every elite's candidate index points into
             // `genomes`. Empty only if every candidate scored non-finite, in
             // which case the rank sampler is the same lottery either way.
             let pairs = archive.sample_pairs(&mut rng, n_children);
-            if pairs.is_empty() {
+            let pairs = if pairs.is_empty() {
                 sampler.sample_pairs(&mut rng, &ranked, n_children)
             } else {
                 pairs
-            }
+            };
+            (pairs, Default::default())
         } else {
-            sampler.sample_pairs(&mut rng, &ranked, n_children)
+            // Draw the complete baseline generation from the main RNG first.
+            // The reserve has its own namespace, so toggling it cannot change
+            // future rotating train windows or any non-reserved baseline pair.
+            let mut pairs = sampler.sample_pairs(&mut rng, &ranked, n_children);
+            let mut reserve_rng = stream_rng(cfg.seed, (1u64 << 61) | generation as u64);
+            let stats = sampler.apply_exploration_reserve(
+                &mut reserve_rng,
+                &scores,
+                &ranked,
+                &mut pairs,
+                cfg.select_explore_frac,
+            );
+            (pairs, stats)
         };
         let eff_n_realized = realized_effective_n(&parent_pairs, genomes.len());
 
@@ -1158,6 +1186,11 @@ pub fn evolve(
             last.birth_expressed_n = last_expressed_n;
             last.birth_cells_before_top_decile = last_cells_before_top;
             last.select_effective_n_realized = Some(eff_n_realized);
+            last.select_explore_birth_frac =
+                Some(exploration.births as f64 / parent_pairs.len().max(1) as f64);
+            last.select_explore_unique_pa = Some(exploration.unique_parents);
+            last.select_below_gate_birth_frac =
+                Some(exploration.below_gate_births as f64 / parent_pairs.len().max(1) as f64);
         }
         if let Some(path) = &metrics_path {
             if let Some(last) = history.last() {

@@ -39,8 +39,8 @@
 //!
 //! # `Selection::Rank` (default)
 //!
-//! 1. **Hard gate**: only the top `⌈select_frac · pop⌉` by rank may parent
-//!    (bottom ranks get zero weight — V-MPO's "only improve on the better half").
+//! 1. **Exploit gate**: the top `⌈select_frac · pop⌉` by rank supplies the
+//!    ordinary parent distribution (V-MPO's "only improve on the better half").
 //! 2. **Exponential ranking** inside the gate (Michalewicz), with the decay
 //!    length expressed in *ranks*:
 //!    ```text
@@ -60,13 +60,33 @@
 //! generation. So equal scores get the mean of the weights their rank block
 //! spans.
 //!
+//! A small systematic exploration reserve gives the full finite ranking a
+//! fixed share of births. This is the no-elite answer to noisy gate extinction:
+//! it changes no score, adds no evaluation, and keeps selection pressure on the
+//! exploit share, while broad lineages retain descendants through transient
+//! rank reversals. Sampling the full ranking avoids a discontinuity at the gate
+//! boundary; a randomized systematic grid has much lower variance than iid
+//! uniform draws.
+//!
 //! ε-lexicase over per-case errors was implemented and measured against this
 //! scheme (`runs/`, job 1632: realised `effective_n` 8–38 for its best case
 //! partition against 140–320 for rank, because one text window does not supply
 //! genuinely disagreeing test cases). It lost and was removed; revisit only
 //! with disjoint corpora as cases.
 
-use rand::Rng;
+use rand::{seq::SliceRandom, Rng};
+
+/// What a systematic full-support reserve actually changed this generation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExplorationReserveStats {
+    /// Child slots assigned to the reserve (including coincidental same-parent
+    /// replacements).
+    pub births: usize,
+    /// Distinct replicating parents among the reserved child slots.
+    pub unique_parents: usize,
+    /// Reserved child slots whose parent was outside the exploit gate.
+    pub below_gate_births: usize,
+}
 
 /// Return indices sorted by ascending score (lower better).
 pub fn rank_indices(scores: &[f64]) -> Vec<usize> {
@@ -82,7 +102,7 @@ pub fn rank_indices(scores: &[f64]) -> Vec<usize> {
 /// Precomputed CDF for gated exponential-rank selection (one per generation).
 #[derive(Debug, Clone)]
 pub struct RankSampler {
-    /// Hard gate size: only `ranked[0..pool]` are sampleable.
+    /// Exploit gate size: ordinary rank draws use `ranked[0..pool]`.
     pub pool: usize,
     /// cdf length = `pool`; cdf[i] = P(local_rank ≤ i).
     cdf: Vec<f64>,
@@ -216,6 +236,132 @@ impl RankSampler {
                 )
             })
             .collect()
+    }
+
+    /// Replace a fraction of already-drawn exploit parents with a low-variance
+    /// systematic sample over the full finite ranking.
+    ///
+    /// `pairs` must first be produced by [`Self::sample_pairs`] from the main
+    /// evolution RNG. This method then uses an independently namespaced RNG and
+    /// overwrites only `pa`, the replicating lineage. Consequently enabling the
+    /// reserve leaves future training windows, every baseline `pb`, and every
+    /// non-reserved child-id assignment bit-identical. `pb` remains an exploit
+    /// draw: it is inert under the asexual default and donates normally when
+    /// crossover is enabled.
+    ///
+    /// Equal-score blocks are shuffled before laying down the systematic grid,
+    /// avoiding permanent genome-index or rank-modulo privilege. The child
+    /// slots are themselves systematically spread, so reserve status is not
+    /// concentrated in a contiguous range of birth RNG streams.
+    pub fn apply_exploration_reserve<R: Rng + ?Sized>(
+        &self,
+        rng: &mut R,
+        scores: &[f64],
+        ranked: &[usize],
+        pairs: &mut [(usize, usize)],
+        exploration_frac: f64,
+    ) -> ExplorationReserveStats {
+        let n_explore = ((pairs.len() as f64) * exploration_frac.clamp(0.0, 1.0)).round() as usize;
+        let n_explore = n_explore.min(pairs.len());
+        if n_explore == 0 {
+            return ExplorationReserveStats::default();
+        }
+
+        let mut exploration_order = ranked
+            .iter()
+            .copied()
+            .filter(|&i| scores.get(i).is_some_and(|score| score.is_finite()))
+            .collect::<Vec<_>>();
+        if exploration_order.is_empty() {
+            return ExplorationReserveStats::default();
+        }
+
+        // The ranking is score-sorted, so equal scores form contiguous blocks.
+        // Shuffle only inside those blocks: the reserve remains order-based.
+        let mut lo = 0usize;
+        while lo < exploration_order.len() {
+            let score = scores[exploration_order[lo]];
+            let mut hi = lo + 1;
+            while hi < exploration_order.len() && scores[exploration_order[hi]] == score {
+                hi += 1;
+            }
+            exploration_order[lo..hi].shuffle(rng);
+            lo = hi;
+        }
+
+        let n_children = pairs.len();
+        let n_candidates = exploration_order.len();
+        let child_phase = rng.gen_range(0..n_children);
+        let rank_phase = rng.gen_range(0..n_candidates);
+        let mut gate_member = vec![false; scores.len()];
+        for &i in ranked.iter().take(self.pool) {
+            if let Some(v) = gate_member.get_mut(i) {
+                *v = true;
+            }
+        }
+        let mut parents = Vec::with_capacity(n_explore);
+        let mut below_gate_births = 0usize;
+        for j in 0..n_explore {
+            // Integer phases avoid float rounding and produce distinct slots
+            // whenever n_explore <= n_children. Candidate repeats differ by at
+            // most one when the reserve exceeds the finite population.
+            let child = ((j as u128 * n_children as u128 + child_phase as u128) / n_explore as u128)
+                as usize;
+            let rank = ((j as u128 * n_candidates as u128 + rank_phase as u128) / n_explore as u128)
+                as usize;
+            let pa = exploration_order[rank];
+            pairs[child].0 = pa;
+            parents.push(pa);
+            below_gate_births += usize::from(!gate_member.get(pa).copied().unwrap_or(false));
+        }
+        parents.sort_unstable();
+        parents.dedup();
+
+        ExplorationReserveStats {
+            births: n_explore,
+            unique_parents: parents.len(),
+            below_gate_births,
+        }
+    }
+
+    /// Marginal `exp(H)` of the exploit/exploration mixture.
+    ///
+    /// Systematic samples are dependent rather than iid, but each finite rank
+    /// has the same marginal exploration probability. This is therefore the
+    /// appropriate configured diversity target; the empirical readout remains
+    /// [`realized_effective_n`].
+    pub fn effective_n_with_exploration(
+        &self,
+        scores: &[f64],
+        ranked: &[usize],
+        exploration_frac: f64,
+    ) -> f64 {
+        let finite = ranked
+            .iter()
+            .copied()
+            .filter(|&i| scores.get(i).is_some_and(|score| score.is_finite()))
+            .collect::<Vec<_>>();
+        if finite.is_empty() {
+            return self.effective_n;
+        }
+        let q = exploration_frac.clamp(0.0, 1.0);
+        let mut probabilities = vec![0.0f64; scores.len()];
+        for (r, &i) in ranked.iter().take(self.pool).enumerate() {
+            if let Some(p) = probabilities.get_mut(i) {
+                let previous = if r == 0 { 0.0 } else { self.cdf[r - 1] };
+                *p += (1.0 - q) * (self.cdf[r] - previous);
+            }
+        }
+        let explore_p = q / finite.len() as f64;
+        for &i in &finite {
+            probabilities[i] += explore_p;
+        }
+        probabilities
+            .into_iter()
+            .filter(|&p| p > 0.0)
+            .map(|p| -p * p.ln())
+            .sum::<f64>()
+            .exp()
     }
 }
 
@@ -488,6 +634,161 @@ mod tests {
             (realized - design).abs() / design < 0.05,
             "realized {realized:.1} vs design {design:.1} — corrected estimate \
              should land within 5%"
+        );
+    }
+
+    #[test]
+    fn exploration_reserve_does_not_advance_the_main_rng() {
+        let scores = (0..256).map(|i| i as f64).collect::<Vec<_>>();
+        let ranked = rank_indices(&scores);
+        let sampler = RankSampler::new(&scores, &ranked, 0.25, 0.1);
+        let mut baseline_rng = ChaCha8Rng::seed_from_u64(77);
+        let mut reserve_main_rng = ChaCha8Rng::seed_from_u64(77);
+        let _ = sampler.sample_pairs(&mut baseline_rng, &ranked, 1024);
+        let mut reserved = sampler.sample_pairs(&mut reserve_main_rng, &ranked, 1024);
+        let mut reserve_rng = ChaCha8Rng::seed_from_u64(91);
+        sampler.apply_exploration_reserve(&mut reserve_rng, &scores, &ranked, &mut reserved, 0.05);
+        assert_eq!(baseline_rng.gen::<u64>(), reserve_main_rng.gen::<u64>());
+    }
+
+    #[test]
+    fn systematic_exploration_covers_broad_below_gate_lineages() {
+        const POP: usize = 16_384;
+        let scores = (0..POP).map(|i| i as f64).collect::<Vec<_>>();
+        let ranked = rank_indices(&scores);
+        let sampler = RankSampler::new(&scores, &ranked, 0.25, 0.1);
+        let mut main_rng = ChaCha8Rng::seed_from_u64(91);
+        let baseline = sampler.sample_pairs(&mut main_rng, &ranked, POP);
+        let mut pairs = baseline.clone();
+        let mut reserve_rng = ChaCha8Rng::seed_from_u64(92);
+        let stats =
+            sampler.apply_exploration_reserve(&mut reserve_rng, &scores, &ranked, &mut pairs, 0.05);
+        assert_eq!(stats.births, (POP as f64 * 0.05).round() as usize);
+        assert_eq!(stats.unique_parents, stats.births);
+        assert!(
+            (614..=615).contains(&stats.below_gate_births),
+            "below-gate births={}",
+            stats.below_gate_births
+        );
+
+        // `pb` and every non-reserved pair stay exactly as the baseline draw.
+        assert!(pairs
+            .iter()
+            .zip(&baseline)
+            .all(|(pair, base)| pair.1 == base.1));
+        let changed = pairs
+            .iter()
+            .zip(&baseline)
+            .filter(|(pair, base)| pair.0 != base.0)
+            .count();
+        assert!(changed <= stats.births);
+        assert!(
+            changed >= stats.births - 2,
+            "too many coincidental replacements"
+        );
+
+        // The failed low5 generation occupied thousands of consecutive ranks;
+        // even a much narrower 205-rank band anywhere below the gate receives
+        // descendants instead of relying on a rare iid draw.
+        let reserved_parents = pairs
+            .iter()
+            .zip(&baseline)
+            .filter(|(pair, base)| pair.0 != base.0)
+            .map(|(pair, _)| pair.0)
+            .collect::<Vec<_>>();
+        for start in [sampler.pool, 8_000, POP - 205] {
+            let descendants = reserved_parents
+                .iter()
+                .filter(|&&rank| (start..start + 205).contains(&rank))
+                .count();
+            assert!(
+                descendants >= 8,
+                "rank band {start}..{} got only {descendants} reserve births",
+                start + 205,
+            );
+        }
+    }
+
+    #[test]
+    fn exploration_preserves_pb_ignores_nonfinite_and_randomizes_ties() {
+        let mut scores = (0..64).map(|i| i as f64).collect::<Vec<_>>();
+        scores[..32].fill(1.0);
+        scores[60..].fill(f64::INFINITY);
+        let ranked = rank_indices(&scores);
+        let sampler = RankSampler::new(&scores, &ranked, 0.25, 0.1);
+        let mut main_rng = ChaCha8Rng::seed_from_u64(93);
+        let baseline = sampler.sample_pairs(&mut main_rng, &ranked, 128);
+        let mut a = baseline.clone();
+        let mut b = baseline.clone();
+        let mut ra = ChaCha8Rng::seed_from_u64(94);
+        let mut rb = ChaCha8Rng::seed_from_u64(95);
+        let sa = sampler.apply_exploration_reserve(&mut ra, &scores, &ranked, &mut a, 1.0);
+        let _ = sampler.apply_exploration_reserve(&mut rb, &scores, &ranked, &mut b, 1.0);
+        assert_eq!(sa.births, 128);
+        assert_eq!(sa.unique_parents, 60);
+        assert!(a.iter().all(|&(pa, _)| pa < 60));
+        assert!(a.iter().zip(&baseline).all(|(pair, base)| pair.1 == base.1));
+        assert_ne!(a, b, "different reserve phases/tie shuffles should differ");
+    }
+
+    #[test]
+    fn exploration_effective_n_includes_the_full_support_mixture() {
+        const POP: usize = 16_384;
+        let scores = (0..POP).map(|i| i as f64).collect::<Vec<_>>();
+        let ranked = rank_indices(&scores);
+        let sampler = RankSampler::new(&scores, &ranked, 0.25, 0.1);
+        let mixed = sampler.effective_n_with_exploration(&scores, &ranked, 0.05);
+        assert!(mixed > sampler.effective_n * 1.3, "mixed={mixed}");
+        assert!(mixed < sampler.effective_n * 1.5, "mixed={mixed}");
+    }
+
+    #[test]
+    fn systematic_slots_are_even_and_candidate_repeats_are_balanced() {
+        const POP: usize = 1_000;
+        let scores = (0..POP).map(|i| i as f64).collect::<Vec<_>>();
+        let ranked = rank_indices(&scores);
+        let sampler = RankSampler::new(&scores, &ranked, 0.25, 0.1);
+        let mut pairs = vec![(usize::MAX, 7); POP];
+        let mut rng = ChaCha8Rng::seed_from_u64(96);
+        let stats = sampler.apply_exploration_reserve(&mut rng, &scores, &ranked, &mut pairs, 0.05);
+        let slots = pairs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(pa, pb))| {
+                assert_eq!(pb, 7);
+                (pa != usize::MAX).then_some(i)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(slots.len(), stats.births);
+        let max_gap = slots
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .chain(std::iter::once(slots[0] + POP - slots[slots.len() - 1]))
+            .max()
+            .unwrap();
+        assert!(max_gap <= POP.div_ceil(stats.births));
+
+        let tiny_scores = (0..7).map(|i| i as f64).collect::<Vec<_>>();
+        let tiny_ranked = rank_indices(&tiny_scores);
+        let tiny_sampler = RankSampler::new(&tiny_scores, &tiny_ranked, 1.0, 1.0);
+        let mut repeated = vec![(usize::MAX, 3); 100];
+        let mut rng = ChaCha8Rng::seed_from_u64(97);
+        let stats = tiny_sampler.apply_exploration_reserve(
+            &mut rng,
+            &tiny_scores,
+            &tiny_ranked,
+            &mut repeated,
+            1.0,
+        );
+        let mut counts = [0usize; 7];
+        for &(pa, pb) in &repeated {
+            counts[pa] += 1;
+            assert_eq!(pb, 3);
+        }
+        assert_eq!(stats.unique_parents, 7);
+        assert_eq!(
+            counts.iter().max().unwrap() - counts.iter().min().unwrap(),
+            1
         );
     }
 }

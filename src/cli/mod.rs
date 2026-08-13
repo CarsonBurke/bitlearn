@@ -101,8 +101,8 @@ enum Command {
         chain_low5_seed_share: f64,
         #[arg(long, default_value_t = 6)]
         seed_mut_sites: usize,
-        /// Hard gate: only top this fraction may parent (default 0.25 = top
-        /// quarter).
+        /// Exploit gate: top fraction supplying the ordinary exponential parent
+        /// distribution (default 0.25 = top quarter).
         #[arg(long, default_value_t = 0.25)]
         select_frac: f64,
         /// Reproductive-weight decay length in RANKS, as a fraction of the gate:
@@ -112,6 +112,12 @@ enum Command {
         /// 0 = argmax; ≥1 = uniform on the gate. Default 0.1.
         #[arg(long, default_value_t = 0.1)]
         select_rank_temp: f64,
+        /// Birth share sampled systematically over the full finite ranking.
+        /// This preserves broad lineages through transient noisy-window rank
+        /// reversals without extra evaluations. Children still mutate; no
+        /// elites are introduced. Default 5%.
+        #[arg(long, default_value_t = 0.05)]
+        select_explore_frac: f64,
         /// Exact clones of best (skip replication). Default 0 — V-MPO selection
         /// already prefers winners; free elites are a thick extra law.
         #[arg(long, default_value_t = 0)]

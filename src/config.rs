@@ -141,8 +141,9 @@ impl Device {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Selection {
-    /// Order-based rank selection: hard top-`select_frac` gate + exponential
-    /// rank weights. The default and the design lock's baseline.
+    /// Order-based rank selection: exponential exploitation inside the top
+    /// `select_frac`, plus a small systematic full-support reserve. The default
+    /// and the design lock's baseline.
     #[default]
     Rank,
     /// MAP-Elites quality-diversity: parents drawn uniformly over the occupied
@@ -324,9 +325,10 @@ pub struct Config {
     pub chain_low5_seed_share: f64,
     /// Mutation-site count planted in mutating-replicator seeds.
     pub seed_mut_sites: usize,
-    /// **Hard gate**: only the top `select_frac` of the
-    /// ranked population may parent (default `0.25` = top quarter). Bottom ranks
-    /// get zero reproductive weight.
+    /// **Exploit gate**: the top `select_frac` of the ranked population supplies
+    /// the ordinary exponential parent distribution (default `0.25` = top
+    /// quarter). [`Config::select_explore_frac`] reserves a small birth share
+    /// for systematic full-support lineage survival.
     pub select_frac: f64,
     /// Reproductive-weight decay length **in ranks**, as a fraction of the gate:
     /// `w_r ∝ exp(−r / (select_rank_temp · pool))`.
@@ -340,6 +342,13 @@ pub struct Config {
     ///
     /// `0` ⇒ argmax; `≥ 1` ⇒ effectively uniform on the gate. Default `0.1`.
     pub select_rank_temp: f64,
+    /// Birth share reserved for systematic sampling across the full finite
+    /// ranking. This adds no evaluations: it spends a small share of the fixed
+    /// offspring budget on survival through transient noisy-window reversals.
+    /// Every descendant still goes through ordinary mutation; these are not
+    /// elites. Fresh default 0.05. Old serialized configs replay with 0.
+    #[serde(default)]
+    pub select_explore_frac: f64,
     /// Optional exact clones of the best (no replication). Default **0**:
     /// selection already prefers winners; free elites are a thick extra law.
     pub elite: usize,
@@ -492,6 +501,7 @@ impl Default for Config {
             seed_mut_sites: 6,
             select_frac: 0.25,
             select_rank_temp: 0.1,
+            select_explore_frac: 0.05,
             elite: 0,
             selection: Selection::default(),
             // The window at which charging description length is *resolved* in
@@ -592,12 +602,16 @@ impl Config {
             ));
         }
         if !(0.0 < self.select_frac && self.select_frac <= 1.0) || !self.select_frac.is_finite() {
-            return Err("select_frac must be in (0, 1] (hard gate fraction)".into());
+            return Err("select_frac must be in (0, 1] (exploit gate fraction)".into());
         }
         if self.select_rank_temp < 0.0 || !self.select_rank_temp.is_finite() {
             return Err(
                 "select_rank_temp must be finite and >= 0 (decay length / gate size)".into(),
             );
+        }
+        if !(0.0..=1.0).contains(&self.select_explore_frac) || !self.select_explore_frac.is_finite()
+        {
+            return Err("select_explore_frac must be finite and in [0, 1]".into());
         }
         if self.elite > self.pop {
             return Err("elite cannot exceed pop".into());
@@ -731,7 +745,7 @@ impl Config {
         self.n_init
     }
 
-    /// Hard gate size: `⌈select_frac · pop⌉`.
+    /// Exponential exploit gate size: `⌈select_frac · pop⌉`.
     pub fn parent_pool_size(&self) -> usize {
         let k = ((self.pop as f64) * self.select_frac).ceil() as usize;
         k.clamp(1, self.pop.max(1))
@@ -820,7 +834,23 @@ mod tests {
 
         let mut old = serde_json::to_value(Config::default()).unwrap();
         old.as_object_mut().unwrap().remove("chain_low5_seed_share");
+        old.as_object_mut().unwrap().remove("select_explore_frac");
         let replay: Config = serde_json::from_value(old).unwrap();
         assert_eq!(replay.chain_low5_seed_share, 0.0);
+        assert_eq!(replay.select_explore_frac, 0.0);
+    }
+
+    #[test]
+    fn exploration_share_must_be_a_probability() {
+        for invalid in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            let cfg = Config {
+                select_explore_frac: invalid,
+                ..Config::default()
+            };
+            assert!(
+                cfg.validate().unwrap_err().contains("select_explore_frac"),
+                "accepted invalid exploration share {invalid}"
+            );
+        }
     }
 }
