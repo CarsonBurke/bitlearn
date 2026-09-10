@@ -196,15 +196,22 @@ pub fn compute_rent(compute: f64, ref_compute: f64, kappa: f64) -> f64 {
 /// to be handed.
 ///
 /// `description_bits` comes from [`crate::chem::CellTrace::description_bits`],
-/// which uses a universal default-relative prefix: one bit says whether the
-/// inherited value is the substrate's exact blank `0.5`; nonblank cells then
-/// pay at the resolution the physics decodes them at — 4 bits for an opcode
-/// cell, 11 for an address cell, `log2(n)` for the IP, `log2(168)` for a soft
-/// port width, and `0.5*log2(steps)` for a fitted magnitude. **No single
-/// bits-per-parameter rate is chosen anywhere**, which matters: a plain
-/// nonblank instruction word is one `(1+4)`-bit cell and three `(1+11)`-bit
-/// cells, while a corpus-blind blank online table pays one activation bit per
-/// reached cell rather than masquerading as hundreds of fitted magnitudes.
+/// which uses a universal default-relative code in two halves. Every read-first
+/// cell contributes one symbol to a blank/nonblank sequence, and that whole
+/// sequence is coded by the Krichevsky-Trofimov estimator ([`crate::chem::kt_flag_bits`])
+/// rather than at a flat bit each — the flat rate was the *uniform-prior* code
+/// for that sequence, and on a substrate whose blank is distinguished it taxed
+/// exactly the organisms that learn online into blank tables. Nonblank cells
+/// then pay at the resolution the physics decodes them at — 4 bits for an
+/// opcode cell, 11 for an address cell, `log2(n)` for the IP, `log2(168)` for a
+/// soft port width, and `0.5*log2(steps)` for a fitted magnitude. **No single
+/// bits-per-parameter rate is chosen anywhere**, and KT adds no knob of its own:
+/// a plain nonblank instruction word is one 4-bit-payload cell and three
+/// 11-bit-payload cells, while a corpus-blind blank online table pays only its
+/// share of the flag sequence for each reached-but-still-blank cell rather than
+/// masquerading as hundreds of fitted magnitudes. This is not a discount for
+/// sparsity — a balanced tape pays the flat rate *plus* KT's universal
+/// redundancy, so dense tapes are charged marginally more.
 ///
 /// # Charged since the window moved to 8192
 ///

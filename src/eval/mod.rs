@@ -68,7 +68,8 @@ pub fn evaluate_pop(
 }
 
 /// Score every genome after causally masking sensor history preceding the
-/// current byte. Used by the QD behavior descriptor, never by fitness.
+/// current byte (native mode), or the entire previous-bit input (thin mode).
+/// Used for interventions and the QD descriptor, never as fitness.
 pub fn evaluate_pop_cross_byte_ablated(
     genomes: &[Vec<f32>],
     stream: &BitSlice<'_>,
@@ -104,7 +105,7 @@ pub fn evaluate_pop_cross_byte_ablated(
 }
 
 /// Mean per-bit L1 prediction change under causal removal of lag-8-and-older
-/// history. Used only as a QD behavior descriptor, never as fitness.
+/// history (native mode), or the entire previous-bit input (thin mode).
 pub fn evaluate_pop_cross_byte_l1(
     genomes: &[Vec<f32>],
     stream: &BitSlice<'_>,
@@ -135,6 +136,57 @@ pub fn evaluate_pop_cross_byte_l1(
             }
             Ok(evaluate_pop_cpu_cross_byte_l1(genomes, stream, cfg))
         }
+    }
+}
+
+/// CUDA-only loss and retired work, without unused description/sketch tracing.
+/// Uses the same interpreter and budget; no CPU fallback or changed predictions.
+pub fn evaluate_pop_raw_cuda(
+    genomes: &[Vec<f32>],
+    stream: &BitSlice<'_>,
+    cfg: &Config,
+    mask_input: bool,
+) -> anyhow::Result<Vec<crate::emergence::Score>> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda::evaluate_pop_raw_cuda(genomes, stream, cfg, mask_input)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (genomes, stream, cfg, mask_input);
+        anyhow::bail!("binary built without `cuda` feature")
+    }
+}
+
+/// CUDA-only byte-weighted bpb over fresh independent byte windows.
+///
+/// Every life starts from the pristine genome and receives
+/// `cfg.ops_per_step * actual_window_bits` hard operations, including the tail.
+/// Neither the caller's device preference nor CUDA failure permits CPU fallback.
+pub fn evaluate_pop_windowed_cuda(
+    genomes: &[Vec<f32>],
+    bytes: &[u8],
+    window_bytes: usize,
+    cfg: &Config,
+    mask_input: bool,
+) -> anyhow::Result<Vec<f64>> {
+    anyhow::ensure!(window_bytes > 0, "window_bytes must be positive");
+    anyhow::ensure!(
+        !bytes.is_empty(),
+        "windowed evaluation requires nonempty bytes"
+    );
+    anyhow::ensure!(
+        cfg.ops_per_step > 0,
+        "windowed evaluation requires ops_per_step > 0"
+    );
+    #[cfg(feature = "cuda")]
+    {
+        cuda::evaluate_pop_windowed_cuda(genomes, bytes, window_bytes, cfg, mask_input)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (genomes, mask_input);
+        anyhow::bail!("binary built without `cuda` feature")
     }
 }
 

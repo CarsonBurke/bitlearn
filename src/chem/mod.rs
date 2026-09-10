@@ -16,7 +16,7 @@ pub use isa::{
 pub use machine::{
     binary_nll_bits, context_dependence, context_sensitivity, eval_genome, eval_genome_nll_bits,
     eval_genome_trace, eval_genome_trace_with_history_mode, eval_genome_traced,
-    eval_genome_traced_with_history_mode, ops_granted, ops_per_step, sketch_weight, BitPrediction,
-    CellRole, CellTrace, EvalStats, Machine, OpCensus,
+    eval_genome_traced_with_history_mode, kt_flag_bits, ops_granted, ops_per_step, sketch_weight,
+    BitPrediction, CellRole, CellTrace, EvalStats, Machine, OpCensus,
 };
 pub use profile::{profile_dynamic, profile_static, ChemProfile, CHEM_PROBE_BYTES};

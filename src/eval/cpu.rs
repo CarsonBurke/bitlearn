@@ -8,7 +8,8 @@ use crate::fitness::score::{AgentScore, LifeCost};
 use rayon::prelude::*;
 
 /// Mean absolute change in the probability assigned to each stream bit when
-/// lag-8-and-older sensor history is causally removed. Unlike a signed sketch,
+/// history is causally removed (all input in thin mode, older cross-byte input
+/// in native mode). Unlike a signed sketch,
 /// this cannot hide dependence through cancellation, and exact zero means the
 /// two prediction streams are bit-for-bit identical.
 pub fn evaluate_pop_cpu_cross_byte_l1(
@@ -24,6 +25,7 @@ pub fn evaluate_pop_cpu_cross_byte_l1(
             cfg.eps,
             cfg.hard_ops_budget,
             false,
+            cfg.thin_io,
         );
         let (_, ablated) = crate::chem::eval_genome_trace_with_history_mode(
             g,
@@ -32,6 +34,7 @@ pub fn evaluate_pop_cpu_cross_byte_l1(
             cfg.eps,
             cfg.hard_ops_budget,
             true,
+            cfg.thin_io,
         );
         let n = normal.len().min(ablated.len());
         if n == 0 {
@@ -87,6 +90,7 @@ fn evaluate_pop_cpu_with_history_mode(
             cfg.eps,
             cfg.hard_ops_budget,
             ablate_cross_byte_history,
+            cfg.thin_io,
         );
         AgentScore::from_life(
             LifeCost {

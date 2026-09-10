@@ -17,6 +17,7 @@ pub mod checkpoint;
 pub mod chem;
 pub mod config;
 pub mod data;
+pub mod emergence;
 pub mod eval;
 pub mod fitness;
 pub mod genome;

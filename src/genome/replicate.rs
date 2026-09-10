@@ -14,8 +14,9 @@
 //! error threshold a master sequence of `F` functional cells is maintained only
 //! while `s·(1−p)^F > 1` for selective advantage `s`, i.e.
 //! `F ≲ ln(s) / −ln(1−p)`. Mutations land only on heritable cells, so with an
-//! absolute dose `μ` the rate is `p = μ/H` where `H = L − 170` (see
-//! [`is_heritable`]), giving `F ≲ ln(s)·H/μ`:
+//! absolute dose `μ` the rate is `p = μ/H` where `H = L − 170` for native I/O
+//! and `H = L − 2` for thin I/O (see [`is_heritable`]), giving `F ≲ ln(s)·H/μ`.
+//! The following figures use native I/O:
 //!
 //! | dose | `p` | ceiling at `s = e` | at a realistic `s = 1.5` |
 //! |------|-----|--------------------|--------------------------|
@@ -167,29 +168,35 @@ pub struct PairDistance {
 
 /// Can cell `i` carry information into the next generation?
 ///
-/// `finalize_zygote` clears the whole sensor patch and rewrites `IP` and `LEN`,
-/// and `run_replication_chemistry` writes all three as bookkeeping on *every*
-/// birth. Counting them as variation would keep the harness floor from ever
-/// firing — every birth already "changed three cells" that no child inherits.
-/// Aiming mutations at them is the same waste from the other side: on a 512-cell
-/// genome the sensor patch alone is a third of the address space.
-///
-/// Heritable = the `K_IN`/`K_OUT` ports, the motor patch, and the bulk.
+/// Native birth clears the sensor patch and rewrites `IP` and `LEN`; its
+/// heritable cells are the `K` ports, motor patch, and bulk. Thin birth owns
+/// only execution-control `IP` and the single input cell: every other cell
+/// can carry organism-written information into the next generation.
 #[inline]
-pub fn is_heritable(i: usize) -> bool {
+pub fn is_heritable(i: usize, thin_io: bool) -> bool {
+    if thin_io {
+        return i != IP_IDX && i != SENSOR_IDX;
+    }
     matches!(i, K_IN_IDX | K_OUT_IDX) || i >= MOTOR_BASE
 }
 
 /// Number of heritable cells in a genome of length `n`.
 #[inline]
-fn heritable_count(n: usize) -> usize {
+fn heritable_count(n: usize, thin_io: bool) -> usize {
+    if thin_io {
+        return n - usize::from(n > IP_IDX) - usize::from(n > SENSOR_IDX);
+    }
     // {K_IN, K_OUT} ∪ [MOTOR_BASE, n)
     (K_OUT_IDX + 1).min(n).saturating_sub(K_IN_IDX) + n.saturating_sub(MOTOR_BASE)
 }
 
 /// `j`-th heritable cell index in a genome of length `n`.
 #[inline]
-fn heritable_index(j: usize, n: usize) -> usize {
+fn heritable_index(j: usize, n: usize, thin_io: bool) -> usize {
+    if thin_io {
+        let i = j + 1; // Skip IP.
+        return i + usize::from(i >= SENSOR_IDX);
+    }
     let ports = (K_OUT_IDX + 1).min(n).saturating_sub(K_IN_IDX);
     if j < ports {
         K_IN_IDX + j
@@ -199,7 +206,7 @@ fn heritable_index(j: usize, n: usize) -> usize {
 }
 
 /// Fused parent↔child distance (replaces separate content/overall scans).
-pub fn pair_distance(parent: &[f32], child: &[f32]) -> PairDistance {
+pub fn pair_distance(parent: &[f32], child: &[f32], thin_io: bool) -> PairDistance {
     let n_min = parent.len().min(child.len());
     let n_max = parent.len().max(child.len());
     if n_max == 0 {
@@ -218,7 +225,7 @@ pub fn pair_distance(parent: &[f32], child: &[f32]) -> PairDistance {
         let d = (parent[i] as f64 - child[i] as f64).abs().min(1.0);
         if d > 0.0 {
             changed_cells += 1;
-            heritable_changed += usize::from(is_heritable(i));
+            heritable_changed += usize::from(is_heritable(i, thin_io));
         }
         content_sum += d;
         overall_sum += d;
@@ -243,17 +250,17 @@ pub fn pair_distance(parent: &[f32], child: &[f32]) -> PairDistance {
 
 /// Content-only change in `[0, 1]`: mean |Δ| on shared indices (min length).
 pub fn content_change_fraction(parent: &[f32], child: &[f32]) -> f64 {
-    pair_distance(parent, child).content
+    pair_distance(parent, child, false).content
 }
 
 /// Combined length-agnostic change (legacy / overall): max-len mean with missing=1.
 pub fn change_fraction(parent: &[f32], child: &[f32]) -> f64 {
-    pair_distance(parent, child).overall
+    pair_distance(parent, child, false).overall
 }
 
-/// Bring a freshly copied child into a runnable state: clear the sensor patch,
-/// reset `IP` to the predict entry, clamp the motor patch and the `K` ports,
-/// and restamp `LEN` from the actual length.
+/// Bring a copied child into a runnable state. Thin birth resets only `IP`
+/// and its single input; all other cells remain untouched. Native birth clears
+/// the sensor patch, clamps motor/`K` ports, resets `IP`, and restamps `LEN`.
 ///
 /// Takes no `n_min`/`n_max`. It used to, because `encode_length` framed the
 /// proposal against the *configured* bounds — so the same genome meant a
@@ -261,11 +268,18 @@ pub fn change_fraction(parent: &[f32], child: &[f32]) -> f64 {
 /// changed meaning when the flags moved. `LEN` is now framed against the fixed
 /// [`crate::config::ABSOLUTE_N_MAX`] and the run's bounds are applied as a
 /// clamp at the point of growth, where they belong.
-pub fn finalize_zygote(child: &mut [f32]) {
+pub fn finalize_zygote(child: &mut [f32], thin_io: bool) {
     use crate::config::{MOTOR_CELLS, SENSOR_BASE, SENSOR_CELLS};
 
     let n = child.len();
     if n == 0 {
+        return;
+    }
+    if thin_io {
+        child[IP_IDX] = encode_ip(predict_entry(n));
+        if n > SENSOR_BASE {
+            child[SENSOR_BASE] = 0.5;
+        }
         return;
     }
     // Clear full sensor patch (prediction will re-inject each step).
@@ -636,6 +650,8 @@ fn heavy_dose<R: Rng + ?Sized>(rng: &mut R) -> usize {
 /// the dose is a **cell count** and why steps are log-uniform.
 #[derive(Debug, Clone, Copy)]
 pub struct MutationPhysics {
+    /// Thin I/O makes every cell except `IP` and the single input heritable.
+    pub thin_io: bool,
     /// Expected cells mutated per birth, applied **unconditionally**. Absolute,
     /// not a fraction of `L`: this is the quantity the error threshold bounds,
     /// and holding it constant lets the maintainable-complexity ceiling grow
@@ -677,12 +693,18 @@ pub struct MutationPhysics {
 /// Out-of-range steps **reflect** rather than clamp: clamping wastes half the
 /// dose at a saturated cell (0.0 or 1.0) and, worse, turns those events into
 /// no-ops or sub-epsilon phantoms.
-fn mutate_cell<R: Rng + ?Sized>(rng: &mut R, child: &mut [f32], jump_p: f64, min_step: f64) {
-    let n = heritable_count(child.len());
+fn mutate_cell<R: Rng + ?Sized>(
+    rng: &mut R,
+    child: &mut [f32],
+    jump_p: f64,
+    min_step: f64,
+    thin_io: bool,
+) {
+    let n = heritable_count(child.len(), thin_io);
     if n == 0 {
         return;
     }
-    let i = heritable_index(rng.gen_range(0..n), child.len());
+    let i = heritable_index(rng.gen_range(0..n), child.len(), thin_io);
     if min_step <= 0.0 || min_step >= 1.0 || rng.gen_bool(jump_p.clamp(0.0, 1.0)) {
         child[i] = rng.gen_range(0.0f32..1.0);
         return;
@@ -749,7 +771,7 @@ pub fn apply_residual_entropy<R: Rng + ?Sized>(
         dose.floor() as usize + usize::from(rng.gen_bool(dose.fract().min(1.0)))
     };
     for _ in 0..events {
-        mutate_cell(rng, child, phys.jump_p, phys.min_step);
+        mutate_cell(rng, child, phys.jump_p, phys.min_step, phys.thin_io);
     }
 
     // Length: the chemistry either moved L or it did not. No target to chase —
@@ -766,7 +788,7 @@ pub fn apply_residual_entropy<R: Rng + ?Sized>(
     // Against a parent re-cut by the same structural step, so a tandem
     // insertion's displacement lands in `length_after` (rungs) instead of
     // reading as a mutation storm in `cells_after`. See [`LengthEdit`].
-    let after = pair_distance(&realign_parent(parent, edit), child);
+    let after = pair_distance(&realign_parent(parent, edit), child, phys.thin_io);
     BirthEntropy {
         change_before_topup: before.overall,
         change_after_topup: after.overall,
@@ -799,7 +821,7 @@ fn run_replication_chemistry<R: Rng + ?Sized>(
     if tape.len() < parent_n {
         tape.resize(parent_n, 0.5);
     }
-    if tape.len() > LEN_IDX {
+    if !cfg.thin_io && tape.len() > LEN_IDX {
         tape[LEN_IDX] = encode_length(parent_n);
     }
 
@@ -896,7 +918,12 @@ fn run_replication_chemistry<R: Rng + ?Sized>(
         exhausted,
     };
 
-    let l = decode_length(m.c[LEN_IDX], n_min, n_max);
+    // LEN is ordinary writable state in thin mode, not a resize request.
+    let l = if cfg.thin_io {
+        m.c.len()
+    } else {
+        decode_length(m.c[LEN_IDX], n_min, n_max)
+    };
     let child = if l == m.c.len() {
         m.c
     } else if l < m.c.len() {
@@ -988,9 +1015,9 @@ pub fn replicate_chemistry<R: Rng + ?Sized>(
 /// harness background, so every birth gets exactly one dose of each channel;
 /// a dose applied before the transplant would be partly overwritten by it.
 ///
-/// The clamps sit *before* [`finalize_zygote`]: it stamps `LEN_IDX` from
-/// `child.len()`, so trimming afterwards would leave the cell describing a
-/// length the tape no longer has. Both are belt-and-braces — chemistry clamps
+/// The clamps sit *before* [`finalize_zygote`]: native mode stamps `LEN_IDX`
+/// from `child.len()`, so trimming afterwards would leave that cell describing
+/// a length the tape no longer has. Both are belt-and-braces — native chemistry clamps
 /// through `decode_length`, crossover keeps the first parent's length, and
 /// `length_step` refuses steps outside the band — so neither is expected to
 /// fire.
@@ -1006,7 +1033,7 @@ pub fn birth<R: Rng + ?Sized>(
             child = crate::genome::crossover(rng, &child, pb, 1.0);
         }
     }
-    let before = pair_distance(parent, &child);
+    let before = pair_distance(parent, &child, cfg.thin_io);
     let stats = apply_residual_entropy(
         rng,
         &mut child,
@@ -1022,7 +1049,7 @@ pub fn birth<R: Rng + ?Sized>(
     while child.len() < cfg.n_min {
         child.push(0.5);
     }
-    finalize_zygote(&mut child);
+    finalize_zygote(&mut child, cfg.thin_io);
     (child, BirthEntropy { chem, ..stats })
 }
 
@@ -1145,6 +1172,7 @@ mod tests {
     #[test]
     fn sub_epsilon_writes_cannot_suppress_the_background() {
         let phys = MutationPhysics {
+            thin_io: false,
             cells: 2.0,
             heavy_p: 0.0,
             jump_p: 0.25,
@@ -1159,7 +1187,7 @@ mod tests {
             for i in [MOTOR_BASE, MOTOR_BASE + 1] {
                 child[i] = f32::from_bits(child[i].to_bits() + 1);
             }
-            let before = pair_distance(&parent, &child);
+            let before = pair_distance(&parent, &child, phys.thin_io);
             assert_eq!(before.heritable_changed, 2, "setup: writes must register");
             let st = apply_residual_entropy(&mut rng, &mut child, &parent, phys, 512, 512, before);
             assert!(
@@ -1175,6 +1203,7 @@ mod tests {
     #[test]
     fn mutation_load_is_independent_of_genome_length() {
         let phys = MutationPhysics {
+            thin_io: false,
             cells: 2.0,
             heavy_p: 0.0,
             jump_p: 0.25,
@@ -1187,7 +1216,7 @@ mod tests {
             let mut total = 0usize;
             for _ in 0..200 {
                 let mut child = parent.clone();
-                let before = pair_distance(&parent, &child);
+                let before = pair_distance(&parent, &child, phys.thin_io);
                 let st =
                     apply_residual_entropy(&mut rng, &mut child, &parent, phys, len, len, before);
                 total += st.cells_after;
@@ -1207,6 +1236,7 @@ mod tests {
     #[test]
     fn zero_heavy_p_is_the_base_dose_exactly() {
         let base = MutationPhysics {
+            thin_io: false,
             cells: 2.0,
             heavy_p: 0.0,
             jump_p: 0.25,
@@ -1217,7 +1247,7 @@ mod tests {
         for seed in 0..32 {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
             let mut child = parent.clone();
-            let before = pair_distance(&parent, &child);
+            let before = pair_distance(&parent, &child, base.thin_io);
             let st = apply_residual_entropy(&mut rng, &mut child, &parent, base, 512, 512, before);
             assert_eq!(st.mutation_events, 2, "seed {seed}");
         }
@@ -1261,6 +1291,7 @@ mod tests {
     #[test]
     fn heavy_births_still_mutate_and_replay_deterministically() {
         let phys = MutationPhysics {
+            thin_io: false,
             cells: 2.0,
             heavy_p: 1.0,
             jump_p: 0.25,
@@ -1272,7 +1303,7 @@ mod tests {
             let run = |seed: u64| {
                 let mut rng = ChaCha8Rng::seed_from_u64(seed);
                 let mut child = parent.clone();
-                let before = pair_distance(&parent, &child);
+                let before = pair_distance(&parent, &child, phys.thin_io);
                 let st =
                     apply_residual_entropy(&mut rng, &mut child, &parent, phys, 512, 512, before);
                 (child, st.mutation_events)
@@ -1295,7 +1326,7 @@ mod tests {
         let mut buckets = [0usize; 4]; // <1e-3, <1e-2, <1e-1, ≥1e-1
         for _ in 0..N {
             let mut g = vec![0.5f32; 512];
-            mutate_cell(&mut rng, &mut g, 0.0, 1e-4);
+            mutate_cell(&mut rng, &mut g, 0.0, 1e-4, false);
             let d = (g.iter().find(|&&v| v != 0.5).copied().unwrap() - 0.5).abs() as f64;
             buckets[match d {
                 d if d < 1e-3 => 0,
@@ -1328,7 +1359,7 @@ mod tests {
             let mut moved = 0usize;
             for _ in 0..2000 {
                 let mut g = vec![v; 512];
-                mutate_cell(&mut rng, &mut g, 0.0, 1e-4);
+                mutate_cell(&mut rng, &mut g, 0.0, 1e-4, false);
                 let hit = g.iter().find(|&&x| x != v);
                 if let Some(&x) = hit {
                     assert!((0.0..=1.0).contains(&x), "out of range at v={v}: {x}");
@@ -1351,11 +1382,11 @@ mod tests {
         for &(v, jump_p) in &[(0.0f32, 0.0), (1.0, 0.0), (0.5, 0.0), (0.5, 1.0)] {
             for _ in 0..500 {
                 let mut g = vec![v; 512];
-                mutate_cell(&mut rng, &mut g, jump_p, 0.1);
+                mutate_cell(&mut rng, &mut g, jump_p, 0.1, false);
                 let moved: Vec<usize> = (0..g.len()).filter(|&i| g[i] != v).collect();
                 assert_eq!(moved.len(), 1, "v={v} jump_p={jump_p} moved={moved:?}");
                 assert!(
-                    is_heritable(moved[0]),
+                    is_heritable(moved[0], false),
                     "mutated cell {} is erased at birth",
                     moved[0]
                 );
@@ -1372,12 +1403,14 @@ mod tests {
     /// with no gaps and no repeats — a mismatch would silently bias the dose.
     #[test]
     fn heritable_index_enumerates_the_heritable_set() {
-        for n in [0usize, 1, 3, 4, MOTOR_BASE, MOTOR_BASE + 1, 512, 4096] {
-            let expect: Vec<usize> = (0..n).filter(|&i| is_heritable(i)).collect();
-            let got: Vec<usize> = (0..heritable_count(n))
-                .map(|j| heritable_index(j, n))
-                .collect();
-            assert_eq!(got, expect, "n={n}");
+        for thin_io in [false, true] {
+            for n in [0usize, 1, 3, 4, 5, MOTOR_BASE, MOTOR_BASE + 1, 512, 4096] {
+                let expect: Vec<usize> = (0..n).filter(|&i| is_heritable(i, thin_io)).collect();
+                let got: Vec<usize> = (0..heritable_count(n, thin_io))
+                    .map(|j| heritable_index(j, n, thin_io))
+                    .collect();
+                assert_eq!(got, expect, "n={n} thin_io={thin_io}");
+            }
         }
     }
 

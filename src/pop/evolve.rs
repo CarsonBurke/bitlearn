@@ -6,7 +6,9 @@ use rand::Rng;
 use rayon::prelude::*;
 
 use crate::checkpoint::{
-    build_val_preview, ChemSnapshot, RunCheckpoints, ValSnapshot, VAL_PREVIEW_CPS,
+    build_val_preview, config_identity, corpus_identity, load_latest_recovery,
+    truncate_jsonl_at_generation, CarriedAggregates, ChemSnapshot, RecoveryManager, RecoveryState,
+    RecoveryTerminal, RunCheckpoints, ValSnapshot, RECOVERY_SCHEMA, VAL_PREVIEW_CPS,
 };
 use crate::chem::profile_dynamic;
 use crate::config::{Config, Selection};
@@ -48,6 +50,8 @@ pub struct EvolutionResult {
     pub baselines_val: BaselineReport,
     pub metrics_jsonl: Option<std::path::PathBuf>,
     pub tb_logdir: Option<std::path::PathBuf>,
+    /// Canonical event-driven champion artifact, when persistence is enabled.
+    pub best_genome_path: Option<std::path::PathBuf>,
 }
 
 fn median_of(values: &mut [f64]) -> f64 {
@@ -227,6 +231,10 @@ pub fn evolve(
     pool_n_cp: usize,
     val: BitSlice<'_>,
 ) -> anyhow::Result<EvolutionResult> {
+    anyhow::ensure!(
+        !cfg.thin_io,
+        "thin I/O experiments use emergence::runner; legacy evolution diagnostics assume native I/O"
+    );
     // `hard_ops_budget = 0` derives from the share and window; everything
     // below — validation included, so a derived budget faces the same bounds
     // as an explicit one — sees only the resolved number.
@@ -262,16 +270,20 @@ pub fn evolve(
     }
 
     let mut rng = stream_rng(cfg.seed, 0);
-    let mut genomes = init_population_with_chain_shares(
-        &mut rng,
-        cfg.pop,
-        cfg.n_init,
-        cfg.seed_frac,
-        cfg.chain_seed_share,
-        cfg.chain_bridge_seed_share,
-        cfg.chain_low5_seed_share,
-        cfg.seed_mut_sites,
-    );
+    let mut genomes = if cfg.resume.is_some() {
+        Vec::new()
+    } else {
+        init_population_with_chain_shares(
+            &mut rng,
+            cfg.pop,
+            cfg.n_init,
+            cfg.seed_frac,
+            cfg.chain_seed_share,
+            cfg.chain_bridge_seed_share,
+            cfg.chain_low5_seed_share,
+            cfg.seed_mut_sites,
+        )
+    };
 
     // Same windowing as the organism, or the reference line is on a different
     // protocol from the thing it is a reference for.
@@ -280,27 +292,74 @@ pub fn evolve(
     let references = ReferenceLines::measure(cfg, stream, pool_n_cp, &val);
 
     let metrics_path = cfg.metrics_jsonl.clone();
-    // `seed{N}/tb`, not the old `tb/seed{N}`: checkpoints live in the tb dir's
-    // *parent*, so the old shape gave every seed the same `runs/tb` run
-    // directory — and `RunCheckpoints::create` truncates the history files
-    // there, which would let two default-config runs wipe each other's.
     let tb_dir = cfg
         .tb_logdir
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from(format!("runs/seed{}/tb", cfg.seed)));
-    let ckpt = match RunCheckpoints::from_tb_logdir(&tb_dir) {
-        Ok(c) => {
-            eprintln!(
-                "checkpoints → {} (best_genome.json, last_gen_best.json, val_*.json)",
-                c.run_dir.display()
-            );
-            Some(c)
-        }
-        Err(e) => {
-            eprintln!("checkpoint dir failed ({e}); continuing without disk checkpoints");
-            None
+    let config_id = config_identity(cfg)?;
+    let corpus_id = corpus_identity(stream, pool_n_cp, &val);
+    let ckpt = if cfg.checkpoint_every_secs == 0 && cfg.resume.is_none() {
+        None
+    } else {
+        match RunCheckpoints::from_tb_logdir(&tb_dir, cfg.resume.as_deref()) {
+            Ok(c) => {
+                eprintln!(
+                    "run artifacts → {} (best_genome.json; recovery A/B every {}s)",
+                    c.run_dir.display(),
+                    cfg.checkpoint_every_secs
+                );
+                Some(c)
+            }
+            Err(e) => {
+                eprintln!("checkpoint dir failed ({e}); continuing without disk checkpoints");
+                None
+            }
         }
     };
+    let mut loaded_recovery = if let Some(resume) = cfg.resume.as_deref() {
+        let loaded = load_latest_recovery(resume, config_id, corpus_id)
+            .map_err(|e| anyhow::anyhow!("resume {}: {e}", resume.display()))?;
+        if loaded.state.terminal == RecoveryTerminal::EarlyStop {
+            anyhow::bail!("recovery is a completed early-stop run");
+        }
+        if loaded.state.next_generation >= cfg.gens {
+            anyhow::bail!(
+                "recovery already completed generation {}; --gens must be larger",
+                loaded.state.next_generation.saturating_sub(1)
+            );
+        }
+        if let Some(c) = ckpt.as_ref() {
+            c.prepare_resume_histories(loaded.state.next_generation)?;
+            c.ensure_best_genome(&loaded.state.global_best_genome)?;
+        }
+        if let Some(path) = metrics_path.as_deref() {
+            truncate_jsonl_at_generation(path, loaded.state.next_generation)?;
+        }
+        Some(loaded)
+    } else {
+        None
+    };
+    let recovery_sequence = loaded_recovery.as_ref().map_or(0, |loaded| loaded.sequence);
+    let mut recovery = ckpt.as_ref().map(|c| {
+        RecoveryManager::start(
+            c.run_dir.clone(),
+            cfg.checkpoint_every_secs,
+            recovery_sequence,
+        )
+    });
+    let mut start_generation = 0usize;
+    let mut resume_archive = Vec::new();
+    if let Some(loaded) = loaded_recovery.as_mut() {
+        start_generation = loaded.state.next_generation;
+        genomes = std::mem::take(&mut loaded.state.population);
+        resume_archive = std::mem::take(&mut loaded.state.archive_genomes);
+        rng = stream_rng(loaded.state.rng_seed, loaded.state.rng_stream);
+        rng.set_word_pos(loaded.state.rng_word_pos);
+        eprintln!(
+            "resumed exact boundary at generation {} from recovery sequence {}",
+            start_generation, loaded.sequence
+        );
+    }
     let mut tb = match TbLogger::create(&tb_dir) {
         Ok(w) => {
             eprintln!("tensorboard logdir → {}", tb_dir.display());
@@ -312,7 +371,10 @@ pub fn evolve(
         }
     };
 
-    let mut history = Vec::with_capacity(cfg.gens);
+    let mut history = loaded_recovery
+        .as_mut()
+        .map(|loaded| std::mem::take(&mut loaded.state.history))
+        .unwrap_or_else(|| Vec::with_capacity(cfg.gens));
     // The champion is keyed on **held-out val bpb** whenever validation runs at
     // all. Keying it on train `best_score` is the early-stop mistake in genome
     // form: the train window rotates, so a running minimum over it is a running
@@ -325,13 +387,27 @@ pub fn evolve(
     // provisional champion even under `champion_on_val` — otherwise a val slice
     // that never yields a finite bpb (an empty slice passed by a library
     // caller) would silently return an unranked gen-0 genome.
-    let mut have_val_champion = false;
-    let mut global_best_g = genomes[0].clone();
-    let mut global_best_train_bpb = f64::INFINITY;
-    let mut global_best_train_score = f64::INFINITY;
-    let mut global_best_val = f64::INFINITY;
+    let mut have_val_champion = loaded_recovery
+        .as_ref()
+        .is_some_and(|loaded| loaded.state.have_val_champion);
+    let mut global_best_g = loaded_recovery
+        .as_mut()
+        .map(|loaded| std::mem::take(&mut loaded.state.global_best_genome))
+        .unwrap_or_else(|| genomes[0].clone());
+    let mut global_best_train_bpb = loaded_recovery
+        .as_ref()
+        .map_or(f64::INFINITY, |loaded| loaded.state.global_best_train_bpb);
+    let mut global_best_train_score = loaded_recovery
+        .as_ref()
+        .map_or(f64::INFINITY, |loaded| loaded.state.global_best_train_score);
+    let mut global_best_val = loaded_recovery
+        .as_ref()
+        .map_or(f64::INFINITY, |loaded| loaded.state.global_best_val_bpb);
 
-    let mut last_birth = aggregate_births(&[]);
+    let mut last_birth = loaded_recovery
+        .as_ref()
+        .map(|loaded| loaded.state.carried.last_birth.clone())
+        .unwrap_or_else(|| aggregate_births(&[]));
     let elite_n = cfg.elite.min(cfg.pop);
     let gate_n = cfg.parent_pool_size();
 
@@ -438,7 +514,9 @@ pub fn evolve(
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let _ = std::fs::File::create(p)?;
+        if cfg.resume.is_none() {
+            let _ = std::fs::File::create(p)?;
+        }
     }
 
     if let Some(tb) = tb.as_mut() {
@@ -481,26 +559,36 @@ pub fn evolve(
         let _ = tb.flush();
     }
 
-    let mut last_entropy_before = 0.0f64;
-    let mut last_entropy_after = 0.0f64;
-    let mut last_mean_mut_events = 0.0f64;
-    let mut last_content_before = 0.0f64;
-    let mut last_content_after = 0.0f64;
-    let mut last_cells_before = 0.0f64;
-    let mut last_cells_after = 0.0f64;
-    let mut last_length_before = 0.0f64;
-    let mut last_length_after = 0.0f64;
-    let mut last_frac_length_step = 0.0f64;
-    let mut last_chem_insn_frac = 0.0f64;
-    let mut last_frac_chem_exhausted = 0.0f64;
-    let mut last_expressed_frac = 0.0f64;
-    let mut last_expressed_n = 0usize;
-    let mut last_cells_before_top = 0.0f64;
-    let mut best_val_plateau = f64::INFINITY;
-    let mut gens_without_improve = 0usize;
+    let carried = loaded_recovery
+        .as_ref()
+        .map(|loaded| loaded.state.carried.clone())
+        .unwrap_or_default();
+    let mut last_entropy_before = carried.entropy_before;
+    let mut last_entropy_after = carried.entropy_after;
+    let mut last_mean_mut_events = carried.mean_mutation_events;
+    let mut last_content_before = carried.content_before;
+    let mut last_content_after = carried.content_after;
+    let mut last_cells_before = carried.cells_before;
+    let mut last_cells_after = carried.cells_after;
+    let mut last_length_before = carried.length_before;
+    let mut last_length_after = carried.length_after;
+    let mut last_frac_length_step = carried.frac_length_step;
+    let mut last_chem_insn_frac = carried.chem_insn_frac;
+    let mut last_frac_chem_exhausted = carried.frac_chem_exhausted;
+    let mut last_expressed_frac = carried.expressed_frac;
+    let mut last_expressed_n = carried.expressed_n;
+    let mut last_cells_before_top = carried.cells_before_top_decile;
+    let mut best_val_plateau = loaded_recovery
+        .as_ref()
+        .map_or(f64::INFINITY, |loaded| loaded.state.best_val_plateau);
+    let mut gens_without_improve = loaded_recovery
+        .as_ref()
+        .map_or(0, |loaded| loaded.state.gens_without_improve);
     let mut stopped_early = false;
+    let mut latest_chem: Option<ChemSnapshot> = None;
+    let mut latest_val: Option<ValSnapshot> = None;
 
-    for generation in 0..cfg.gens {
+    for generation in start_generation..cfg.gens {
         let off = if max_start == 0 {
             0
         } else {
@@ -517,7 +605,11 @@ pub fn evolve(
         // is reset to the pop-sized child cohort at the bottom of the loop, so
         // the batch grows by at most one archive (≤ `GRID_CELLS`).
         if qd {
-            genomes.extend(archive.genomes().cloned());
+            if resume_archive.is_empty() {
+                genomes.extend(archive.genomes().cloned());
+            } else {
+                genomes.append(&mut resume_archive);
+            }
         }
 
         let t0 = Instant::now();
@@ -634,10 +726,7 @@ pub fn evolve(
             None
         };
 
-        // Always checkpoint this generation's train champion (cheap overwrite).
-        if let Some(c) = ckpt.as_ref() {
-            let _ = c.save_gen_best(&genomes[best_i]);
-        }
+        let mut champion_changed = false;
 
         // Cheap chemistry census on train best (static density + short dynamic
         // probe at the run's real per-step share — the census must witness
@@ -653,8 +742,9 @@ pub fn evolve(
                 chem: chem.clone(),
             };
             if let Err(e) = c.record_chem(&snap) {
-                eprintln!("chem checkpoint write failed: {e}");
+                eprintln!("chem history write failed: {e}");
             }
+            latest_chem = Some(snap);
         }
         if let Some(tb) = tb.as_mut() {
             log_chem_tb(tb, generation as i64, &chem);
@@ -665,9 +755,7 @@ pub fn evolve(
             global_best_train_bpb = best_bpb;
             if !champion_on_val || !have_val_champion {
                 global_best_g = genomes[best_i].clone();
-                if let Some(c) = ckpt.as_ref() {
-                    let _ = c.save_best_genome(&global_best_g);
-                }
+                champion_changed = true;
             }
         }
         // Plateau on **held-out val bpb**, not on this generation's `best_score`.
@@ -707,9 +795,7 @@ pub fn evolve(
                 if champion_on_val {
                     have_val_champion = true;
                     global_best_g = genomes[val_i].clone();
-                    if let Some(c) = ckpt.as_ref() {
-                        let _ = c.save_best_genome(&global_best_g);
-                    }
+                    champion_changed = true;
                 }
             }
             if let Some(t) = tb.as_mut() {
@@ -761,10 +847,10 @@ pub fn evolve(
                     }),
                 };
                 if let Err(e) = c.record_val(&snap) {
-                    eprintln!("val checkpoint write failed: {e}");
+                    eprintln!("val history write failed: {e}");
                 } else {
                     eprintln!(
-                        "val snapshot gen {generation}: val_bpb={v:.4} preview_bpb={preview_bpb:.4} ctx_sens={ctx_sens:.3e} ctx_dep={}{} → {}",
+                        "val snapshot gen {generation}: val_bpb={v:.4} preview_bpb={preview_bpb:.4} ctx_sens={ctx_sens:.3e} ctx_dep={}{}",
                         ctx_dep.map(|d| format!("{d:.3e}")).unwrap_or_else(|| "n/a".into()),
                         match (ctx_sens == 0.0, ctx_dep) {
                             (true, Some(0.0)) => "  ⚠ CONSTANT MOTOR (emits one fixed prediction)",
@@ -772,8 +858,15 @@ pub fn evolve(
                                 "  ⚠ CLOCK (motor moves but never reads the sensor)",
                             _ => "",
                         },
-                        c.val_latest_path().display()
                     );
+                }
+                latest_val = Some(snap);
+            }
+        }
+        if champion_changed {
+            if let Some(c) = ckpt.as_ref() {
+                if let Err(e) = c.ensure_best_genome(&global_best_g) {
+                    eprintln!("best genome write failed: {e}");
                 }
             }
         }
@@ -936,13 +1029,11 @@ pub fn evolve(
             );
         }
 
-        // Both the JSONL row and the TB scalars are deferred until after birth,
-        // so each generation is written exactly once with its birth-side fields
-        // filled in. The two paths that break out of the loop before birth write
-        // theirs on the way out.
+        // Complete birth even on terminal generations: the durable boundary is
+        // the child cohort that would be evaluated next, never a half-updated
+        // evaluated population.
         history.push(metrics);
-
-        if cfg.early_stop_patience > 0
+        let terminal = if cfg.early_stop_patience > 0
             && cfg.val_every > 0
             && gens_without_improve >= cfg.early_stop_patience
         {
@@ -955,26 +1046,24 @@ pub fn evolve(
                 global_best_train_bpb
             );
             stopped_early = true;
-            if let (Some(path), Some(last)) = (&metrics_path, history.last()) {
-                append_metrics(path, last)?;
-            }
-            if let (Some(tb), Some(last)) = (tb.as_mut(), history.last()) {
-                log_gen_tb(tb, generation as i64, last);
-                let _ = tb.flush();
-            }
-            break;
-        }
-
-        if generation + 1 == cfg.gens {
-            // Final gen: no birth — flush gen metrics now.
-            if let (Some(path), Some(last)) = (&metrics_path, history.last()) {
-                append_metrics(path, last)?;
-            }
-            if let (Some(tb), Some(last)) = (tb.as_mut(), history.last()) {
-                log_gen_tb(tb, generation as i64, last);
-                let _ = tb.flush();
-            }
-            break;
+            RecoveryTerminal::EarlyStop
+        } else if generation + 1 == cfg.gens {
+            RecoveryTerminal::Completed
+        } else {
+            RecoveryTerminal::Running
+        };
+        if terminal != RecoveryTerminal::Running && !have_val_champion {
+            let final_val = score_genome_windowed_full(
+                &global_best_g,
+                &val,
+                cfg.train_bytes,
+                cfg.ops_per_step,
+                cfg.eps,
+                cfg.hard_ops_budget,
+                cfg.mem_coeff,
+                cfg.efficiency_kappa,
+            );
+            global_best_val = global_best_val.min(final_val.bpb);
         }
 
         // --- Birth ---
@@ -1290,6 +1379,65 @@ pub fn evolve(
         }
 
         genomes = next;
+        if let Some(manager) = recovery.as_mut() {
+            let rng_word_pos = rng.get_word_pos();
+            let force = terminal != RecoveryTerminal::Running;
+            if manager.should_commit(generation + 1, rng_word_pos, terminal, force) {
+                // Constructing this state clones the full population. Keep it
+                // strictly behind the monotonic deadline/terminal gate.
+                let state = RecoveryState {
+                    schema: RECOVERY_SCHEMA,
+                    config_identity: config_id,
+                    corpus_identity: corpus_id,
+                    next_generation: generation + 1,
+                    population: genomes.clone(),
+                    archive_genomes: if qd {
+                        archive.genomes().cloned().collect()
+                    } else {
+                        Vec::new()
+                    },
+                    rng_seed: cfg.seed,
+                    rng_stream: 0,
+                    rng_word_pos,
+                    global_best_genome: global_best_g.clone(),
+                    global_best_train_bpb,
+                    global_best_train_score,
+                    global_best_val_bpb: global_best_val,
+                    have_val_champion,
+                    best_val_plateau,
+                    gens_without_improve,
+                    history: history.clone(),
+                    carried: CarriedAggregates {
+                        last_birth: last_birth.clone(),
+                        entropy_before: last_entropy_before,
+                        entropy_after: last_entropy_after,
+                        mean_mutation_events: last_mean_mut_events,
+                        content_before: last_content_before,
+                        content_after: last_content_after,
+                        cells_before: last_cells_before,
+                        cells_after: last_cells_after,
+                        length_before: last_length_before,
+                        length_after: last_length_after,
+                        frac_length_step: last_frac_length_step,
+                        chem_insn_frac: last_chem_insn_frac,
+                        frac_chem_exhausted: last_frac_chem_exhausted,
+                        expressed_frac: last_expressed_frac,
+                        expressed_n: last_expressed_n,
+                        cells_before_top_decile: last_cells_before_top,
+                    },
+                    terminal,
+                };
+                if manager.commit(&state, force)? {
+                    if let Some(c) = ckpt.as_ref() {
+                        c.publish_latest(latest_chem.as_ref(), latest_val.as_ref())?;
+                    }
+                    eprintln!("recovery committed after generation {generation}");
+                }
+            }
+        }
+        if terminal != RecoveryTerminal::Running {
+            break;
+        }
     }
 
     // A val-keyed champion already carries its own val reading (the final eval
@@ -1325,6 +1473,7 @@ pub fn evolve(
         baselines_val,
         metrics_jsonl: metrics_path,
         tb_logdir: Some(tb_dir),
+        best_genome_path: ckpt.as_ref().map(RunCheckpoints::best_genome_path),
     })
 }
 

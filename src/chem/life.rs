@@ -227,12 +227,20 @@ pub fn eval_genome_traced(
     eps: f64,
     hard_ops_budget: usize,
 ) -> (EvalStats, CellTrace) {
-    eval_genome_traced_with_history_mode(genome, w, ops_per_step_cfg, eps, hard_ops_budget, false)
+    eval_genome_traced_with_history_mode(
+        genome,
+        w,
+        ops_per_step_cfg,
+        eps,
+        hard_ops_budget,
+        false,
+        false,
+    )
 }
 
-/// Traced evaluation with an optional causal removal of lag-8-and-older sensor
-/// history. The newest truth is preserved at byte boundaries so purely online
-/// updates remain identical.
+/// Traced evaluation with optional causal history removal. Native I/O removes
+/// older cross-byte history while preserving the newest truth and current-byte
+/// prefix. Thin I/O removes its sole previous-bit input entirely.
 pub fn eval_genome_traced_with_history_mode(
     genome: &[f32],
     w: &BitSlice<'_>,
@@ -240,6 +248,7 @@ pub fn eval_genome_traced_with_history_mode(
     eps: f64,
     hard_ops_budget: usize,
     ablate_cross_byte_history: bool,
+    thin_io: bool,
 ) -> (EvalStats, CellTrace) {
     let mut machine = Machine::from_genome(genome, hard_ops_budget).with_trace();
     let mut stats = EvalStats {
@@ -254,14 +263,7 @@ pub fn eval_genome_traced_with_history_mode(
 
     let mut pos = 0;
     while pos < n_bits {
-        machine.note_harness_reads();
-        let sensor_bits = machine.sensor_bits();
-        let emit_bits = machine.emit_bits();
-        if ablate_cross_byte_history {
-            machine.inject_sensor_bits_cross_byte_ablated(w, pos, sensor_bits);
-        } else {
-            machine.inject_sensor_bits(w, pos, sensor_bits);
-        }
+        let (_, emit_bits) = machine.prepare_prediction(w, pos, thin_io, ablate_cross_byte_history);
         machine.run_ops(share.min(machine.ops_left));
 
         let (nll, scored) = machine.score_motor_bits(w, pos, emit_bits, eps);
@@ -292,11 +294,21 @@ pub fn eval_genome_trace(
     eps: f64,
     hard_ops_budget: usize,
 ) -> (EvalStats, Vec<BitPrediction>) {
-    eval_genome_trace_with_history_mode(genome, w, ops_per_step_cfg, eps, hard_ops_budget, false)
+    eval_genome_trace_with_history_mode(
+        genome,
+        w,
+        ops_per_step_cfg,
+        eps,
+        hard_ops_budget,
+        false,
+        false,
+    )
 }
 
-/// Evaluate a life and retain one record per emitted stream bit, optionally
-/// replacing lag-8-and-older sensor history by the absent marker.
+/// Evaluate a life and retain one record per emitted stream bit. The causal
+/// intervention masks older cross-byte history in native mode and all input
+/// history in thin mode. Thin mode ignores both width cells and emits once per
+/// target bit, with the same fixed per-step compute allowance.
 pub fn eval_genome_trace_with_history_mode(
     genome: &[f32],
     w: &BitSlice<'_>,
@@ -304,6 +316,7 @@ pub fn eval_genome_trace_with_history_mode(
     eps: f64,
     hard_ops_budget: usize,
     ablate_cross_byte_history: bool,
+    thin_io: bool,
 ) -> (EvalStats, Vec<BitPrediction>) {
     let mut stats = EvalStats {
         genome_len: genome.len(),
@@ -319,13 +332,8 @@ pub fn eval_genome_trace_with_history_mode(
 
     let mut pos = 0;
     while pos < n_bits {
-        let sensor_bits = machine.sensor_bits();
-        let emit_bits = machine.emit_bits();
-        if ablate_cross_byte_history {
-            machine.inject_sensor_bits_cross_byte_ablated(w, pos, sensor_bits);
-        } else {
-            machine.inject_sensor_bits(w, pos, sensor_bits);
-        }
+        let (sensor_bits, emit_bits) =
+            machine.prepare_prediction(w, pos, thin_io, ablate_cross_byte_history);
         machine.run_ops(share.min(machine.ops_left));
 
         let take = emit_bits.min(n_bits - pos);

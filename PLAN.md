@@ -1,6 +1,341 @@
 # bitlearn — Plan
 
-Evolutionary discovery of **bit programs** that compress a language bitstream under a compute budget. No neural architecture is privileged. The substrate is a single **writable soft-bit bulk** (von Neumann): code and data are the same cells. Recurrence, memory, and any code/data split must **emerge**.
+Evolutionary discovery of **novel learning systems** that acquire useful predictive
+knowledge from experience. Raw-text compression is the experimental environment,
+not the whole scientific objective. Successful inherited mechanisms should be
+recoverable, studied causally, and eventually tested for transfer into conventional
+optimizers and neural networks. The long-term capability target is 1 bpb; no
+current result establishes that this target is attainable.
+
+## Governing research objective
+
+This section supersedes substrate locks below for **discovery experiments**.
+Historical VM measurements retain their original semantics and labels.
+
+The organism must discover its own learning computation through mutation and
+selection. We do not install a gradient optimizer, pretrained weights, a recurrent
+neural architecture, a context estimator, or a task-solving seed and then credit
+evolution for inventing it. The initial outer mutation/selection process may be
+supplied; evolving that process is a later question, not another simultaneous
+bootstrap requirement.
+
+The scalar instruction tape, instruction set, representation and resource
+allocation are **hypotheses, not scientific requirements**. General arithmetic,
+state persistence, conditional interaction and reproduction are permissible
+physics. A synchronous state update is an explicit substrate prior, not evidence
+that an organism invented recurrence; a useful learned update procedure must still
+be constructed and demonstrated. Alternatives must disclose their priors rather
+than claim to be architecture-free.
+
+Success requires three distinct forms of evidence:
+
+1. **Acquisition:** observations change internal state in a way that improves
+   subsequent prediction beyond a fixed innate response. Compare matched query
+   continuations after informative versus uninformative experience, and test
+   whether the benefit survives removing immediate-input shortcuts.
+2. **Generality:** freeze the inherited mechanism and test it on new data or
+   conditions. Development guides research; a genuinely untouched final source
+   is reserved for a frozen claim. Synthetic diagnostics are not text bpb.
+3. **Cumulative invention:** real descendants preserve useful computation and
+   improve or extend it. Ancestry, more activity, larger genomes, sensitivity to
+   history and lower aggregate loss are not sufficient by themselves.
+
+Before substantial search, identify an accessible first foothold, plausible
+heritable intermediate constructions, ways to reuse/extend existing computation,
+and enough evolutionary throughput to test the hypothesis. Universality or a
+hand-built competent organism does not establish discoverability. More freedom
+alone does not make useful invention probable.
+
+The motivation is that human-designed learners restrict the search space; it is
+**not** an established claim that evolution will outperform them. A useful
+discovery must eventually survive mechanistic ablation and transfer experiments.
+Report predictive bpb separately from inherited-model coding cost and compute.
+Do not label a fixed predictor's small improvement as learning-algorithm discovery.
+
+Keep current bounded-job limits unless explicitly changed. A short failed run is
+not an impossibility result, and a promising run merits an evidence-backed request
+for more evolutionary depth rather than automatic culling or unbounded scaling.
+
+### Discovery-to-transfer gates
+
+1. **Find an evolvable computational medium.** Measure signal propagation,
+   affordable stateful construction and inherited changes under actual search.
+   Compare one causal substrate choice at a time using matched fresh populations.
+   Do not confuse a richer initial predictor with faster cumulative invention.
+2. **Establish acquired competence.** Freeze an evolved mechanism; compare the
+   same query after useful and irrelevant experience. Separate immediate context,
+   persistent acquired state and within-query adaptation. A null long-prefix
+   effect does not rule out a fast learner. Replicate useful behavior on new
+   conditions before increasing the experiment's claim.
+3. **Extract the mechanism.** Trace its state transitions, find the state carrying
+   acquired knowledge, and ablate or replace the suspected update computation.
+   Determine what evolution invented versus what the substrate supplied.
+   Rediscovering a known estimator is a foothold, not a novel optimizer result.
+4. **Test cumulative extension.** Descendants must retain the acquired capability
+   while extending its useful range, efficiency or composition. Raise scale or
+   evolutionary depth in response to measured progress, not ancestry alone.
+5. **Attempt transfer to human-designed learners.** Only after identifying an
+   actual learning mechanism, test its update rule or architectural principle in
+   conventional neural systems against appropriate matched baselines. Supplying
+   those systems at this downstream stage is a transfer experiment, not a
+   substitute for the discovery process. Compression progress and optimizer
+   novelty remain separate claims.
+
+## Collective predictive contribution
+
+The next selection intervention keeps predictive bpb rather than adding diversity
+or activity rewards. Geographic locality alone delays takeover when organisms
+face the same opportunities and one consistently dominates. A useful coexistence
+mechanism instead needs population-dependent predictive contribution.
+
+`collective` (`src/emergence/collective.rs`, `collective_cuda.rs`) makes a fixed
+capacity K of random soft-logic graphs the compressor. Its prediction is the
+equal arithmetic probability mixture:
+
+`P_t(y) = (1/K) sum_i p_i,t(y)`.
+
+An outer-evolutionary child c competing for victim slot j receives the exact
+finite replacement gain, in bpb:
+
+`G(c,j|P) = sum_t log2(1 + (p_c,t(y_t)-p_j,t(y_t))/(K*P_t(y_t))) / scored_bytes`.
+
+Positive gain means collective compression improves. All predictions precede
+current-target revelation; parameters and membership are frozen inside a life.
+State resets at life boundaries, including the final short development life.
+Per-organism probability clipping matches the production graph convention.
+Probabilities, not logits or losses, are mixed. There is no per-bit weight update.
+
+**Search contract.** K is configurable, default 64, and separate from candidate
+count (default 16,384). Parents and replacement slots are independently uniform.
+Only the pre-generation population supplies parents; there is no standalone
+fitness multiplier. Existing graph initialization and mutation are unchanged.
+Training first screens candidates on a shared proposal life in bounded batches,
+keeping four entries per victim. A disjoint confirmation life is sampled from
+the same training file. All retained candidates are inferred together, once;
+randomized victim order then recomputes gains against the evolving mixture and
+accepts only the strictly positive best candidate for each visited slot.
+Stale gains are never added or independently committed in parallel.
+
+The shortlist is an efficiency approximation, not an exhaustive search over all
+candidate/replacement combinations. Confirmation reduces proposal-window
+selection bias but is itself selection data. Development selects a saved
+whole-population champion, never reproductive decisions. Every final-test claim
+requires a separately supplied source and explicit opt-in. Positive replacement
+gains are not thresholded at 0.002 bpb; any experiment-level stopping threshold
+has a different role.
+
+**Physics and costs.** Equal-weight pooling is supplied composition, not an
+evolved learning architecture or organism-discovered collaboration protocol.
+Each graph retains independent life-local writable state; no task-solving
+algorithm, pretrained values, router, or inner optimizer is supplied.
+Initial K64×32 nodes means 2,048 graph updates per bit. Raw collective bpb does
+not include population transmission cost; inherited bytes and total inference
+resources are separately reported. Comparison with a single predictor must
+match total cost. Conditional complementarity can be calibration or fixed
+prediction—not necessarily distinct learned algorithms.
+
+**Evidence contract.** Frozen `collective-eval` reports every standalone bpb
+and the collective gain of copying the best standalone resident into each slot.
+A worse standalone resident with negative replacement gain supplies useful
+complementary probabilities on the scored file. This is a local, finite-slot
+counterfactual, not proof that the composition is globally optimal. Acquired
+competence, mechanistic novelty and transfer remain separate research gates.
+Ascent and strictly positive acceptance do not solve every construction valley;
+neutral variation can hitchhike with useful replacements, but exact neutral
+replacements are not forced.
+
+**Implementation proof.** GPU behavioral fixtures cover a standalone-inferior
+predictor helping the mixture, its gain reversing after the first copy becomes
+resident, f64 preservation of a tiny gain, production/reference causal traces,
+partial-life normalization, and data/reset mismatch rejection. CLI fixtures
+cover batch-independent decisions, extension/recovery, repaired partial journals,
+missing champion export recovery, cumulative timing, and split authorization.
+Neither these fixtures nor throughput measurements count as learning evidence.
+
+**Measured batching.** At K64, 16,384 proposals, 8 KiB lives and the same seed,
+batch 256 took 1.557/1.550 seconds per generation; batch 2048 took 0.411/0.422.
+The resulting population hashes were identical. Batch 2048 is therefore the
+default (512 MiB proposal traces); this is a throughput decision, not a changed
+search law. Evidence: `runs/collective_20260910T002200Z/batch-throughput.json`.
+
+## Emergence-first challenger: experimental contract
+
+The `emerge` command is a controlled challenger to the native design documented
+below, not a silent change to its historical measurements. The working question
+is now whether generic heritable computation can construct useful prediction
+without a supplied learner. The existing fitted/constructed organisms remain
+reference results, not members of this experiment's initial population.
+
+The comparison is an unseeded VM versus a recurrent soft-logic graph, each under
+global versus local two-parent tournaments. All four arms use one previous-bit
+input and one next-bit probability, raw bpb selection under hard per-bit work
+and memory ceilings, and the same rotating training windows. The VM keeps its
+single writable code/data bulk; the graph intentionally challenges that lock
+with inherited random wiring/truth tables and synchronous writable state.
+Graph initialization, low fan-in, synchrony and retention are explicit priors,
+not proof of greater evolvability. The graph's node update is not a VM op-cost
+unit; compare evaluated data and measured runtime as separate axes.
+
+Before attributing an outcome to the substrate, VM-only native/charged,
+thin/charged and thin/raw controls separate removal of the emission-width
+economy from the changed I/O. Raw bpb under caps is a changed scientific objective,
+not a claim that description/compute rent was mathematically redundant.
+
+Local parents come from self+north+south+east+west on a square torus. Both arms
+draw twice with replacement, select the lower score (random exact ties), mutate
+once and replace synchronously. Nonzero reproductive support does not guarantee
+lineage survival. There is no archive, novelty reward, age shelter or inherited
+reproduction mechanism in this comparison. Those remain conditional experiments
+only if the observed failure mechanism warrants them.
+
+Training and development are separately supplied raw UTF-8 files; development
+selects champions and is explicitly **not test data**. A frozen champion is tested
+only through a separate command with a new source and explicit freshness
+attestation. Exact source fingerprints are checked, but corpus/document
+deduplication and the history of human inspection remain external obligations.
+
+`README.md` documents flags, distributions, resource accounting, ancestry,
+same-window birth deltas, input interventions and crash recovery. The runnable
+infrastructure and its correctness fixtures are not evidence of discoverability.
+Success requires a lineage that constructs useful history-dependent prediction
+and improves unseen-data loss; more diversity without useful descendants is a
+negative result for the ecology. No substantial training was launched as part
+of implementing this contract.
+
+The native `--seed-frac 0` path no longer secretly plants predictors in half of
+its random allocation, but it still initializes native blank ports. The new
+`emerge` VM uses genuinely unstructured uniform tapes apart from execution
+entry routing. Native `evolve` rejects `Config::thin_io` rather than exporting
+native-only previews for a thin-protocol genome.
+
+## Organism-owned learning: competence before ecology
+
+The objective is **evolutionary discovery of a learning program**, not a predictor
+trained by a harness-supplied optimizer. External GRU/backpropagation prototypes
+were rejected and removed from active source. A hand-constructed low-bpb tape
+establishes expressibility, not a construction path. The earlier graph runs at
+roughly 7.7 bpb are not a sufficient competence regime for promoting an ecology.
+
+The earlier authorized intervention was an **environment curriculum** with
+structure-blind random VM tapes, not an architecture curriculum. Those trials
+did not install an optimizer, recurrent neural architecture, memory layout,
+clock, counter, context table or mechanism-specific reward. Their instruction
+execution had to construct useful state. This was a bounded historical approach,
+not a continuing requirement to retain the VM or expand the curriculum.
+
+One inherited native-interface restriction was removed: thin prediction and
+birth no longer erase the unused sensor region or stamp `LEN`. Only actual input
+and execution-control `IP` are harness-owned; other cells can retain state,
+survive birth and mutate. Native semantics are unchanged. This corrects a
+construction restriction; it is **not itself evidence of better compression**.
+
+The implemented first environments are hidden per-life Bernoulli frequencies and
+hidden first-order binary transitions. Complementary reset-life pairs prevent a
+constant predictor or autonomous clock from exploiting the task schedule. Only
+raw prediction NLL selects parents. A true-latent oracle and one shared fitted
+lag-one oracle are readouts, never organism inputs. Synthetic validation,
+natural-text transfer and their champions are separate. Whole-population stage
+continuation preserves evolved material without introducing a hand-built seed.
+
+### Evidence-gated compression route
+
+1. **Establish discovered adaptation.** Require better prediction than the fixed
+   one-bit-reactive reference on fresh hidden regimes, a causal benefit from
+   observations, and retention of useful behavior through real births. Mere
+   history sensitivity, low synthetic loss, lineage count or tape growth is not
+   sufficient. Do not advance a curriculum that only finds another fixed answer.
+2. **Reach 5 bpb on actual text.** Transfer the evolved population through hidden
+   transition tasks to natural UTF-8, without planting byte structure. The
+   organism must construct the temporal/contextual discrimination needed to
+   cross the byte-unigram neighborhood. Earlier ~5.04 unigram and ~4.30
+   constructed-learner results are references under other interfaces, not
+   discoveries credited to this curriculum. Keep text-only evolution as the
+   direct-transfer control.
+3. **Toward 3 bpb: conditional on the 5-bpb gate.** Measure the competent
+   organism's remaining context and estimation failures. Environments with longer
+   hidden dependencies and sparse evidence can select for reusable conditional
+   memory and statistical sharing; they must not supply a backoff implementation.
+   Proceed only when transferred improvements occur on actual text. No 3-bpb
+   unseeded learner has been demonstrated here.
+4. **Toward 2 bpb: conditional on the 3-bpb gate.** Investigate longer-lived,
+   compositional/reusable predictive state and more capable organism-owned
+   adaptation. Scale memory, lifetime or work only when measured useful execution
+   is constrained by them, not to grow inert bulk. There is no established
+   guarantee that the present ISA, mutation process and resource caps can reach
+   2 bpb; this is a research objective, not a promised consequence of scaling.
+
+All substantial trials remain bounded below ten minutes through `mlq` with
+`--max-parallel-runs 1`. Prune on the current environment's predictive progress,
+not on an unrelated transfer metric, and do not interpret a handful of completed
+VM generations as a proof of impossibility. Development guides this work; an
+untouched test is reserved for a frozen final claim.
+
+**Current decision after the bounded trials:** stop curriculum expansion and
+environment-sampling experiments. None demonstrated an organism-owned learner.
+The corrected text-only VM reached 7.92376 development bpb in eight completed
+generations. The sixteen-life hidden-bias trial reached 7.60896 synthetic
+validation bpb, worse than its 7.53141 shared fixed lag-one reference; its
+synthetic champion transferred at 8.21387 text bpb. Two-life and sixteen-life
+validation suites differ, so their raw synthetic losses are not a matched
+comparison. Evidence: `runs/competence_20260909T051536Z/organism-owned-results.json`.
+
+Before further curriculum or ecology work, investigate the ordinary
+**mutation → selection → accumulation** chain on real evolved populations.
+Measure whether mutations alter executed computation usefully, whether those
+advantages produce descendants, and whether descendants preserve and extend
+the gain. A fixed reactive predictor is not yet a learned update procedure.
+No supplied optimizer, recurrent neural architecture or handcrafted learner
+belongs in this path; general stateful computational physics remains permissible.
+The long-term research target is **1 bpb through emergence**. The 5-bpb discovery
+gate remains unmet; 3, 2 and 1 bpb are conditional research objectives, not
+consequences established by the present substrate or by scaling its runtime.
+
+### Construction experiments: output routing and mutation dose
+
+`runs/construction_20260909T210652Z/results.json` records the matched natural-text
+experiments and their negative result. All used fresh, identically seeded
+unstructured populations of 16,384 VM tapes, 8,192-byte lives, the existing
+128-unit allowance and ordinary global two-draw tournaments. No learner,
+optimizer, recurrence implementation or seed program was supplied.
+
+The production CUDA execution footprint, checked bit-exact against raw scoring,
+showed that about 37% of changed cells had inherited values consumed by their
+parent. Nevertheless, only **3 of the best 1,024 organisms wrote the fixed
+output cell**. This motivated an explicit routed-output experiment: interpret
+the live motor cell as an address using the existing decoder, then read one
+selected value (dangling = neutral). It added no cells or learning operation.
+
+| Treatment | Observed generations | Best development bpb | Champion history-loss benefit |
+|---|---:|---:|---:|
+| Fixed output, two mutation events | 20 | 7.923659 | 0.000000 |
+| Evolvable output address | 16 | 7.923428 | 0.000000 |
+| Fixed output, existing heavy-dose law on 10% of births | 19 | 7.923138 | 0.000000 |
+
+All saved improvement snapshots replayed on the complete 4,008,800-byte
+development source; every snapshot had zero measured history-loss benefit.
+Ordinary-birth probes on two natural-text windows found **0 / 1 / 0**
+improving children out of 1,024, respectively. The routed improvement was only
+about 0.00001 bpb. Recorded ancestry replay reconstructed both fixed/routed
+durable populations exactly; successive record holders were not descendants
+of earlier recorded champions. That alone does not rule out cumulative change
+elsewhere in the genealogy, and equal masked/unmasked loss is not a proof that
+prediction streams are identical. None of these results demonstrated learning.
+
+**Decision:** remove routed output from active code; keep the frozen source,
+executables and measurements in the experiment directory. Leave mutation and
+selection defaults unchanged. The heavy-dose treatment raised mean events
+from 2 to roughly 3.3 without a meaningful compression gain. Do not respond by
+blindly escalating dose, retaining an unsuccessful physics variant, or
+claiming these tiny differences establish a route to 1 bpb.
+
+Each job used `max-parallel-runs=1` and a 585-second hard limit. Fixed/routed
+supervisors allowed at most 570 seconds; the variable-dose runner allowed
+540 seconds and used the production initialization, window, tournament and
+birth operators. Plateau decisions required at least 16 generations and
+180 seconds without a 0.0001-bpb material improvement. These are bounded
+single-seed negative results, not impossibility claims. No untouched test was
+opened. The routed implementation passed 281 release tests before its trial;
+after removing it, all 274 existing release tests passed, including CUDA parity.
 
 ## Goals
 
@@ -453,7 +788,9 @@ Each generation profiles the train champion cheaply:
 - **Static** O(L/4): opcode bins at instruction-aligned bulk cells (presence).
 - **Dynamic** O(probe): ≤8k ops on a short byte prefix (use + cost + BLOCK_MAC opt/suboptimal fires).
 
-Written to `chem_latest.json` + `chem_history.jsonl`, TensorBoard `chem/*`, and a one-line gen log.
+Appended to `chem_history.jsonl`, sent to TensorBoard `chem/*`, and printed in
+the one-line generation log. `chem_latest.json` refreshes only with the
+10-minute/final recovery commit.
 
 ## Genome, birth & variation
 
@@ -1172,10 +1509,12 @@ reads it before ever writing it — a cell the program writes first is
 reconstructed, so its birth value carries no information however specific it
 looks in the genome.
 
-**There is no bits-per-parameter knob.** Each parameter first pays a universal
-one-bit prefix: `0` means its inherited value is the substrate's exact blank
-`0.5`; `1` means a nonblank payload follows. Nonblank parameters are then
-charged at the resolution the physics decodes them at (`chem::CellRole`):
+**There is no bits-per-parameter knob.** Each parameter contributes one symbol
+to a blank/nonblank **flag sequence** — `0` means its inherited value is the
+substrate's exact blank `0.5`, `1` means a nonblank payload follows — and that
+sequence is coded by `chem::kt_flag_bits` (see *The blank/nonblank flag
+sequence* below). Nonblank parameters are then charged at the resolution the
+physics decodes them at (`chem::CellRole`):
 
 | role | bits | why |
 |------|------|-----|
@@ -1185,10 +1524,11 @@ charged at the resolution the physics decodes them at (`chem::CellRole`):
 | soft port width | 7.39 | `log2(MOTOR_BITS_MAX)` — one of 168 stream widths |
 | fitted magnitude | `0.5·log2(steps)` | resolves to `1/sqrt(steps)`; one observation per **emission step**, not per scored stream bit |
 
-The prefix code is Kraft-valid and applies to every cell and role, not just
-online tables. It makes known blank state cost one activation bit instead of
-pretending that 255 corpus-blind `0.5` cells are 255 fitted magnitudes. A cell
-written before it is read still costs zero because the life reconstructs it.
+The flag code is Kraft-valid and applies to every cell and role, not just
+online tables. It makes known blank state cost a fraction of an activation bit
+instead of pretending that 255 corpus-blind `0.5` cells are 255 fitted
+magnitudes. A cell written before it is read still costs zero because the life
+reconstructs it.
 For a nonblank cell used in several roles, decoder partitions need not be
 nested. Its payload is therefore the conservative joint-partition bound
 `log2(sum(2^role_bits))`, not merely the largest marginal rate; for one role it
@@ -1205,6 +1545,168 @@ This matters more than it looks. A plain nonblank instruction word is one
 `1+4`-bit cell and three `1+11`-bit cells, so *any* single average rate both
 over- and under-charges the same word, by amounts comparable to the margins
 below. Reading the rates off the decoders removes the choice.
+
+#### The cross-byte learner is sample-starved, not context-starved
+
+`examples/context_width.rs` simulates the *estimator* rather than the substrate
+— same protocol (fresh blank table per window, teacher-forced, one fixed-rate
+EMA per cell, first byte blind and non-updating) in plain arithmetic, so a
+variant can be priced before a tape is written for it. It reproduces the
+shipping tape's 4.2959 exactly, which is what licenses reading the rest as
+upper bounds on what building each variant could buy. All rows: 488 held-out
+windows, EMA rate swept per row.
+
+| context on previous byte | classes | cells | fits `ABSOLUTE_N_MAX`? | val bpb | vs shipping |
+|---|---:|---:|---|---:|---:|
+| none (order-0) | 1 | 255 | yes | 4.8429 | +0.5470 |
+| `& 7` | 8 | 2040 | yes | 4.5541 | +0.2582 |
+| `& 15` | 16 | 4080 | yes | 4.4150 | +0.1191 |
+| **`& 31` (shipping)** | 32 | 8160 | yes | **4.2959** | — |
+| `& 63` | 64 | 16320 | no | 4.2925 | −0.0033 |
+| `& 63`, case-folded | 64 | 16320 | no | 4.2816 | −0.0143 |
+| full byte (true order-1) | 256 | 65280 | no | 4.1886 | −0.1072 |
+
+**Widening the context is not worth building.** Doubling to six bits buys
+0.003 bpb and does not fit; even the *full* order-1 table — 4x past the address
+frame — buys 0.107. The touched-cell column says why: at 32 classes only ~1500
+of 8160 cells are reached in an 8 KiB window, so each carries a handful of
+observations, and more classes divide the same evidence into more cells.
+
+The binding constraint is what the estimator does with two observations:
+
+| estimator at 32 classes | val bpb | vs shipping | buildable? |
+|---|---:|---:|---|
+| EMA per `(node, class)` (shipping) | 4.2959 | — | ships |
+| `avg(order-0 EMA, order-1 EMA)` | 4.2243 | **−0.0716** | **yes** — one `avg`, 255 extra cells |
+| KT counts per `(node, class)` | 4.1238 | −0.1721 | needs division |
+| KT counts backed off to order-0 | 4.0515 | **−0.2443** | needs division |
+
+Backing a sparse conditional table off to the coarser model is worth **2.3x
+more than full order-1 context**, and the cheap blend alone beats six-bit
+context by a factor of twenty. So the next construction on this line is a
+second, order-0 table blended into the order-1 one — not a wider table — and
+the standing question for the ISA is whether the lack of a division op is what
+caps this family at ~4.22 instead of ~4.05.
+
+#### The within-byte emission order is already optimal (built, measured, removed)
+
+MSB-first is a design lock, but it looked like a free one: permuting which bit
+of a byte is emitted at which step re-indexes the same context tree, so it costs
+no cells and changes no arithmetic. It is also the obvious suspect for the
+**four-level flat** on the chain-rule road — depths 0–4 buy ~0.00 bpb because
+under MSB-first the early splits carry almost no entropy (the high bit of a
+UTF-8 byte has `H = 0.0645`). Front-load the entropy, the argument goes, and the
+road pays from level 1.
+
+That argument was implemented in full — eight heritable sort-key cells at
+`1016..1024`, quantised and **stably** sorted so blank ties decode to the
+identity and one cell mutation moves exactly one bit; latched at birth so a byte
+cannot have one bit scored twice and another never; charged `log2(8)` per key
+cell; CPU/CUDA parity on permuted schedules including NaN keys — and then
+removed, because it is wrong. The measurement is kept in
+`examples/context_width.rs`.
+
+The entropy analysis itself holds up. Over all `8!` permutations of the corpus
+byte histogram, the payoff-optimal order is `06243157`; it is stable across five
+disjoint 4 MiB slices and the train-chosen order is the val-optimal one at every
+depth, so it is a real property of the text and costs only `log2(8!) ≈ 15.3`
+bits to name. But it is computed against a **fully fitted** tree, and the
+organism never has one:
+
+| under the real online learner, 488 held-out windows | val bpb | vs MSB-first |
+|---|---:|---:|
+| MSB-first `01234567` (shipping) | **4.2959** | — |
+| entropy-optimal `06243157` | 4.3402 | **+0.0443** |
+| best of 400 randomly searched orders | 4.2959 | +0.0000 — *it is MSB-first* |
+
+MSB-first ranks **1 of 400** orders searched under the objective (tuned on 122
+windows, confirmed on all 488). And on the *road*, where the entropy argument
+should be strongest because a shallow tree is not yet sample-starved, the flat
+survives the reordering intact:
+
+| tree depth | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| MSB-first | 5.9790 | 5.9790 | 5.9767 | 5.9651 | 5.9004 | 5.7319 | 5.5149 | 5.1862 | 4.8425 |
+| entropy-optimal, Δ | +.0000 | +.0000 | +.0020 | −.0026 | +.0301 | +.0543 | +.0946 | +.0409 | +.0409 |
+
+Worse or neutral at eight of nine depths; the single win is −0.0026 at depth 3.
+
+**Why the entropy argument fails: front-loading information also front-loads
+branching.** A high-entropy first split sends traffic down both children and
+fans the tree out evenly, so every node sees a fraction of the window.
+MSB-first's near-constant high bit keeps almost all traffic on one branch, which
+*concentrates* evidence — and a learner with ~1500 reached cells and a handful
+of observations each is limited by estimation error, not by where the
+information sits. The flat is not the order; it is that a shallow tree has
+nothing to condition on yet.
+
+So the emission order is not a free knob but a strictly negative one: any drift
+off MSB-first costs bpb *and* the description bits to name itself. Revisit only
+with an estimator that is not sample-starved — which is the same blend/backoff
+question as the previous section, one level down.
+
+#### The blank/nonblank flag sequence
+
+The flags were originally charged a flat bit each. That is the *uniform-prior*
+code for a binary string, and on this substrate the prior is wrong by a lot:
+`0.5` is the distinguished blank, `blank8` exists precisely to make blank runs,
+and any organism that indexes a table sweeps thousands of still-blank cells. A
+flat bit charges each of them a full bit to announce that it holds the default.
+
+The measured size of that mismatch (`examples/description_code.rs`, **64 windows
+x 8192 B** drawn from the train pool, mean +- sem — how many cells an online
+table reaches depends on the text it reaches them with, so `m` is itself a
+random variable and a single-window split is noise):
+
+| organism | read-first `m` | nonblank `k` | flat flags | KT flags | flat bpb | KT bpb | paired Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| constructed cross-byte learner (9184) | 1683.8 ± 33.9 | 177.0 (10.5%) | 1683.8 b | 819.0 ± 5.2 b | 0.4035 | 0.2980 | **−0.1056 ± 0.0035** |
+| evolved compact tape (`low5_rank`, 1024) | 240.5 ± 2.2 | 109.1 (45.4%) | 240.5 b | 242.7 ± 1.9 b | 0.1487 | 0.1490 | **+0.0003** |
+| pre-seed champion `refval1` (1024) | 27.0 | 27.0 (100%) | 27.0 b | 3.2 b | 0.0311 | 0.0282 | −0.0029 |
+
+So the flat bit was a **0.106 bpb architecture-specific tax** on the learner —
+it was charged 0.2056 bpb of flags where the honest code charges 0.1000 — and
+the tax falls almost entirely on organisms that learn online into blank tables.
+Note the sign of the middle row: the tape nearest a balanced flag sequence is
+charged **more** under KT, not less. That is the no-discount property below,
+observed rather than asserted.
+
+`chem::kt_flag_bits` codes the sequence with the Krichevsky-Trofimov estimator,
+the parameter-free universal code for an unknown-bias Bernoulli source. No rate
+is chosen, so this introduces no knob, and it is the same MDL family as the
+`0.5·log2(m)` `Value` rate above. Three properties are pinned by unit test:
+
+- **Kraft-valid** — the mass over all `m+1` count-classes sums to ≤ 1, so it is
+  a code and not a discount.
+- **No discount for dense tapes** — at `k/m = 1/2` KT charges the flat rate
+  *plus* its universal redundancy `~0.5·log2(m) + 1`. The incumbents therefore
+  pay marginally **more** than before, which is the direction that matters: this
+  change must not work by quietly making the competition cheaper.
+- **Non-monotone in `k` only in the near-dense corner, and negligibly.** Because
+  the code is exchangeable, an all-nonblank flag sequence is *more* predictable
+  than one with a single blank in it, so filling that last blank moves the flag
+  cost by `log2((m−k−0.5)/(k+0.5))` — negative once `k > (m−1)/2`. The cheapest
+  role payload (4 bits, an opcode cell) dominates that slope across the whole
+  ordinary regime, so total charge is strictly increasing in nonblankness
+  wherever real organisms sit; the densest competing tape is ~45% nonblank. In
+  the corner the largest achievable saving is `log2(2m−1) − 4` ≈ 7 bits at
+  `m = 1024`, or 0.0009 bpb on the default window — three orders of magnitude
+  under the rungs being selected on. Under the retired flat code this direction
+  was impossible, so it is pinned by test rather than left to be rediscovered
+  and "fixed".
+- **Exchangeable** — the cost depends only on `(m, k)`, never on touch order.
+  Both backends therefore sum the `k` ones before the `m − k` zeros: same math,
+  same evaluation order, and every term is non-negative so the sum cannot
+  cancel. CUDA reads the pristine `genomes` buffer rather than the mutated
+  `c_workspace`, so *birth* blankness is what both backends test even for a
+  self-modifying tape.
+
+What a large blank table costs, it costs through the compute rent, which prices
+`L` directly — not through a description charge for cells that carry no
+parameter. This decided a live selection failure rather than a cosmetic one: on
+488 held-out windows the cross-byte learner beat the evolved compact organism on
+98.0% of windows under the flat flag and **100.0%** under KT, its worst-case
+per-window margin moving from −0.0605 to +0.0817.
 
 Two-part totals, every subject refit on the window it is scored on, **64 windows
 averaged per row** (`examples/description_length.rs`). Positive means the learner
@@ -1386,8 +1888,8 @@ pool — so both columns are 64 draws:
 generation — hence the paired `bpb − floor` column, and why that is the one to
 read.)
 
-Charged margin, champion − chain: **+0.6524 ± 0.1492 on val (64/64)**,
-+0.5996 ± 0.1390 on the pool (63/64). Two things fall out beyond the headline.
+Charged margin, champion − chain: **+0.6681 ± 0.1497 on val (64/64)**,
++0.6151 ± 0.1401 on the pool (63/64). Two things fall out beyond the headline.
 The champion is statistically indistinguishable from the hand-built
 `marginal_emitter`, so "the evolved champion is in the positional family" is
 now *measured*, not inferred — and both sit **above** the analytic floor, i.e.
@@ -1404,18 +1906,24 @@ wider held-out estimate remains negligible beside population training.
 
 The default-relative charge still gives an offline fitted table no free pass.
 `CellTrace` charges cells a life *reads*, so tree nodes the window never visits
-do not enter that life's transmitted model: a mean 1853 b (0.2262 bpb) per
+do not enter that life's transmitted model: a mean 1692 b (0.2065 bpb) per
 8 KiB window, with 121 of 255 nodes reached. Which nodes are reached is itself
 window-dependent, so all of this is measured over the same 64 held-out windows.
 Charging all 255 birth values gives a conservative strict bound:
 
 | convention | table+tape bits | bpb | margin vs champion |
 |---|---|---|---|
-| MDL, `0.5·log2 n` per node (defensible estimate) | 594 | 0.0725 | +0.7402 |
-| default-relative — cells the life reads | 1853 | 0.2262 | +0.6524 ± 0.1492 (64/64) |
-| strict — all 255 nodes at prefix + `Value` payload | 2339 | 0.2855 | **+0.5931 ± 0.1478 (64/64)** |
+| MDL, `0.5·log2 n` per node (defensible estimate) | 594 | 0.0725 | +0.8021 |
+| default-relative — cells the life reads | 1692 | 0.2065 | +0.6681 ± 0.1497 (64/64) |
+| strict — all 255 nodes at prefix + `Value` payload | 2297 | 0.2804 | **+0.5942 ± 0.1478 (64/64)** |
 
-**+0.5931 is the conservative all-node bound, not an estimate.** The
+This table is stated under the **KT flag code** (see *The blank/nonblank flag
+sequence* below). Because the chain tape's table is *fitted*, its flags are
+nearly all "nonblank", so KT charges it marginally **more** than the retired
+flat bit did (1682 → 1692 b) — the change moves this rung's margin up only
+because it is measured against a champion, not because tables got cheaper.
+
+**+0.5942 is the conservative all-node bound, not an estimate.** The
 textbook per-parameter MDL convention — a parameter is worth `0.5·log2 n` bits
 when `n` observations informed it — charges the strict tape nearly 4x less, because
 only 163 of 255 nodes were observed by the 64 KiB fit at all and most of the
@@ -1589,19 +2097,23 @@ is off rather than falling back to the statistic that does not work. Locked by
 `tests/evolve_smoke.rs::early_stop_keys_on_held_out_val_not_the_rotating_window`,
 which the old rule fails at gen 18 of 40.
 
-The improvement threshold is sized against the same noise: `early_stop_delta`
-defaults to **0.05** bpb, on the order of the ~0.077 window sd, where the old
-1e-4 let sub-noise wiggle reset patience forever.
+The improvement threshold is deterministic on the fixed, nearly full validation
+slice: `early_stop_delta` defaults to **0.002** bpb so real hill-climbing steps
+reset patience without treating floating-point dust as progress.
 
 **The champion is keyed the same way.** `best_genome.json` and the returned
 `best_genome` are the per-gen train winner with the best *held-out val* bpb —
 keying the champion on train `best_score` is the same mistake in genome form
 (a running minimum over window luck; it froze champions on whichever generation
 drew the easiest window). Only with `val_every = 0` does the train score key the
-champion. Relatedly, the append-only history checkpoints
-(`chem_history.jsonl`, `val_history.jsonl`) are truncated at run start, so a
-rerun into the same directory no longer concatenates two runs' generations into
-one file.
+champion. Append-only `chem_history.jsonl` and `val_history.jsonl` are telemetry,
+not recovery. Fresh runs truncate them; resume trims uncommitted generations
+before replay. Exact state is streamed every 600 monotonic seconds at a
+post-birth boundary, plus final/early-stop, into two atomic A/B slots. It
+includes the child population, QD elites, ChaCha position, champion records,
+plateau counters, carried aggregates, and run/corpus identities. The older
+valid slot is the corruption fallback. Canonical `best_genome.json` remains an
+immediate semantic event and has no duplicate `.f32` payload.
 
 ### Baselines are reported, never ranked
 

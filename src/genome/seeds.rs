@@ -295,6 +295,27 @@ pub fn seed_random<R: Rng + ?Sized>(rng: &mut R, n: usize, with_predictor: bool)
     g
 }
 
+/// Unstructured initial tapes for emergence experiments.
+///
+/// A dedicated ChaCha8 stream (`stream_rng(seed, 0)`) draws each cell
+/// independently with rand's uniform `f32` distribution on `[0, 1)` (24 random
+/// mantissa bits, i.e. equiprobable multiples of 2^-24). This includes length,
+/// width, sensor, motor, opcode and operand cells. Only IP is then overwritten
+/// to route execution to `BULK_START`; no predictor, byte width, replicator,
+/// constants, or instruction garden is planted.
+pub fn unseeded_population(pop: usize, n: usize, seed: u64) -> Vec<Vec<f32>> {
+    let mut rng = crate::rng::stream_rng(seed, 0);
+    (0..pop)
+        .map(|_| {
+            let mut g: Vec<f32> = (0..n).map(|_| rng.gen::<f32>()).collect();
+            if n > IP_IDX {
+                g[IP_IDX] = encode_ip(predict_entry(n));
+            }
+            g
+        })
+        .collect()
+}
+
 /// Initialize population: mixture of seed species + random.
 ///
 /// `seed_frac` of slots get hand-crafted seeds. `chain_seed_share` of those are
@@ -387,8 +408,7 @@ pub fn init_population_with_chain_shares<R: Rng + ?Sized>(
                 out.push(seed_predictor_identity_replicator(n));
             }
         } else {
-            let with_pred = rng.gen_bool(0.5);
-            out.push(seed_random(rng, n, with_pred));
+            out.push(seed_random(rng, n, false));
         }
     }
     for i in (1..out.len()).rev() {

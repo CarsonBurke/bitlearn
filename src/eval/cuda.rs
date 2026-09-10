@@ -3,7 +3,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
-use cudarc::driver::{CudaDevice, CudaSlice, LaunchAsync, LaunchConfig};
+use cudarc::driver::{CudaDevice, CudaSlice, DeviceRepr, LaunchAsync, LaunchConfig};
 use cudarc::nvrtc::Ptx;
 
 use crate::config::Config;
@@ -152,6 +152,41 @@ fn operation_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Mirrors the by-value CUDA WindowParams; all fields have initialized bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WindowParams {
+    eps: f64,
+    genome_pop: i32,
+    n_max: i32,
+    n_bits: i32,
+    window_bits: i32,
+    life_start: i32,
+    life_count: i32,
+    ops_per_step: i32,
+    history_mode: i32,
+}
+
+// SAFETY: repr(C), no pointers, and exactly the CUDA struct's f64 + eight i32.
+unsafe impl DeviceRepr for WindowParams {}
+const _: () = assert!(std::mem::size_of::<WindowParams>() == 40);
+
+/// Separate high-water buffers: batching soma must not replicate the immutable
+/// genome slab or enlarge the ordinary evaluator's population allocations.
+#[derive(Default)]
+struct WindowBuffers {
+    genomes: Option<CudaSlice<f32>>,
+    lengths: Option<CudaSlice<u32>>,
+    workspace: Option<CudaSlice<f32>>,
+    meta: Option<CudaSlice<u8>>,
+    results: Option<CudaSlice<f64>>,
+    host_genomes: Vec<f32>,
+    cap_genome_cells: usize,
+    cap_genomes: usize,
+    cap_life_cells: usize,
+    cap_lives: usize,
+}
+
 struct CudaEngine {
     dev: std::sync::Arc<CudaDevice>,
     d_genomes: Option<CudaSlice<f32>>,
@@ -177,6 +212,7 @@ struct CudaEngine {
     cap_pop_n: usize,
     cap_pop: usize,
     cap_causal: usize,
+    windowed: WindowBuffers,
 }
 
 fn ptx_source() -> Result<&'static str> {
@@ -202,8 +238,12 @@ fn engine_mutex() -> Result<&'static Mutex<CudaEngine>> {
         (|| {
             let dev = CudaDevice::new(0).map_err(|e| format!("CudaDevice::new: {e}"))?;
             let ptx = Ptx::from_src(ptx_source().map_err(|e| e.to_string())?);
-            dev.load_ptx(ptx, "bitlearn_eval", &["eval_agents"])
-                .map_err(|e| format!("load_ptx: {e}"))?;
+            dev.load_ptx(
+                ptx,
+                "bitlearn_eval",
+                &["eval_agents", "eval_agents_raw", "eval_agents_windowed"],
+            )
+            .map_err(|e| format!("load_ptx: {e}"))?;
             Ok(Mutex::new(CudaEngine {
                 dev,
                 d_genomes: None,
@@ -221,6 +261,7 @@ fn engine_mutex() -> Result<&'static Mutex<CudaEngine>> {
                 cap_pop_n: 0,
                 cap_pop: 0,
                 cap_causal: 0,
+                windowed: WindowBuffers::default(),
             }))
         })()
     });
@@ -241,7 +282,7 @@ pub fn evaluate_pop_cuda(
     cfg: &Config,
 ) -> Result<Vec<AgentScore>> {
     let _operation = operation_lock();
-    evaluate_pop_cuda_batched(genomes, stream, cfg, false)
+    evaluate_pop_cuda_batched(genomes, stream, cfg, false, false)
 }
 
 pub fn evaluate_pop_cuda_cross_byte_ablated(
@@ -250,7 +291,25 @@ pub fn evaluate_pop_cuda_cross_byte_ablated(
     cfg: &Config,
 ) -> Result<Vec<AgentScore>> {
     let _operation = operation_lock();
-    evaluate_pop_cuda_batched(genomes, stream, cfg, true)
+    evaluate_pop_cuda_batched(genomes, stream, cfg, true, false)
+}
+
+pub fn evaluate_pop_raw_cuda(
+    genomes: &[Vec<f32>],
+    stream: &BitSlice<'_>,
+    cfg: &Config,
+    mask_input: bool,
+) -> Result<Vec<crate::emergence::Score>> {
+    let _operation = operation_lock();
+    Ok(
+        evaluate_pop_cuda_batched(genomes, stream, cfg, mask_input, true)?
+            .into_iter()
+            .map(|s| crate::emergence::Score {
+                bpb: s.bpb,
+                work: s.ops_executed as u64,
+            })
+            .collect(),
+    )
 }
 
 fn evaluate_pop_cuda_batched(
@@ -258,6 +317,7 @@ fn evaluate_pop_cuda_batched(
     stream: &BitSlice<'_>,
     cfg: &Config,
     ablate_cross_byte_history: bool,
+    raw: bool,
 ) -> Result<Vec<AgentScore>> {
     if genomes.is_empty() {
         return Ok(Vec::new());
@@ -276,6 +336,7 @@ fn evaluate_pop_cuda_batched(
             0,
             true,
             true,
+            raw,
         )?;
         for (&source, score) in cohort.iter().zip(scores) {
             out[source] = Some(score);
@@ -287,8 +348,8 @@ fn evaluate_pop_cuda_batched(
         .collect())
 }
 
-/// Mean per-bit absolute prediction change under causal removal of
-/// lag-8-and-older sensor history. The first launch records the normal
+/// Mean per-bit absolute prediction change under causal removal of all input
+/// in thin mode, or older cross-byte input in native mode. The first launch records the normal
 /// prediction for every stream position; the second compares the ablated life
 /// at the same positions, so different emission widths remain aligned.
 pub fn evaluate_pop_cuda_cross_byte_l1(
@@ -306,11 +367,11 @@ pub fn evaluate_pop_cuda_cross_byte_l1(
             .iter()
             .map(|&i| genomes[i].as_slice())
             .collect::<Vec<_>>();
-        let _ = evaluate_cuda_cohort(&views, stream, cfg, false, 1, true, false)?;
+        let _ = evaluate_cuda_cohort(&views, stream, cfg, false, 1, true, false, false)?;
         // The paired launch consumes the exact same immutable genomes, lengths,
         // and stream. Keep those resident instead of transposing and uploading
         // the population a second time; only the workspace is reset by kernel.
-        let _ = evaluate_cuda_cohort(&views, stream, cfg, true, 2, false, false)?;
+        let _ = evaluate_cuda_cohort(&views, stream, cfg, true, 2, false, false, false)?;
         let mtx = engine_mutex()?;
         let eng = mtx.lock().unwrap_or_else(|e| e.into_inner());
         let all = eng
@@ -325,6 +386,194 @@ pub fn evaluate_pop_cuda_cross_byte_l1(
     Ok(restored)
 }
 
+/// Evaluates genome × window lives concurrently with one shared pristine
+/// genotype upload per length cohort and one shared corpus upload per call.
+pub fn evaluate_pop_windowed_cuda(
+    genomes: &[Vec<f32>],
+    bytes: &[u8],
+    window_bytes: usize,
+    cfg: &Config,
+    mask_input: bool,
+) -> Result<Vec<f64>> {
+    let _operation = operation_lock();
+    let n_bits = bytes
+        .len()
+        .checked_mul(8)
+        .context("CUDA bit count overflow")?;
+    let window_bytes = window_bytes.min(bytes.len());
+    let window_bits = window_bytes
+        .checked_mul(8)
+        .context("CUDA window size overflow")?;
+    let n_bits_i32 = i32::try_from(n_bits).context("CUDA bit count exceeds i32")?;
+    let window_bits_i32 = i32::try_from(window_bits).context("CUDA window exceeds i32")?;
+    let budget = cfg
+        .ops_per_step
+        .checked_mul(window_bits)
+        .context("CUDA life budget overflow")?;
+    i32::try_from(budget).context("CUDA life hard budget exceeds i32")?;
+    let ops_per_step = i32::try_from(cfg.ops_per_step).context("CUDA ops_per_step exceeds i32")?;
+    for (i, genome) in genomes.iter().enumerate() {
+        anyhow::ensure!(
+            (crate::config::BULK_START..=cfg.n_max).contains(&genome.len()),
+            "genome {i} length {} outside [{}, {}]",
+            genome.len(),
+            crate::config::BULK_START,
+            cfg.n_max
+        );
+    }
+    let windows = bytes.len().div_ceil(window_bytes);
+    let mtx = engine_mutex()?;
+    let mut eng = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = eng.dev.clone();
+    let f = dev
+        .get_func("bitlearn_eval", "eval_agents_windowed")
+        .ok_or_else(|| anyhow!("windowed kernel missing"))?;
+    // The bit expansion is shared across all lives, never population × corpus.
+    let host_bits = crate::data::bytes_to_bits(bytes);
+    let stream_hash = simple_hash_stream(&host_bits);
+    if eng.d_bits.is_none() || eng.stream_len != n_bits || eng.stream_hash != stream_hash {
+        eng.d_bits = Some(
+            dev.htod_sync_copy(&host_bits)
+                .context("htod windowed bits")?,
+        );
+        eng.stream_len = n_bits;
+        eng.stream_hash = stream_hash;
+    }
+    let mut pooled = vec![0.0; genomes.len()];
+    for cohort in length_cohorts(genomes) {
+        let views = cohort
+            .iter()
+            .map(|&i| genomes[i].as_slice())
+            .collect::<Vec<_>>();
+        let order = execution_cohort_order(&views);
+        let pop = views.len();
+        let stride = views.iter().map(|g| g.len()).max().unwrap();
+        let genome_cells = pop
+            .checked_mul(stride)
+            .context("CUDA genotype size overflow")?;
+        let total_lives = pop
+            .checked_mul(windows)
+            .context("CUDA life count overflow")?;
+        i32::try_from(total_lives).context("CUDA life count exceeds i32")?;
+        // Bound active soma + trace + seven result planes, independently of
+        // corpus length. Enough lives for occupancy without unbounded VRAM.
+        const WORKSPACE_BYTES: usize = 256 * 1024 * 1024;
+        const MAX_BATCH_LIVES: usize = 65_536;
+        let bytes_per_life = stride
+            .checked_mul(5)
+            .and_then(|n| n.checked_add(7 * 8))
+            .context("CUDA life workspace size overflow")?;
+        let batch_lives = (WORKSPACE_BYTES / bytes_per_life)
+            .max(1)
+            .min(MAX_BATCH_LIVES)
+            .min(total_lives);
+        let life_cells = batch_lives
+            .checked_mul(stride)
+            .context("CUDA soma size overflow")?;
+        let CudaEngine {
+            windowed: w,
+            d_bits,
+            ..
+        } = &mut *eng;
+        if w.cap_genome_cells < genome_cells {
+            w.genomes = Some(
+                dev.alloc_zeros::<f32>(genome_cells)
+                    .context("alloc windowed genomes")?,
+            );
+            w.host_genomes.resize(genome_cells, 0.0);
+            w.cap_genome_cells = genome_cells;
+        }
+        if w.cap_genomes < pop {
+            w.lengths = Some(
+                dev.alloc_zeros::<u32>(pop)
+                    .context("alloc windowed lengths")?,
+            );
+            w.cap_genomes = pop;
+        }
+        if w.cap_life_cells < life_cells {
+            w.workspace = Some(
+                dev.alloc_zeros::<f32>(life_cells)
+                    .context("alloc windowed soma")?,
+            );
+            w.meta = Some(
+                dev.alloc_zeros::<u8>(life_cells)
+                    .context("alloc windowed trace")?,
+            );
+            w.cap_life_cells = life_cells;
+        }
+        if w.cap_lives < batch_lives {
+            w.results = Some(
+                dev.alloc_zeros::<f64>(7 * batch_lives)
+                    .context("alloc windowed results")?,
+            );
+            w.cap_lives = batch_lives;
+        }
+        let lengths =
+            flatten_ordered_cell_major(&views, &order, stride, &mut w.host_genomes[..genome_cells]);
+        dev.htod_sync_copy_into(
+            &w.host_genomes[..genome_cells],
+            &mut w.genomes.as_mut().unwrap().slice_mut(..genome_cells),
+        )
+        .context("htod windowed genomes")?;
+        dev.htod_sync_copy_into(&lengths, &mut w.lengths.as_mut().unwrap().slice_mut(..pop))
+            .context("htod windowed lengths")?;
+        for life_start in (0..total_lives).step_by(batch_lives) {
+            let life_count = batch_lives.min(total_lives - life_start);
+            let params = WindowParams {
+                eps: cfg.eps,
+                genome_pop: i32::try_from(pop).context("CUDA population exceeds i32")?,
+                n_max: i32::try_from(stride).context("CUDA stride exceeds i32")?,
+                n_bits: n_bits_i32,
+                window_bits: window_bits_i32,
+                life_start: life_start as i32,
+                life_count: life_count as i32,
+                ops_per_step,
+                history_mode: i32::from(mask_input) | (i32::from(cfg.thin_io) << 1),
+            };
+            unsafe {
+                f.clone().launch(
+                    LaunchConfig {
+                        // Independent lives need no block-wide cooperation.
+                        // One warp/block spreads small development batches
+                        // across SMs instead of pinning 490 lives to two SMs.
+                        grid_dim: ((life_count as u32).div_ceil(32), 1, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    (
+                        w.genomes.as_ref().unwrap(),
+                        w.lengths.as_ref().unwrap(),
+                        w.workspace.as_mut().unwrap(),
+                        w.meta.as_mut().unwrap(),
+                        d_bits.as_ref().unwrap(),
+                        w.results.as_mut().unwrap(),
+                        params,
+                    ),
+                )
+            }
+            .context("launch windowed lives")?;
+            // Only bpb is consumed here; the shared body retains ordinary
+            // scoring/trace semantics without a population × bit prediction slab.
+            let scores = dev
+                .dtoh_sync_copy(&w.results.as_ref().unwrap().slice(..life_count))
+                .context("dtoh windowed bpb")?;
+            for (local_life, score) in scores.into_iter().enumerate() {
+                let life = life_start + local_life;
+                let device_genome = life / windows;
+                let window = life % windows;
+                let actual_bytes = window_bytes.min(bytes.len() - window * window_bytes);
+                // Each genome's windows reduce in ascending order, matching
+                // serial score_file's byte weighting, including the short tail.
+                pooled[cohort[order[device_genome]]] += score * actual_bytes as f64;
+            }
+        }
+    }
+    for score in &mut pooled {
+        *score /= bytes.len() as f64;
+    }
+    Ok(pooled)
+}
+
 fn evaluate_cuda_cohort(
     genomes: &[&[f32]],
     stream: &BitSlice<'_>,
@@ -333,6 +582,7 @@ fn evaluate_cuda_cohort(
     causal_mode: i32,
     upload_population: bool,
     download_scores: bool,
+    raw: bool,
 ) -> Result<Vec<AgentScore>> {
     if genomes.is_empty() {
         return Ok(Vec::new());
@@ -500,7 +750,14 @@ fn evaluate_cuda_cohort(
 
     let f = eng
         .dev
-        .get_func("bitlearn_eval", "eval_agents")
+        .get_func(
+            "bitlearn_eval",
+            if raw {
+                "eval_agents_raw"
+            } else {
+                "eval_agents"
+            },
+        )
         .ok_or_else(|| anyhow!("kernel missing"))?;
 
     let d_genomes = eng.d_genomes.take().unwrap();
@@ -537,7 +794,7 @@ fn evaluate_cuda_cohort(
                 n_bits_i32,
                 ops_per_step_i32,
                 hard_ops_budget_i32,
-                i32::from(ablate_cross_byte_history),
+                i32::from(ablate_cross_byte_history) | (i32::from(cfg.thin_io) << 1),
                 causal_mode,
                 cfg.eps,
             ),

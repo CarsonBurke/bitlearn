@@ -1,77 +1,83 @@
-//! Compile CUDA kernel to PTX when the `cuda` feature is enabled.
+//! Compile the independent VM and soft-logic graph CUDA kernels to PTX.
 
 use std::env;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
-fn main() {
-    println!("cargo:rerun-if-changed=kernels/eval_agents.cu");
-    println!("cargo:rerun-if-changed=build.rs");
-
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let cuda = env::var("CARGO_FEATURE_CUDA").is_ok();
-    if !cuda {
-        return;
-    }
-
-    let ptx_path = out_dir.join("eval_agents.ptx");
-    let cu = PathBuf::from("kernels/eval_agents.cu");
-
+fn compile_ptx(source: &Path, ptx: &Path) -> Result<(), String> {
     let nvcc = env::var("NVCC").unwrap_or_else(|_| "nvcc".into());
-
-    // Prefer sm_120 (RTX 50-series); fall back to portable PTX for compute_90.
+    // Prefer sm_120 (RTX 50-series); retain the existing portable fallbacks.
     let arch_flags: &[&[&str]] = &[
         &["-arch=sm_120"],
         &["-arch=sm_90"],
         &["-arch=compute_90", "-code=compute_90"],
         &["-gencode", "arch=compute_80,code=compute_80"],
     ];
-
-    let mut last_err = String::new();
-    let mut ok = false;
+    let mut last_error = String::new();
     for arch in arch_flags {
-        let mut cmd = Command::new(&nvcc);
-        cmd.arg("-ptx")
+        let output = Command::new(&nvcc)
+            .arg("-ptx")
             .arg("-O3")
             .arg("-std=c++17")
-            .arg("--fmad=false") // closer parity with Rust f32
+            .arg("--fmad=false") // Match the CPU reference's unfused f32 arithmetic.
             .args(*arch)
-            .arg(&cu)
+            .arg(source)
             .arg("-o")
-            .arg(&ptx_path);
-        match cmd.output() {
-            Ok(out) if out.status.success() => {
-                println!("cargo:rustc-env=BITLEARN_PTX={}", ptx_path.display());
-                println!("cargo:warning=bitlearn: compiled CUDA PTX with {:?}", arch);
-                ok = true;
-                break;
+            .arg(ptx)
+            .output();
+        match output {
+            Ok(output) if output.status.success() => {
+                println!(
+                    "cargo:warning=bitlearn: compiled {} with {:?}",
+                    source.display(),
+                    arch
+                );
+                return Ok(());
             }
-            Ok(out) => {
-                last_err = format!(
-                    "nvcc {:?} failed:\n{}\n{}",
+            Ok(output) => {
+                last_error = format!(
+                    "nvcc {} {:?} failed:\n{}\n{}",
+                    source.display(),
                     arch,
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
                 );
             }
-            Err(e) => {
-                last_err = format!("failed to spawn nvcc ({nvcc}): {e}");
-                break;
-            }
+            Err(error) => return Err(format!("failed to spawn nvcc ({nvcc}): {error}")),
         }
     }
+    Err(last_error)
+}
 
-    if !ok {
-        // Soft-fail: still build crate; runtime will report CUDA unavailable.
-        println!("cargo:warning=bitlearn: CUDA PTX compile failed — GPU eval disabled: {last_err}");
-        // include_str! requires a file to exist
-        let _ = std::fs::write(
-            &ptx_path,
-            format!(
-                "// bitlearn PTX compile failed — GPU eval unavailable\n// {last_err}\n.version 8.0\n.target sm_80\n.address_size 64\n"
-            ),
-        );
-        let _ = std::fs::write(out_dir.join("eval_agents.ptx.missing"), &last_err);
+fn main() {
+    println!("cargo:rerun-if-changed=kernels/eval_agents.cu");
+    println!("cargo:rerun-if-changed=kernels/eval_graph.cu");
+    println!("cargo:rerun-if-changed=kernels/collective.cu");
+    println!("cargo:rerun-if-changed=kernels/graph_common.cuh");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=NVCC");
+    if env::var("CARGO_FEATURE_CUDA").is_err() {
+        return;
     }
-    println!("cargo:rustc-env=BITLEARN_PTX={}", ptx_path.display());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    for (name, variable) in [
+        ("eval_agents", "BITLEARN_PTX"),
+        ("eval_graph", "BITLEARN_GRAPH_PTX"),
+        ("collective", "BITLEARN_COLLECTIVE_PTX"),
+    ] {
+        let source = PathBuf::from(format!("kernels/{name}.cu"));
+        let ptx = out_dir.join(format!("{name}.ptx"));
+        let error = compile_ptx(&source, &ptx).err().unwrap_or_default();
+        if !error.is_empty() {
+            // Keep CPU-reference builds possible, but make device use fail
+            // closed. Empty PTX cannot be confused with a working kernel; the
+            // graph runtime reports the exact stored compiler error first.
+            println!("cargo:warning=bitlearn: {name} CUDA PTX compilation failed: {error}");
+            std::fs::write(&ptx, "").expect("write unavailable PTX marker");
+        }
+        std::fs::write(out_dir.join(format!("{name}.error")), &error)
+            .expect("write CUDA compilation status");
+        println!("cargo:rustc-env={variable}={}", ptx.display());
+    }
 }

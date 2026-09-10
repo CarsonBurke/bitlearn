@@ -19,6 +19,53 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Evolve a fixed-slot population by its collective predictive contribution (CUDA only).
+    Collective(bitlearn::emergence::collective::RunArgs),
+    /// Resume a collective population, optionally extending its generation target.
+    CollectiveResume {
+        #[arg(long)]
+        run_dir: PathBuf,
+        #[arg(long)]
+        additional_generations: Option<usize>,
+    },
+    /// Replay a frozen collective population; final test requires explicit opt-in.
+    CollectiveEval {
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        fresh_test: bool,
+    },
+    /// Run an unseeded, CUDA-only controlled emergence experiment.
+    Emerge(bitlearn::emergence::runner::RunArgs),
+    /// Resume the latest complete emergence population checkpoint.
+    EmergeResume {
+        #[arg(long)]
+        run_dir: PathBuf,
+    },
+    /// Continue an evolved population in a new environment, without seeding or resetting genomes.
+    EmergeStage {
+        #[arg(long)]
+        from_run: PathBuf,
+        #[arg(long)]
+        run_dir: PathBuf,
+        #[arg(long, value_enum)]
+        environment: bitlearn::emergence::environment::Environment,
+        /// Additional generations, preserving the original RNG generation namespace.
+        #[arg(long)]
+        generations: usize,
+    },
+    /// Evaluate a frozen emergence champion on a separately supplied test file.
+    EmergeEval {
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        test_data: PathBuf,
+        /// Attest that this source was not used to design or select the model.
+        #[arg(long)]
+        fresh_test: bool,
+    },
     /// Evolve a population of soft-bit programs.
     Evolve {
         #[arg(long, default_value = "../parameter-golf/data/tokenizer_corpus")]
@@ -154,6 +201,13 @@ enum Command {
         /// TensorBoard logdir (default runs/seed{N}/tb; checkpoints go to its parent).
         #[arg(long)]
         tb_logdir: Option<PathBuf>,
+        /// Full exact-recovery cadence in monotonic seconds. Production values
+        /// are 300–600; 0 disables run persistence for tests.
+        #[arg(long, default_value_t = 600)]
+        checkpoint_every_secs: u64,
+        /// Resume the newest valid A/B recovery slot in this run directory.
+        #[arg(long)]
+        resume: Option<PathBuf>,
         #[arg(long)]
         save_genome: Option<PathBuf>,
         #[arg(long, default_value = "auto")]
@@ -166,9 +220,9 @@ enum Command {
         /// never; also off when --val-every 0).
         #[arg(long, default_value_t = 200)]
         early_stop_patience: usize,
-        /// Minimum val-bpb improvement that resets patience. Sized against
-        /// window noise (~0.077 bpb sd), not machine epsilon.
-        #[arg(long, default_value_t = 0.05)]
+        /// Minimum deterministic held-out val-bpb improvement that resets
+        /// patience.
+        #[arg(long, default_value_t = 0.002)]
         early_stop_delta: f64,
     },
     /// Report corpus-only reference predictors.

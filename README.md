@@ -1,16 +1,287 @@
 # bitlearn
 
-bitlearn evolves soft-bit von Neumann programs that compress raw UTF-8 under a
-hard compute budget. The optimization target is held-out validation
-bits-per-byte (bpb); lower is better, and a fair coin scores exactly 8.0 bpb.
+bitlearn studies **evolutionary discovery of learning systems**: inherited
+computation that acquires useful predictive knowledge from experience, without
+a supplied learning algorithm. Raw UTF-8 compression provides an objective
+environment; the longer-term goal is to study useful discovered mechanisms and
+test whether their principles improve conventional learning systems.
 
-An organism is one writable array used as both code and data. There is no
-tokenizer, embedding layer, or neural network inside it—only a fixed instruction
-set, raw bit-stream ports, and evolutionary selection.
+Predictive bits-per-byte (bpb) is lower-is-better; a fair coin scores 8.0 bpb.
+A better fixed predictor is not by itself a discovered learner. The governing
+criteria are acquisition, generality and cumulative invention, documented in
+[PLAN.md](./PLAN.md#governing-research-objective). The aspirational target is
+1 bpb, not a result or an established consequence of scaling.
 
-The implementation follows the design lock in [PLAN.md](./PLAN.md). That file
-contains the experiment history and the rationale behind the current physics;
-this README is the practical guide.
+The native backend uses a writable code/data tape and a fixed instruction set.
+Discovery experiments may challenge that representation; alternative substrates
+must disclose their priors and cannot contain a supplied task-solving learner.
+Historical native results retain their original physics and accounting.
+
+## Collective predictive contribution
+
+`collective` keeps **bpb as the objective**, but scores the arithmetic probability
+mixture of a fixed-capacity population rather than ranking individual predictors.
+This is a separate CUDA-only graph experiment; native `evolve` and the earlier
+`emerge` controls keep their semantics.
+
+Before each bit is revealed, all residents predict from their own life-local state:
+
+```text
+P(y) = sum_i p_i(y) / K
+replacement gain = sum_bits log2(1 + (p_child(y) - p_victim(y)) / (K * P(y))) / bytes
+```
+
+A worse standalone predictor can deserve a slot if its probabilities improve the
+current mixture. Its advantage changes as similar predictors become abundant.
+No diversity reward, learned router, online mixture-weight optimizer or supplied
+learner is used. Equal-weight pooling and outer evolutionary selection are
+explicitly supplied mechanisms, not discoveries.
+
+The default is **64 resident slots**, **16,384 candidate births per generation**,
+and **2,048 candidates per GPU batch**. Parent and victim slots are independently
+uniform; parents are frozen for the generation. Existing random graph
+initialization and mutation are unchanged. Each victim retains four proposal
+shortlist entries. A distinct, nonoverlapping training window confirms births:
+victims are visited in randomized order, each shortlist is rescored against the
+updated mixture, and only a strictly positive best gain installs a child.
+Exact neutral replacements are not forced. No development data selects births.
+
+```bash
+cargo build --release
+mlq submit --name bitlearn-collective --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
+  target/release/bitlearn collective \
+  --train train.utf8 --development development.utf8 \
+  --run-dir runs/collective-example --time-limit-seconds 540
+```
+
+Both inputs must be distinct raw UTF-8 files; training needs two full lives.
+`--window-bytes` defaults to 8192. The run directory must be new. The internal
+time limit discards an incomplete generation and saves the last complete state.
+`--patience` optionally stops after that many development evaluations without
+strict champion improvement; it defaults to disabled. Development runs initially
+and every five completed generations, not automatically at a generation limit.
+
+`collective-resume --run-dir runs/collective-example` resumes the saved horizon;
+`--additional-generations N` extends that configured horizon by N. Checkpoints
+include the complete population, lineage, source identities and source/PTX
+provenance. Resume repairs partial journals and derived champion/TensorBoard
+exports. Preserve the run's executable: incompatible code/data replay is rejected.
+
+```bash
+mlq submit --name bitlearn-collective-replay --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
+  target/release/bitlearn collective-eval \
+  --checkpoint runs/collective-example/champion.json --data development.utf8
+```
+
+Frozen evaluation reports collective bpb, all standalone resident scores, and
+the exact gain from replacing each slot with the best standalone resident.
+A negative gain at a worse standalone resident is a **complementarity witness on
+that file**, not proof of learning or generalization. `--fresh-test` explicitly
+permits a separately supplied file and rejects train/development identities.
+
+Charts live under `run-dir/tb`: `collective/development_bpb` and
+`collective/champion_development_bpb` describe **whole populations**, unlike the
+historical `fitness/best_*` individual charts. Proposal and confirmation charts
+are rotating-window training measurements. `resources/*` exposes total resident
+nodes, inherited and writable bytes, and inference node updates per bit.
+
+The ensemble is not free: 64 initial 32-node graphs execute **2,048 node updates
+per bit**. Work/memory caps are per organism; inference cost is population-wide.
+Raw bpb excludes transmitting the inherited population. Report both costs in
+comparisons. Traces use 16 MiB for residents, up to 512 MiB for a default proposal
+batch, and up to 64 MiB for confirmation candidates at an 8 KiB life; device sums
+and staging are additional. Traces remain on CUDA; no CPU inference fallback.
+See [PLAN.md](./PLAN.md#collective-predictive-contribution) for the research contract.
+
+## Emergence-first controlled experiments
+
+`emerge` tests discovery without supplied prediction algorithms. It does **not**
+replace or retroactively reinterpret the native `evolve` experiments below.
+
+| Axis | Choices |
+|---|---|
+| Substrate | Unseeded shared-code/data VM; recurrent two-input soft-logic graph |
+| Protocol | `thin`: previous bit only (0.5 initially), one prediction per bit; `native`: existing VM ports |
+| Objective | `raw`: bpb under hard resource ceilings; `charged`: existing VM score control |
+| Ecology | `global` or five-site square-torus `local`; identical two-draw tournaments with replacement |
+
+The earlier comparison was **VM/graph × global/local**, all with `thin` and `raw`.
+Before interpreting it, use VM-only `native/charged`, `thin/charged`, and
+`thin/raw` contrasts to separate the changed interface and economy. Keep the
+seed, population, data, life length, mutation dose and caps fixed across arms.
+The corpus schedule and per-child birth streams are independent of selection
+and diagnostics. There are no elite clones, novelty rewards, fitted tables,
+prewired learners, crossover, replication chemistry or heavy-tailed birth doses.
+Locality slows mixing; it does not guarantee stable niches or escape from minima.
+
+The thin VM ignores width ports as I/O controls and overwrites only its one input
+cell. Other cells—including unused native sensor slots and `LEN`—retain writable
+state and inherited values. Birth resets only input and execution-control `IP`;
+mutation covers every other cell. Its initial tape is iid uniform `[0,1)`, except
+for execution entry routing. The graph has random wiring and output, four truth-table
+values and an initial state sampled from `0.5 + U[-0.01,0.01)`, and a random
+retention/update coefficient. Every node reads the previous synchronous state:
+
+```text
+F(u,v) = (1-u)(1-v)q00 + (1-u)vq01 + u(1-v)q10 + uvq11
+h_next = (1-lambda)h + lambda F(u,v)
+```
+
+Output is read after the synchronous commit and before the current target is
+revealed. State resets each life; learned state is not inherited. Stable node
+IDs make duplication neutral until recruited; deleted references read 0.5.
+This graph deliberately separates inherited wiring/parameters from writable
+state. It is **not** a claim that removing shared writable code is superior, or
+that its initialization is prior-free.
+
+Use explicit **raw UTF-8 files** for training and development, not the existing
+JSONL containers. Extract their text first; do not concatenate their splits.
+The training window starts at a uniformly drawn byte offset. Development scores
+the whole supplied file as fresh `--window-bytes` lives, including the short tail.
+Development selects saved champions, never parents; it is not an untouched test.
+
+```bash
+mlq submit --name bitlearn-emerge-vm-global --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
+  cargo run --release -- emerge \
+  --train /path/train.utf8 --development /path/development.utf8 \
+  --run-dir runs/emerge-vm-global --substrate vm --ecology global
+```
+
+Use a fresh run directory for each arm; change only `--substrate` and `--ecology`
+for the 2×2 comparison. Defaults: population 16384, 10000 generations, 8192-byte
+lives, 128 work units/bit, 65536 semantic memory bytes, initial VM 1024 cells or
+graph 32 nodes. Graph growth is also bounded by the per-bit node-update cap.
+`--patience 0` disables early stopping; when enabled, stopping is assessed only
+after a development pass.
+
+**Resource comparisons:** a VM opcode-cost unit is not a graph node update or a
+FLOP. VM semantic storage is `8 × cells` (germline+soma); graph storage is
+`24 + 58 × nodes` (tagged genotype+double-buffer state). These omit allocator,
+device-packing and diagnostic storage. Compare progress against both evaluated
+bytes and measured time. `evaluator_wall_seconds` includes packing, transfers,
+launch and completion; it is not a CUDA-event kernel timer.
+
+Development and final-test scoring batch independent lives on CUDA, sharing
+pristine genotypes while resetting writable state and input history for every
+life. Pooling retains ascending window order and weights the short tail by its
+actual bytes. The graph launches a block per life; the VM uses bounded
+genome-major life batches with one warp per block. Raw VM loss evaluation
+specializes the same interpreter without unused description/sketch tracing;
+charged/native analytics keep the full traced path.
+
+Per-generation `train_evaluator_seconds`, `development_evaluator_seconds`,
+`birth_seconds`, and `birth_diagnostic_seconds` separate the main costs. The
+production-shape benchmark uses the experiment's 16,384 organisms, 8,192-byte
+lives, seed and initial distributions, not a reduced training run:
+
+```bash
+mlq submit --name bitlearn-emergence-profile --max-parallel-runs 1 \
+  --time-limit 9m45s --cwd "$PWD" -- \
+  cargo run --release --example emergence_throughput -- \
+  --substrate graph --train /path/train.utf8 --development /path/development.utf8 \
+  --output runs/graph-throughput.json --batched
+```
+
+Omit `--batched` for the serial-development baseline. For VM profiling,
+`--substrate vm --batched --raw` measures both optimizations; omitting `--raw`
+retains traced training evaluation. The benchmark reports scores and the
+selected genotype index alongside timings so a speedup cannot hide changed
+predictions. Freeze before/after executables for real comparisons. Every
+profiling or evolution job must retain the current sub-ten-minute runtime cap;
+the experiment supervisor additionally culls stalled progress and plateaus.
+
+Each run writes a source-hashed `manifest.json`, `metrics.jsonl`,
+generation/site parent maps in `ancestry.jsonl`, a complete atomic `latest.json`,
+and immutable per-improvement champion snapshots plus `champion.json`. Checkpoints
+occur at the configured time cadence, on champion improvement, and at termination.
+Resume restores deterministic streams and truncates uncommitted log suffixes;
+a process lock prevents two writers. Timing counters exclude interrupted work.
+
+```bash
+mlq submit --name bitlearn-emerge-resume --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
+  cargo run --release -- emerge-resume --run-dir runs/emerge-vm-global
+```
+
+Diagnostics include founder persistence, observed parent entropy, same-window
+parent/child loss deltas and size changes, and champion loss under neutralized
+input. Entropy is not functional diversity; a history intervention is useful
+only if removing history worsens held-out prediction. These quantities and saved
+ancestry support investigation; they do not themselves prove useful novelty.
+
+### Environment-only curriculum
+
+The current discovery target is the **unseeded writable VM**, not a supplied
+recurrent network, optimizer, byte parser or learning rule. `--environment
+hidden-bias` samples a new unknown bit frequency per life; `hidden-markov` samples
+two unknown previous-bit transition probabilities. These are synthetic prediction
+environments, **not natural UTF-8 compression results**. Only observations enter
+the organism; latent probabilities and report-only oracles never do.
+
+Each original life is paired with its exact bitwise complement, with the VM reset
+before both. Thus even an autonomous clock cannot beat 8 bpb without using input.
+The shared fitted lag-one oracle is an optimistic fixed reactive reference, not
+proof of learning. `--environment-lives` is positive and even (default 2);
+validation uses four times that many lives on a separate fixed RNG stream.
+
+```bash
+mlq submit --name bitlearn-hidden-bias --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
+  cargo run --release -- emerge \
+  --train /path/train.utf8 --development /path/development.utf8 \
+  --run-dir runs/hidden-bias --environment hidden-bias \
+  --development-every 1 --diagnostics-every 0 --checkpoint-seconds 30 --patience 8
+```
+
+`champion.json` remains the **real-text development champion**.
+`environment-champion.json` independently records the synthetic champion and its
+real-text transfer score. Metrics keep the two losses separate; curriculum
+patience follows the fixed synthetic validation score. Executed-work census is
+omitted for pooled curriculum batches rather than fabricated; scored bytes and
+evaluator time remain recorded.
+
+Advance only after measured competence, not after an arbitrary number of stages:
+
+```bash
+mlq submit --name bitlearn-hidden-markov --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
+  cargo run --release -- emerge-stage --from-run runs/hidden-bias \
+  --run-dir runs/hidden-markov --environment hidden-markov --generations 10000
+```
+
+Stages preserve the **entire evolved population**, founder identities and RNG
+generation namespace, hash the source checkpoint, and use a fresh output
+directory and fresh score records. No champion cloning or hand-seeded program is
+inserted. A later `--environment text` stage selects on actual text again.
+Schema 2 marks the corrected thin boundary: old checkpoints require their
+original frozen executable, not silent replay under different physics.
+
+### Frozen final evaluation
+
+Final testing is a separate command on a frozen champion and a newly supplied,
+uninspected source. No test file is opened during evolution:
+
+```bash
+mlq submit --name bitlearn-emerge-test --max-parallel-runs 1 --cwd "$PWD" -- \
+  cargo run --release -- emerge-eval \
+  --checkpoint runs/emerge-vm-global/champion.json \
+  --test-data /path/untouched-test.utf8 --fresh-test
+```
+
+`--fresh-test` is an explicit provenance attestation. Exact source path/hash reuse
+is rejected, but the program cannot certify historical noninspection or detect
+semantic/document overlap. Deduplicate and freeze the dataset outside this loop.
+The test report hashes the exact checkpoint bytes evaluated and never changes
+selection state. Do not repeatedly use final-test results to redesign the model.
+
+Correctness checks, including the explicitly ignored real-device graph parity
+case, also go through the queue:
+
+```bash
+mlq submit --name bitlearn-emergence-tests --max-parallel-runs 1 --cwd "$PWD" -- \
+  cargo test --release -- --include-ignored
+```
+
+The tiny CLI fixtures check causality, parentage, persistence and split handling;
+they are not training experiments or evidence that this substrate learns better.
+No emergence/escape-from-minima claim follows from passing them.
 
 ## Model at a glance
 
@@ -134,7 +405,7 @@ cargo run --release -- evolve \
   --birth-threads 16 \
   --seed 1 \
   --tb-logdir runs/smoke/tb \
-  --save-genome runs/smoke/best_genome.json
+  --checkpoint-every-secs 600
 ```
 
 ### Queue a full evolution
@@ -150,7 +421,7 @@ mlq submit --name "bitlearn-$RUN" --max-parallel-runs 1 --cwd "$PWD" -- \
   --hard-ops-budget 8388608 --select-frac 0.25 \
   --select-rank-temp 0.1 --elite 0 \
   --tb-logdir "runs/$RUN/tb" \
-  --save-genome "runs/$RUN/best_genome.json"
+  --checkpoint-every-secs 600
 ```
 
 ```bash
@@ -160,8 +431,22 @@ mlq logs JOB_ID --follow
 mlq cancel JOB_ID
 ```
 
-There is no population checkpoint/resume path. The validation champion is saved,
-but a failed run cannot continue from its complete population.
+Exact recovery is committed at safe post-birth boundaries no more often than
+every 600 monotonic seconds, plus final/early-stop. `recovery-A.bin` and
+`recovery-B.bin` retain the newest two atomic snapshots; resume falls back to
+the older slot if the newest is corrupt:
+
+```bash
+# Repeat the original evolutionary options exactly, then add:
+target/release/bitlearn evolve ... --gens 10000 \
+  --tb-logdir "runs/$RUN/tb" --checkpoint-every-secs 600 \
+  --resume "runs/$RUN"
+```
+
+`best_genome.json` remains an immediate held-out-selection artifact and is not
+throttled. `chem_history.jsonl` and `val_history.jsonl` are telemetry; their
+`*_latest.json` views refresh only with recovery. `--save-genome` is only for a
+distinct final export path, not the canonical champion path.
 
 ### Inspect a genome
 
@@ -197,12 +482,15 @@ score       = bpb
             + description_bits / scored_bytes
 ```
 
-Description bits use a universal default-relative prefix. A cell read before it
-is written pays one bit to distinguish the substrate's exact blank `0.5` from a
-nonblank inherited value; nonblank values additionally pay for the joint
-partition of every decoder role in which they are used. Write-first state
-remains free. This distinguishes
-stored fitted parameters from known blank memory filled during the life.
+Description bits use a universal default-relative code. Every cell read before
+it is written contributes one symbol to a blank/nonblank flag sequence, which is
+coded by the parameter-free Krichevsky-Trofimov estimator rather than at a flat
+bit each; nonblank values additionally pay for the joint partition of every
+decoder role in which they are used. Write-first state remains free. This
+distinguishes stored fitted parameters from known blank memory filled during the
+life — and it does so without taxing an organism 0.22 bpb merely for sweeping a
+table that is still entirely at the substrate default. A balanced tape pays the
+flat rate plus KT's universal redundancy, so the code is never a discount.
 
 Key defaults:
 
@@ -347,16 +635,23 @@ blank 8.0000
   → byte order-1 3.9789
 ```
 
-A hand-built chain-rule unigram tape proves that the large categorical rung is
-expressible and economically competitive under the current objective. Evolution
-has repeatedly settled near the byte-position marginal instead. The plateau is
-a joint variation-and-pricing failure: intermediate scaffolds pay a fixed
-one-bit-emission toll, and the first four prefix-tree levels provide almost no
-fitness gradient. A larger window alone does not remove either barrier. Current
-directions include seeded chain scaffolds, reconsidering the one-bit compute
-rent, and selection that can retain charged-worse stepping stones. See the
-“chain-rule tape” and “prefix-tree depth ladder” sections of
-[PLAN.md](./PLAN.md) for the evidence.
+A hand-built chain-rule unigram tape proved that the large categorical rung is
+expressible and economically competitive under the current objective, while
+evolution repeatedly settled near the byte-position marginal (5.9765 val bpb).
+The plateau was a joint variation-and-pricing failure: intermediate scaffolds
+pay a fixed one-bit-emission toll, and the first four prefix-tree levels provide
+almost no fitness gradient — a larger window alone removes neither barrier.
+
+**Seeded scaffolds broke it.** Generation zero now includes a corpus-blind
+online byte-order-1 learner (`genome::cross_byte`) whose 8,160-cell table starts
+entirely blank and is filled inside each window, which reads **4.2959 val bpb**
+over the full 488-window validation split. The best *evolved* tape on top of
+those seeds reads 4.8021 from 1024 cells. Pricing had to be fixed for either to
+survive selection: the retired flat blank/nonblank flag charged such a learner
+0.22 bpb simply for touching still-blank cells, which cost it 2% of its
+per-window duels against dense tapes; under the KT flag code it wins 100% of
+them. See the “chain-rule tape”, “prefix-tree depth ladder”, and “blank/nonblank
+flag sequence” sections of [PLAN.md](./PLAN.md) for the evidence.
 
 CUDA evaluation injects the 168-bit sensor patch with one coalesced eager pass
 per prediction step. A virtual per-cell overlay was measured and removed: its

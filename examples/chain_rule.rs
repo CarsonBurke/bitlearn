@@ -41,7 +41,7 @@
 //!
 //! The optional second argument saves the chain tape itself, so the landscape
 //! probes (`jump_probe`, `hill_probe`) can start from it.
-use bitlearn::chem::{eval_genome_traced, CellRole};
+use bitlearn::chem::{eval_genome_traced, kt_flag_bits, CellRole};
 use bitlearn::config::{Config, Device};
 use bitlearn::data::BitSlice;
 use bitlearn::eval::evaluate_pop;
@@ -88,14 +88,31 @@ fn strict_description_bits(
     let (ev, trace) = eval_genome_traced(g, w, cfg.ops_per_step, cfg.eps, cfg.hard_ops_budget);
     let charged = trace.description_bits(ev.n_steps);
     let payload = CellRole::Value.bits(g.len(), ev.n_steps);
-    let unvisited = (table..table + CHAIN_NODES).filter(|&i| !trace.read_first[i]);
-    let visited = (table..table + CHAIN_NODES)
-        .filter(|&i| trace.read_first[i])
-        .count();
-    let strict = charged
-        + unvisited
-            .map(|i| 1.0 + if g[i] == 0.5 { 0.0 } else { payload })
-            .sum::<f64>();
+
+    // The shipping charge splits into a KT-coded flag sequence over the cells
+    // this window read plus a payload per nonblank one. Charging the unvisited
+    // nodes too means *extending that flag sequence*, not appending flat bits:
+    // the flag code is not additive per cell, so the strict total has to be
+    // recomputed from the extended counts.
+    let (mut n_flags, mut n_nonblank) = (0usize, 0usize);
+    for i in 0..g.len() {
+        if trace.read_first[i] {
+            n_flags += 1;
+            n_nonblank += usize::from(!trace.birth_blank[i]);
+        }
+    }
+    let (mut extra_flags, mut extra_nonblank) = (0usize, 0usize);
+    for i in table..table + CHAIN_NODES {
+        if trace.read_first[i] {
+            continue;
+        }
+        extra_flags += 1;
+        extra_nonblank += usize::from(g[i] != 0.5);
+    }
+    let visited = CHAIN_NODES - extra_flags;
+    let strict = charged - kt_flag_bits(n_flags, n_nonblank)
+        + kt_flag_bits(n_flags + extra_flags, n_nonblank + extra_nonblank)
+        + extra_nonblank as f64 * payload;
     (strict, visited)
 }
 

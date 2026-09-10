@@ -14,6 +14,29 @@ use super::Command;
 
 pub(super) fn run(command: Command) -> Result<()> {
     match command {
+        Command::Collective(args) => bitlearn::emergence::collective::run(args)?,
+        Command::CollectiveResume {
+            run_dir,
+            additional_generations,
+        } => bitlearn::emergence::collective::resume(&run_dir, additional_generations)?,
+        Command::CollectiveEval {
+            checkpoint,
+            data,
+            fresh_test,
+        } => bitlearn::emergence::collective::evaluate(&checkpoint, &data, fresh_test)?,
+        Command::Emerge(args) => bitlearn::emergence::runner::run(args)?,
+        Command::EmergeResume { run_dir } => bitlearn::emergence::runner::resume(&run_dir)?,
+        Command::EmergeStage {
+            from_run,
+            run_dir,
+            environment,
+            generations,
+        } => bitlearn::emergence::runner::stage(&from_run, &run_dir, environment, generations)?,
+        Command::EmergeEval {
+            checkpoint,
+            test_data,
+            fresh_test,
+        } => bitlearn::emergence::runner::evaluate_test(&checkpoint, &test_data, fresh_test)?,
         Command::Evolve {
             data,
             n_init,
@@ -49,6 +72,8 @@ pub(super) fn run(command: Command) -> Result<()> {
             crossover_p,
             metrics_jsonl,
             tb_logdir,
+            checkpoint_every_secs,
+            resume,
             save_genome,
             device,
             cpu_threads,
@@ -65,6 +90,7 @@ pub(super) fn run(command: Command) -> Result<()> {
             let selection = Selection::parse(&selection).map_err(|e| anyhow::anyhow!(e))?;
             let cfg = Config {
                 n_init,
+                thin_io: false,
                 n_min,
                 n_max,
                 pop,
@@ -98,6 +124,8 @@ pub(super) fn run(command: Command) -> Result<()> {
                 crossover_p,
                 metrics_jsonl,
                 tb_logdir,
+                checkpoint_every_secs,
+                resume,
                 device,
                 birth_threads,
                 early_stop_patience,
@@ -144,9 +172,11 @@ pub(super) fn run(command: Command) -> Result<()> {
                 );
             }
             if let Some(path) = save_genome {
-                let f = std::fs::File::create(&path)?;
-                serde_json::to_writer_pretty(f, &result.best_genome)?;
-                eprintln!("saved genome → {}", path.display());
+                let canonical = result.best_genome_path.as_ref();
+                if canonical.is_none_or(|canonical| canonical != &path) {
+                    bitlearn::checkpoint::atomic_json(&path, &result.best_genome)?;
+                    eprintln!("saved genome → {}", path.display());
+                }
             }
             println!(
                 "final train_score_record_bpb={:.8} train_score_record={:.8} best_val_bpb={:.8} unigram_val_bpb={:.8} champion_genome_len={}",

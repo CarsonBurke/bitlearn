@@ -89,7 +89,9 @@ enum {
 // Mirrors Machine::note_read: the role is recorded on every read — a later
 // read in a costlier role must still upgrade the charge — but only a read
 // before any write makes the cell a parameter.
+template<bool Measure>
 __device__ __forceinline__ void note_read(uint8_t* M, int agent, int pop, int i, int role);
+template<bool Measure>
 __device__ __forceinline__ void note_write(uint8_t* M, int agent, int pop, int i);
 
 __device__ __forceinline__ float clamp01f(float x) {
@@ -269,8 +271,15 @@ __device__ __forceinline__ uint32_t ops_granted(int share, int n_steps, int hard
 __device__ __forceinline__ void inject_sensor_bits(
     float* C, int agent, int pop,
     const uint8_t* bits, int n_bits, int pos, int s_bits,
-    int ablate_cross_byte_history
+    int ablate_cross_byte_history, bool thin_io
 ) {
+    if (thin_io) {
+        float value = 0.5f;
+        if (!ablate_cross_byte_history && pos > 0 && pos - 1 < n_bits)
+            value = bits[pos - 1] != 0 ? 1.0f : 0.0f;
+        CAT(C, SENSOR_BASE, agent, pop) = value;
+        return;
+    }
     int phase = pos & 7;
     int preserve = phase > 0 ? phase : 1;
     for (int slot = 0; slot < SENSOR_CELLS; ++slot) {
@@ -278,7 +287,8 @@ __device__ __forceinline__ void inject_sensor_bits(
         if (slot < s_bits) {
             int stream_i = pos - s_bits + slot;
             bool present = stream_i >= 0 && stream_i < n_bits;
-            bool preserved = !ablate_cross_byte_history || stream_i >= pos - preserve;
+            bool preserved = !ablate_cross_byte_history
+                || stream_i >= pos - preserve;
             if (present && preserved)
                 value = bits[stream_i] != 0 ? 1.0f : 0.0f;
         }
@@ -294,14 +304,18 @@ __device__ __forceinline__ int tile_index(int base, int i, int j, int n) {
     return r;
 }
 
+template<bool Measure>
 __device__ __forceinline__ void note_read(uint8_t* M, int agent, int pop, int i, int role) {
+    if constexpr (!Measure) return;
     uint8_t m = CAT(M, i, agent, pop);
     m |= (uint8_t)role;
     if (!(m & META_WRITTEN)) m |= META_READ_FIRST;
     CAT(M, i, agent, pop) = m;
 }
 
+template<bool Measure>
 __device__ __forceinline__ void note_write(uint8_t* M, int agent, int pop, int i) {
+    if constexpr (!Measure) return;
     CAT(M, i, agent, pop) |= (uint8_t)META_WRITTEN;
 }
 
@@ -345,6 +359,7 @@ __device__ int exec_block_mac(float* C, int agent, int pop, int n,
 // advanced, nothing written); one affordable at a full offer but not out of
 // the remainder stops the loop with the IP unchanged for a retry next step.
 // Must match Machine::run_ops in src/chem/machine.rs exactly.
+template<bool Measure>
 __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
                        int* ops_left) {
     if (n < 4 || ops <= 0 || *ops_left <= 0) return 0;
@@ -381,9 +396,9 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
             // The word was decoded to price it, and the stall it causes is
             // behaviour a receiver has to reproduce: opcode and addresses are
             // parameters. The value operands were never read. (machine.rs)
-            note_read(M, agent, pop, ip % n, ROLE_OPCODE);
+            note_read<Measure>(M, agent, pop, ip % n, ROLE_OPCODE);
             for (int k = 1; k < 4; ++k)
-                note_read(M, agent, pop, (ip + k) % n, ROLE_ADDRESS);
+                note_read<Measure>(M, agent, pop, (ip + k) % n, ROLE_ADDRESS);
             hard_ip = (ip + 4) % n;
             CAT(C, IP_IDX, agent, pop) = encode_ip(hard_ip);
             spent += 1;
@@ -411,43 +426,43 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
         // The instruction word is read the moment it executes: opcode plus
         // three operand cells, whether or not they resolve. Charged after the
         // affordability break, so a word that never runs is not a parameter.
-        note_read(M, agent, pop, ip % n, ROLE_OPCODE);
+        note_read<Measure>(M, agent, pop, ip % n, ROLE_OPCODE);
         for (int k = 1; k < 4; ++k)
-            note_read(M, agent, pop, (ip + k) % n, ROLE_ADDRESS);
+            note_read<Measure>(M, agent, pop, (ip + k) % n, ROLE_ADDRESS);
         // Charge the operands the opcode actually *consumes* — JMP/HALT use
         // `a` as a branch target and never look at the value there, and NOP
         // uses neither. Mirrors the match in Machine::run_ops.
         switch (opcode) {
             case OP_COPY:
-                if (a >= 0) note_read(M, agent, pop, a, ROLE_VALUE);
+                if (a >= 0) note_read<Measure>(M, agent, pop, a, ROLE_VALUE);
                 break;
             case OP_NAND: case OP_AVG: case OP_MUL: case OP_SATADD: case OP_LUT:
-                if (a >= 0) note_read(M, agent, pop, a, ROLE_VALUE);
-                if (b >= 0) note_read(M, agent, pop, b, ROLE_VALUE);
+                if (a >= 0) note_read<Measure>(M, agent, pop, a, ROLE_VALUE);
+                if (b >= 0) note_read<Measure>(M, agent, pop, b, ROLE_VALUE);
                 break;
             // These blend into dest, so it is a read as well.
             case OP_LERP: case OP_NLERP:
-                if (a >= 0) note_read(M, agent, pop, a, ROLE_VALUE);
-                if (b >= 0) note_read(M, agent, pop, b, ROLE_VALUE);
-                if (d >= 0) note_read(M, agent, pop, d, ROLE_VALUE);
+                if (a >= 0) note_read<Measure>(M, agent, pop, a, ROLE_VALUE);
+                if (b >= 0) note_read<Measure>(M, agent, pop, b, ROLE_VALUE);
+                if (d >= 0) note_read<Measure>(M, agent, pop, d, ROLE_VALUE);
                 break;
             case OP_INDEXED_LOAD:
-                if (b >= 0) note_read(M, agent, pop, b, ROLE_INDEX);
+                if (b >= 0) note_read<Measure>(M, agent, pop, b, ROLE_INDEX);
                 if (indexed_target >= 0)
-                    note_read(M, agent, pop, indexed_target, ROLE_VALUE);
+                    note_read<Measure>(M, agent, pop, indexed_target, ROLE_VALUE);
                 break;
             case OP_INDEXED_STORE:
-                if (a >= 0) note_read(M, agent, pop, a, ROLE_VALUE);
-                if (b >= 0) note_read(M, agent, pop, b, ROLE_INDEX);
+                if (a >= 0) note_read<Measure>(M, agent, pop, a, ROLE_VALUE);
+                if (b >= 0) note_read<Measure>(M, agent, pop, b, ROLE_INDEX);
                 break;
             case OP_BLOCK_MAC:
                 // Whole tiles, through tile_index exactly as read_tile wraps.
                 if (mac_ok) {
                     for (int ti = 0; ti < K_TILE; ++ti)
                         for (int tj = 0; tj < K_TILE; ++tj) {
-                            note_read(M, agent, pop, tile_index(a, ti, tj, n), ROLE_VALUE);
-                            note_read(M, agent, pop, tile_index(b, ti, tj, n), ROLE_VALUE);
-                            note_read(M, agent, pop, tile_index(d, ti, tj, n), ROLE_VALUE);
+                            note_read<Measure>(M, agent, pop, tile_index(a, ti, tj, n), ROLE_VALUE);
+                            note_read<Measure>(M, agent, pop, tile_index(b, ti, tj, n), ROLE_VALUE);
+                            note_read<Measure>(M, agent, pop, tile_index(d, ti, tj, n), ROLE_VALUE);
                         }
                 }
                 break;
@@ -473,7 +488,7 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
         // A dangling destination drops the write; the instruction still runs
         // and is still charged. See NULL_READ in chem/isa.rs for why this is
         // not a skip.
-        #define STORE(v) do { if (d >= 0) { CAT(C, d, agent, pop) = (v); note_write(M, agent, pop, d); wrote_ip = (d == IP_IDX); } } while (0)
+        #define STORE(v) do { if (d >= 0) { CAT(C, d, agent, pop) = (v); note_write<Measure>(M, agent, pop, d); wrote_ip = (d == IP_IDX); } } while (0)
         switch (opcode) {
             case OP_NOP: break;
             case OP_COPY:
@@ -516,7 +531,7 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
             case OP_INDEXED_STORE:
                 if (indexed_target >= 0) {
                     CAT(C, indexed_target, agent, pop) = ca;
-                    note_write(M, agent, pop, indexed_target);
+                    note_write<Measure>(M, agent, pop, indexed_target);
                     wrote_ip = indexed_target == IP_IDX;
                 }
                 break;
@@ -525,7 +540,7 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
                     wrote_ip = exec_block_mac(C, agent, pop, n, d, a, b);
                     for (int ti = 0; ti < K_TILE; ++ti)
                         for (int tj = 0; tj < K_TILE; ++tj)
-                            note_write(M, agent, pop, tile_index(d, ti, tj, n));
+                            note_write<Measure>(M, agent, pop, tile_index(d, ti, tj, n));
                 }
                 break;
             default:
@@ -550,12 +565,11 @@ __device__ int run_ops(float* C, uint8_t* M, int agent, int pop, int n, int ops,
     return spent;
 }
 
-/// genomes / c_workspace: cell-major [n_max * pop]
-/// lengths: [pop]
-/// result_out: seven cell-major f64 planes (bpb, ops, granted, scored bits,
-/// description bits, steps, motor sketch)
-extern "C" __global__
-void eval_agents(
+// Shared life body: ordinary evaluation and independent-window evaluation use
+// identical interpreter, sensor, trace, and ascending-position arithmetic.
+template<bool Measure>
+__device__ __forceinline__
+void eval_life(
     const float* __restrict__ genomes,
     const uint32_t* __restrict__ lengths,
     float* __restrict__ c_workspace,
@@ -569,14 +583,16 @@ void eval_agents(
     int n_bits,
     int B,
     int hard_budget,
-    int ablate_cross_byte_history,
+    int history_mode,
     int causal_mode,
-    double eps
+    double eps,
+    int agent,
+    int genome_agent,
+    int genome_pop
 ) {
-    int agent = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (agent >= pop) return;
-
-    int L = (int)lengths[agent];
+    int L = (int)lengths[genome_agent];
+    const bool thin_io = (history_mode & 2) != 0;
+    const int ablate_cross_byte_history = history_mode & 1;
     if (L < BULK_START) L = BULK_START;
     if (L > n_max) L = n_max;
 
@@ -591,12 +607,13 @@ void eval_agents(
     // Copy only true length — pad cells are never read (ops use n=L).
     // The trace meta persists across launches, so it is re-zeroed per life.
     for (int i = 0; i < L; ++i) {
-        CAT(c_workspace, i, agent, pop) = CAT(genomes, i, agent, pop);
-        // The eager harness overwrites every sensor slot before the first
-        // possible program read. Mark that once per life; the written bit is
-        // persistent trace state; eager injection supplies sensor values.
-        CAT(meta, i, agent, pop) =
-            (i >= SENSOR_BASE && i < SENSOR_BASE + SENSOR_CELLS)
+        CAT(c_workspace, i, agent, pop) = CAT(genomes, i, genome_agent, genome_pop);
+        // Only harness-owned input cells are overwritten before any program
+        // read. Other cells, including the unused native sensor slots in thin
+        // mode, carry inherited data and must be charged when read.
+        if constexpr (Measure) CAT(meta, i, agent, pop) =
+            (thin_io ? i == SENSOR_BASE
+                     : (i >= SENSOR_BASE && i < SENSOR_BASE + SENSOR_CELLS))
                 ? (uint8_t)META_WRITTEN
                 : (uint8_t)0;
     }
@@ -614,18 +631,22 @@ void eval_agents(
     while (pos < n_bits) {
         // The harness decodes these before the program runs, so an organism
         // that never writes them must ship them. Mirrors note_harness_reads.
-        note_read(meta, agent, pop, IP_IDX, ROLE_IP);
-        note_read(meta, agent, pop, K_IN_IDX, ROLE_PORT_WIDTH);
-        note_read(meta, agent, pop, K_OUT_IDX, ROLE_PORT_WIDTH);
-        int s_bits = decode_width(CAT(c_workspace, K_IN_IDX, agent, pop), SENSOR_BITS_MAX);
-        int m_bits = decode_width(CAT(c_workspace, K_OUT_IDX, agent, pop), MOTOR_BITS_MAX);
+        note_read<Measure>(meta, agent, pop, IP_IDX, ROLE_IP);
+        int s_bits = 1;
+        int m_bits = 1;
+        if (!thin_io) {
+            note_read<Measure>(meta, agent, pop, K_IN_IDX, ROLE_PORT_WIDTH);
+            note_read<Measure>(meta, agent, pop, K_OUT_IDX, ROLE_PORT_WIDTH);
+            s_bits = decode_width(CAT(c_workspace, K_IN_IDX, agent, pop), SENSOR_BITS_MAX);
+            m_bits = decode_width(CAT(c_workspace, K_OUT_IDX, agent, pop), MOTOR_BITS_MAX);
+        }
         int remaining = n_bits - pos;
 
         inject_sensor_bits(
             c_workspace, agent, pop, bits, n_bits, pos, s_bits,
-            ablate_cross_byte_history);
+            ablate_cross_byte_history, thin_io);
         int this_step = share < ops_left ? share : ops_left;
-        ops_done += run_ops(c_workspace, meta, agent, pop, L, this_step, &ops_left);
+        ops_done += run_ops<Measure>(c_workspace, meta, agent, pop, L, this_step, &ops_left);
 
         int take = m_bits < remaining ? m_bits : remaining;
         if (take <= 0) break;
@@ -640,7 +661,8 @@ void eval_agents(
             // intrinsics because nvcc contracts `a += b * c` into an FMA by
             // default, which rounds once where the Rust side rounds twice —
             // the parity tests assert this sum **bit-exact**, not merely close.
-            sketch = __dadd_rn(sketch, __dmul_rn(sketch_weight((uint32_t)(pos + j)), p));
+            if constexpr (Measure)
+                sketch = __dadd_rn(sketch, __dmul_rn(sketch_weight((uint32_t)(pos + j)), p));
             size_t causal_i = (size_t)(pos + j) * (size_t)pop + (size_t)agent;
             if (causal_mode == 1) {
                 causal_ref[causal_i] = p;
@@ -652,30 +674,36 @@ void eval_agents(
         // `take`, not `m_bits`: motor cells past a truncated final emission
         // are never read by the likelihood. Mirrors note_motor_emission.
         for (int j = 0; j < take; ++j)
-            note_read(meta, agent, pop, MOTOR_BASE + j, ROLE_VALUE);
+            note_read<Measure>(meta, agent, pop, MOTOR_BASE + j, ROLE_VALUE);
         n_steps += 1;
         pos += take;
     }
 
     // Model half of the two-part code: every cell read before it was written
-    // pays a one-bit blank/nonblank flag. Exact inherited 0.5 needs no payload;
-    // a nonblank cell additionally pays for the joint partition of every role
-    // it was read in: log2(sum(2^role_rate)). Must match CellTrace exactly.
-    // NUM_OPCODES and ADDR_UNITS are powers of two, so those log2s are exact
-    // and cannot split parity; the rest agree to libm rounding, which the
+    // contributes one symbol to a blank/nonblank flag sequence, coded by the
+    // Krichevsky-Trofimov estimator below. Exact inherited 0.5 needs no
+    // payload; a nonblank cell additionally pays for the joint partition of
+    // every role it was read in: log2(sum(2^role_rate)). Must match CellTrace
+    // exactly. NUM_OPCODES and ADDR_UNITS are powers of two, so those log2s are
+    // exact and cannot split parity; the rest agree to libm rounding, which the
     // parity tests bound.
+    double desc = 0.0;
+    if constexpr (Measure) {
     double r_opcode = log2((double)NUM_OPCODES);
     double r_address = log2((double)ADDR_UNITS);
     double r_ip = log2((double)(L < 2 ? 2 : L));
     double r_port = log2((double)MOTOR_BITS_MAX);
     double r_value = 0.5 * log2((double)(n_steps < 2 ? 2 : n_steps));
     double r_index = log2((double)ABSOLUTE_N_MAX);
-    double desc = 0.0;
+    double payload = 0.0;
+    int n_flags = 0;
+    int n_nonblank = 0;
     for (int i = 0; i < L; ++i) {
         uint8_t m = CAT(meta, i, agent, pop);
         if (!(m & META_READ_FIRST)) continue;
-        desc += 1.0;
-        if (CAT(genomes, i, agent, pop) == 0.5f) continue;
+        n_flags += 1;
+        if (CAT(genomes, i, genome_agent, genome_pop) == 0.5f) continue;
+        n_nonblank += 1;
         double intervals = 0.0;
         if (m & ROLE_OPCODE)     intervals += exp2(r_opcode);
         if (m & ROLE_ADDRESS)    intervals += exp2(r_address);
@@ -683,7 +711,21 @@ void eval_agents(
         if (m & ROLE_PORT_WIDTH) intervals += exp2(r_port);
         if (m & ROLE_VALUE)      intervals += exp2(r_value);
         if (m & ROLE_INDEX)      intervals += exp2(r_index);
-        desc += log2(fmax(intervals, 1.0));
+        payload += log2(fmax(intervals, 1.0));
+    }
+    // KT flag sequence. Exchangeable, so the ones are summed before the zeros
+    // on both backends: same math, same evaluation order, and every term is
+    // non-negative so the sum cannot cancel. See `chem::kt_flag_bits`.
+    double kt = 0.0;
+    for (int i = 0; i < n_nonblank; ++i) {
+        double x = (double)i;
+        kt -= log2((x + 0.5) / (x + 1.0));
+    }
+    for (int j = 0; j < n_flags - n_nonblank; ++j) {
+        double x = (double)j;
+        kt -= log2((x + 0.5) / ((double)n_nonblank + x + 1.0));
+    }
+    desc = kt + payload;
     }
     // Every stream bit is charged exactly once, so the denominator is exact.
     int n_scored_bytes = n_scored_bits / 8;
@@ -702,4 +744,87 @@ void eval_agents(
             ? causal_l1 / (double)n_scored_bits
             : 0.0;
     }
+}
+
+/// Ordinary population evaluation retains its public kernel ABI.
+extern "C" __global__
+void eval_agents(
+    const float* __restrict__ genomes,
+    const uint32_t* __restrict__ lengths,
+    float* __restrict__ c_workspace,
+    uint8_t* __restrict__ meta,
+    const uint8_t* __restrict__ bits,
+    double* __restrict__ result_out,
+    double* __restrict__ causal_ref,
+    double* __restrict__ causal_l1_out,
+    int pop, int n_max, int n_bits, int B, int hard_budget,
+    int history_mode, int causal_mode, double eps
+) {
+    int agent = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (agent >= pop) return;
+    eval_life<true>(genomes, lengths, c_workspace, meta, bits, result_out,
+        causal_ref, causal_l1_out, pop, n_max, n_bits, B, hard_budget,
+        history_mode, causal_mode, eps, agent, agent, pop);
+}
+
+// Raw-loss consumers receive only bpb/work, never pretend these are traced scores.
+extern "C" __global__
+void eval_agents_raw(
+    const float* __restrict__ genomes,
+    const uint32_t* __restrict__ lengths,
+    float* __restrict__ c_workspace,
+    uint8_t* __restrict__ meta,
+    const uint8_t* __restrict__ bits,
+    double* __restrict__ result_out,
+    double* __restrict__ causal_ref,
+    double* __restrict__ causal_l1_out,
+    int pop, int n_max, int n_bits, int B, int hard_budget,
+    int history_mode, int causal_mode, double eps
+) {
+    int agent = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (agent >= pop) return;
+    eval_life<false>(genomes, lengths, c_workspace, meta, bits, result_out,
+        nullptr, nullptr, pop, n_max, n_bits, B, hard_budget,
+        history_mode, 0, eps, agent, agent, pop);
+}
+
+// By-value launch parameters; layout must match WindowParams in eval/cuda.rs.
+struct WindowParams {
+    double eps;
+    int genome_pop;
+    int n_max;
+    int n_bits;
+    int window_bits;
+    int life_start;
+    int life_count;
+    int ops_per_step;
+    int history_mode;
+};
+static_assert(sizeof(WindowParams) == 40, "WindowParams ABI");
+
+extern "C" __global__
+void eval_agents_windowed(
+    const float* __restrict__ genomes,
+    const uint32_t* __restrict__ lengths,
+    float* __restrict__ c_workspace,
+    uint8_t* __restrict__ meta,
+    const uint8_t* __restrict__ bits,
+    double* __restrict__ result_out,
+    WindowParams p
+) {
+    int agent = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (agent >= p.life_count) return;
+    int windows = 1 + (p.n_bits - 1) / p.window_bits;
+    int life = p.life_start + agent;
+    int genome_agent = life / windows;
+    int window = life % windows;
+    int bit_offset = window * p.window_bits;
+    int n_bits = p.n_bits - bit_offset;
+    if (n_bits > p.window_bits) n_bits = p.window_bits;
+    // Local stream origin is essential: neither history nor soma crosses a
+    // life boundary. Each tail gets its actual-length hard budget.
+    eval_life<false>(genomes, lengths, c_workspace, meta, bits + bit_offset,
+        result_out, nullptr, nullptr, p.life_count, p.n_max, n_bits,
+        p.ops_per_step, p.ops_per_step * n_bits, p.history_mode, 0,
+        p.eps, agent, genome_agent, p.genome_pop);
 }

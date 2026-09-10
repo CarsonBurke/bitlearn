@@ -1,4 +1,6 @@
-/target
-/target
+target/
 *.jsonl
 best_genome.json
+/runs/
+__pycache__/
+*.pyc

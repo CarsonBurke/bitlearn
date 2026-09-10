@@ -178,6 +178,10 @@ pub struct Config {
     pub pop: usize,
     /// Generations to run.
     pub gens: usize,
+    /// One previous-bit input and one probability per target bit. Width cells
+    /// are ordinary tape memory, not harness controls, in this mode.
+    #[serde(default)]
+    pub thin_io: bool,
     /// Fixed ops to attempt per prediction *step* (one emission). **Default
     /// 128** — a physics constant, not a derived quantity: it affords an
     /// optimally aligned `BlockMac` (64, fires every step) but not a badly
@@ -390,6 +394,14 @@ pub struct Config {
     /// checkpoints — written to the logdir's parent — get their own directory).
     /// Native tfevents, no postprocess.
     pub tb_logdir: Option<PathBuf>,
+    /// Exact recovery cadence in monotonic seconds. `0` disables run
+    /// persistence for tests/library callers; production values are 5–10 min.
+    #[serde(default = "Config::default_checkpoint_every_secs")]
+    pub checkpoint_every_secs: u64,
+    /// Existing run directory to resume. This invocation-only location is not
+    /// part of the serialized evolutionary configuration identity.
+    #[serde(skip)]
+    pub resume: Option<PathBuf>,
     /// How many individuals to probe for program-activity stats when analytics run.
     pub analytics_sample: usize,
     /// Run program analytics every this many gens (0 = never on hot path).
@@ -413,13 +425,19 @@ pub struct Config {
     pub early_stop_patience: usize,
     /// Minimum improvement in held-out val bpb to reset patience.
     ///
-    /// Default 0.05: sized against the measured window noise, not machine
-    /// epsilon. Successive val readings of a *changing* champion move by the
-    /// window-difficulty sd (~0.077 bpb per 4096-byte window,
-    /// `examples/selection_snr.rs`), so a threshold of 1e-4 — the old default —
-    /// let sub-noise wiggle reset patience forever and the stop never fired.
-    /// The rungs worth waiting for are larger than this (byte alignment alone
-    /// is ~1.9 bpb; the first context rung ~0.11).
+    /// Default **0.002**, and the size is a consequence of how wide val is.
+    ///
+    /// The retired 0.05 was sized against *sampling* noise: when `val_bytes`
+    /// was 16384, a val reading was a two-window estimate carrying the
+    /// window-difficulty sd (~0.077 bpb, `examples/selection_snr.rs`), so a
+    /// 1e-4 threshold let sub-noise wiggle reset patience forever and the stop
+    /// never fired. `val_bytes` is now 4,000,000 — the *same* 488 windows every
+    /// pass — so a val reading is a deterministic function of the genome and
+    /// that sampling noise is simply gone. Keeping 0.05 would instead stop a
+    /// run that is genuinely improving: from a seeded 4.2959 organism the
+    /// available steps are hill-climbing steps, an order of magnitude under the
+    /// old threshold, so patience would expire while val was still falling.
+    /// This is now a plateau detector, which is what it was always meant to be.
     pub early_stop_delta: f64,
 }
 
@@ -463,6 +481,12 @@ impl Config {
     }
 }
 
+impl Config {
+    fn default_checkpoint_every_secs() -> u64 {
+        600
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -474,6 +498,7 @@ impl Default for Config {
             n_max: 16_384,
             pop: 10_000,
             gens: 100,
+            thin_io: false,
             // Fixed physics constant; equals the auto share at this window
             // and budget (8388608 / 65536). See the field docs.
             ops_per_step: 128,
@@ -520,12 +545,14 @@ impl Default for Config {
             parallel: true,
             metrics_jsonl: None,
             tb_logdir: None,
+            checkpoint_every_secs: 600,
+            resume: None,
             analytics_sample: 32,
             analytics_every: 5,
             device: Device::Auto,
             birth_threads: 16,
             early_stop_patience: 200,
-            early_stop_delta: 0.05,
+            early_stop_delta: 0.002,
         }
     }
 }
@@ -705,6 +732,9 @@ impl Config {
         if self.birth_threads == 0 {
             return Err("birth_threads must be >= 1".into());
         }
+        if self.checkpoint_every_secs != 0 && !(300..=600).contains(&self.checkpoint_every_secs) {
+            return Err("checkpoint_every_secs must be 0 or in [300, 600]".into());
+        }
         // Upper bound: past a few cells per birth the population is over Eigen's
         // error threshold and nothing can be maintained, so a large value is
         // always a mistake rather than an aggressive setting.
@@ -732,6 +762,7 @@ impl Config {
     /// Harness last-resort mutation physics. See [`crate::genome::replicate`].
     pub fn mutation_physics(&self) -> crate::genome::MutationPhysics {
         crate::genome::MutationPhysics {
+            thin_io: self.thin_io,
             cells: self.birth_mutation_cells,
             heavy_p: self.birth_heavy_tail_p,
             jump_p: self.birth_mutation_jump_p,
@@ -835,9 +866,11 @@ mod tests {
         let mut old = serde_json::to_value(Config::default()).unwrap();
         old.as_object_mut().unwrap().remove("chain_low5_seed_share");
         old.as_object_mut().unwrap().remove("select_explore_frac");
+        old.as_object_mut().unwrap().remove("checkpoint_every_secs");
         let replay: Config = serde_json::from_value(old).unwrap();
         assert_eq!(replay.chain_low5_seed_share, 0.0);
         assert_eq!(replay.select_explore_frac, 0.0);
+        assert_eq!(replay.checkpoint_every_secs, 600);
     }
 
     #[test]
@@ -851,6 +884,27 @@ mod tests {
                 cfg.validate().unwrap_err().contains("select_explore_frac"),
                 "accepted invalid exploration share {invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn recovery_cadence_is_disabled_or_five_to_ten_minutes() {
+        for seconds in [0, 300, 600] {
+            let cfg = Config {
+                checkpoint_every_secs: seconds,
+                ..Config::default()
+            };
+            cfg.validate().unwrap();
+        }
+        for seconds in [1, 299, 601] {
+            let cfg = Config {
+                checkpoint_every_secs: seconds,
+                ..Config::default()
+            };
+            assert!(cfg
+                .validate()
+                .unwrap_err()
+                .contains("checkpoint_every_secs"));
         }
     }
 }

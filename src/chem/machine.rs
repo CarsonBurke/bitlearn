@@ -109,9 +109,10 @@ pub struct OpCensus {
 /// patch from one that computes it. The static emitter never writes those cells,
 /// so every one of them is a parameter it must pay for. An online table also
 /// reads its initial state before the first update, but exact blank `0.5` is the
-/// substrate's distinguished default: it pays a one-bit blank/nonblank flag,
-/// not a fitted continuous payload. `L`, which is the only thing the compute
-/// rent prices, does not distinguish those cases at all.
+/// substrate's distinguished default: it pays only its share of the
+/// blank/nonblank flag sequence, not a fitted continuous payload. `L`, which is
+/// the only thing the compute rent prices, does not distinguish those cases at
+/// all.
 #[derive(Debug, Clone, Default)]
 pub struct CellTrace {
     /// Cells an executed instruction read while [`CellTrace::written`] was still
@@ -125,8 +126,9 @@ pub struct CellTrace {
     /// always sufficient to reproduce every use.
     pub roles: Vec<u8>,
     /// Whether each cell's inherited birth value was exactly the substrate
-    /// default `0.5`. The default-relative description code transmits this as a
-    /// one-bit blank/nonblank flag before any role-dependent payload.
+    /// default `0.5`. Across the read-first cells these form the blank/nonblank
+    /// flag sequence that [`kt_flag_bits`] codes, sent before any
+    /// role-dependent payload.
     pub birth_blank: Vec<bool>,
 }
 
@@ -218,6 +220,48 @@ impl CellRole {
     ];
 }
 
+/// Bits to say which `k` of `m` read-first cells hold a nonblank birth value,
+/// under the Krichevsky-Trofimov sequential estimator.
+///
+/// The flags are a binary string of unknown bias, and charging a flat bit each
+/// — as this did — is the *uniform-prior* code for that string. On this
+/// substrate that prior is wrong in a way that is not a rounding detail: `0.5`
+/// is the distinguished blank, `blank8` exists to make blank runs, and any
+/// organism that indexes a table sweeps thousands of still-blank cells. Each
+/// one was paying a full bit to announce that it holds the default. A
+/// constructed order-1 learner reads 1683.8 +- 33.9 cells of which 177 are
+/// nonblank; the flat code charged 0.2056 bpb for the flags alone where the
+/// honest code charges 0.1000, so **0.106 +- 0.004 bpb of pure coding slack**
+/// (64 windows x 8 KiB, paired) — while the dense 1024-cell tapes it competes
+/// against (109.1 nonblank of 240.5 read) were charged essentially the truth,
+/// and the one nearest a balanced flag sequence was charged marginally *more*.
+///
+/// KT is the parameter-free universal code for an unknown-bias Bernoulli
+/// source: no rate is chosen, so this adds no knob, and it is the same MDL
+/// family as the `0.5*log2(m)` rate [`CellRole::Value`] already uses. Nothing
+/// is given away — a dense tape (`k` near `m`) is charged its flat bit back,
+/// and a blank cell is cheap only because a blank cell genuinely carries no
+/// parameter. What a big blank table costs, it costs through the compute rent,
+/// which prices `L` directly.
+///
+/// KT is exchangeable, so the cost depends only on the two counts and not on
+/// the order cells were touched in. Summing the `k` ones before the `m - k`
+/// zeros therefore fixes one evaluation order for both backends, and every
+/// term is non-negative, so the sum cannot cancel.
+pub fn kt_flag_bits(m: usize, k: usize) -> f64 {
+    let k = k.min(m);
+    let mut bits = 0.0;
+    for i in 0..k {
+        let i = i as f64;
+        bits -= ((i + 0.5) / (i + 1.0)).log2();
+    }
+    for j in 0..(m - k) {
+        let (j, k) = (j as f64, k as f64);
+        bits -= ((j + 0.5) / (k + j + 1.0)).log2();
+    }
+    bits
+}
+
 impl CellTrace {
     pub fn new(initial: &[f32]) -> Self {
         let n = initial.len();
@@ -236,34 +280,40 @@ impl CellTrace {
 
     /// Total description length of this life's parameters, in bits.
     ///
-    /// The code is default-relative and Kraft-valid: an exact birth value of
-    /// `0.5` is `0` (one bit); any nonblank value is `1` followed by the payload
-    /// required by the joint partition of every role in which the cell is read.
-    /// A union of partitions has at most the sum of their interval counts, so
-    /// `log2(sum(2^role_bits))` is a conservative ideal code length and remains
-    /// exact for a single role. Divide by the window's UTF-8 bytes and add `bpb`
-    /// for the two-part total. `n_steps` is the number of prediction steps.
+    /// The code is default-relative and Kraft-valid, in two parts. Every
+    /// read-first cell contributes one symbol to a blank/nonblank **flag
+    /// sequence**, coded by [`kt_flag_bits`]; each nonblank cell then pays the
+    /// payload required by the joint partition of every role in which it is
+    /// read. A union of partitions has at most the sum of their interval
+    /// counts, so `log2(sum(2^role_bits))` is a conservative ideal code length
+    /// and remains exact for a single role. Divide by the window's UTF-8 bytes
+    /// and add `bpb` for the two-part total. `n_steps` is the number of
+    /// prediction steps.
     pub fn description_bits(&self, n_steps: usize) -> f64 {
         let n = self.read_first.len();
-        self.read_first
-            .iter()
-            .enumerate()
-            .filter(|(_, &r)| r)
-            .map(|(i, _)| {
-                let partition_intervals = CellRole::ALL
-                    .iter()
-                    .filter(|r| self.roles[i] & r.bit() != 0)
-                    .map(|r| r.bits(n, n_steps).exp2())
-                    .sum::<f64>();
-                let payload = partition_intervals.max(1.0).log2();
-                1.0 + if self.birth_blank[i] { 0.0 } else { payload }
-            })
-            .sum()
+        let (mut n_flags, mut n_nonblank, mut payload) = (0usize, 0usize, 0.0f64);
+        for i in 0..n {
+            if !self.read_first[i] {
+                continue;
+            }
+            n_flags += 1;
+            if self.birth_blank[i] {
+                continue;
+            }
+            n_nonblank += 1;
+            let partition_intervals = CellRole::ALL
+                .iter()
+                .filter(|r| self.roles[i] & r.bit() != 0)
+                .map(|r| r.bits(n, n_steps).exp2())
+                .sum::<f64>();
+            payload += partition_intervals.max(1.0).log2();
+        }
+        kt_flag_bits(n_flags, n_nonblank) + payload
     }
 
     /// Parameter counts split by the role they are charged at, for reporting.
-    pub fn parameters_by_role(&self) -> [usize; 6] {
-        let mut out = [0usize; 6];
+    pub fn parameters_by_role(&self) -> [usize; CellRole::ALL.len()] {
+        let mut out = [0usize; CellRole::ALL.len()];
         for (i, _) in self.read_first.iter().enumerate().filter(|(_, &r)| r) {
             for (k, r) in CellRole::ALL.iter().enumerate() {
                 if self.roles[i] & r.bit() != 0 {
@@ -380,12 +430,11 @@ impl Machine {
         }
     }
 
-    /// Read one motor soft-bit probability at patch offset `bit_idx` (0..MOTOR_CELLS).
+    /// Read one motor probability, or neutral `0.5` when its cell is absent.
     #[inline]
     pub fn motor_bit_p(&self, bit_idx: usize, eps: f64) -> f64 {
-        let n = self.n();
         let idx = MOTOR_BASE + bit_idx;
-        let p = if idx < n {
+        let p = if idx < self.n() {
             clamp01(self.c[idx]) as f64
         } else {
             0.5
@@ -492,6 +541,42 @@ impl Machine {
         let preserve = (pos & 7).max(1).min(s_bits);
         for slot in 0..s_bits - preserve {
             self.c[SENSOR_BASE + slot] = 0.5;
+        }
+    }
+
+    /// Prepare one teacher-forced step. Thin I/O exposes only the previous
+    /// bit in sensor slot zero; the intervention removes even that bit.
+    /// Only that input cell is overwritten; other cells retain program state.
+    pub(crate) fn prepare_prediction(
+        &mut self,
+        w: &BitSlice<'_>,
+        pos: usize,
+        thin_io: bool,
+        ablate_history: bool,
+    ) -> (usize, usize) {
+        if thin_io {
+            if self.n() > IP_IDX {
+                self.note_read(IP_IDX, CellRole::Ip);
+            }
+            if self.n() > SENSOR_BASE {
+                self.c[SENSOR_BASE] = if !ablate_history && pos > 0 {
+                    w.bit(pos - 1) as f32
+                } else {
+                    0.5
+                };
+                self.note_write(SENSOR_BASE);
+            }
+            (1, 1)
+        } else {
+            self.note_harness_reads();
+            let sensor_bits = self.sensor_bits();
+            let emit_bits = self.emit_bits();
+            if ablate_history {
+                self.inject_sensor_bits_cross_byte_ablated(w, pos, sensor_bits);
+            } else {
+                self.inject_sensor_bits(w, pos, sensor_bits);
+            }
+            (sensor_bits, emit_bits)
         }
     }
 
@@ -878,6 +963,107 @@ mod tests {
     use crate::config::{encode_width, BULK_START, MOTOR_IDX};
     use crate::data::ByteStream;
 
+    /// The flag code must be a real code, not a discount: a Kraft sum over all
+    /// `m + 1` reachable count-classes cannot exceed 1. (KT assigns a
+    /// probability to each *sequence*; summing over the `C(m, k)` sequences in
+    /// each class recovers a distribution over classes.)
+    #[test]
+    fn kt_flag_code_is_kraft_valid() {
+        for m in 1..=12usize {
+            let mut mass = 0.0f64;
+            for k in 0..=m {
+                // log2(C(m,k)) sequences share this cost.
+                let ways: f64 = (0..k)
+                    .map(|i| ((m - i) as f64) / ((i + 1) as f64))
+                    .product();
+                mass += ways * (-kt_flag_bits(m, k)).exp2();
+            }
+            assert!(
+                mass < 1.0 + 1e-9,
+                "m={m}: KT mass {mass} exceeds 1; not a code"
+            );
+            assert!(mass > 0.999, "m={m}: KT mass {mass} is far from complete");
+        }
+    }
+
+    /// The first symbol of an unknown-bias source still costs a full bit, and a
+    /// balanced tape is charged the flat rate **plus** KT's universal
+    /// redundancy — it is not handed a discount. This direction matters: the
+    /// dense 1024-cell tapes are the incumbents, and this change must not work
+    /// by quietly making them cheaper.
+    #[test]
+    fn kt_flag_bits_does_not_discount_dense_tapes() {
+        assert!((kt_flag_bits(1, 1) - 1.0).abs() < 1e-12);
+        assert!((kt_flag_bits(1, 0) - 1.0).abs() < 1e-12);
+        for m in [64usize, 256, 1024] {
+            // Half blank is the worst case for any prior: the empirical
+            // entropy is exactly 1 bit per flag, so KT pays m and then the
+            // price of having not known the bias.
+            let even = kt_flag_bits(m, m / 2);
+            let redundancy = 0.5 * (m as f64).log2() + 1.0;
+            assert!(
+                even >= m as f64 && even <= m as f64 + redundancy,
+                "m={m}: half-blank charged {even}, expected [{m}, {}]",
+                m as f64 + redundancy
+            );
+        }
+    }
+
+    /// ...while a sparse flag sequence — the shape an online table produces —
+    /// is charged the logarithm rather than the length. This is the entire
+    /// point of the change, so it is pinned.
+    #[test]
+    fn kt_flag_bits_charges_a_blank_table_logarithmically() {
+        let all_blank = kt_flag_bits(8160, 0);
+        assert!(
+            all_blank < 0.5 * (8160f64).log2() + 2.0,
+            "an all-blank read sweep cost {all_blank} bits"
+        );
+        // Never worse than the empirical entropy plus KT's universal
+        // redundancy, at any sparsity — the bound that makes it a *universal*
+        // code rather than a bet on tables.
+        for m in [16usize, 1024, 8160] {
+            for k in [0usize, 1, 8, m / 4, m / 2] {
+                let (p, q) = (k as f64 / m as f64, 1.0 - k as f64 / m as f64);
+                let h = |x: f64| if x <= 0.0 { 0.0 } else { -x * x.log2() };
+                let ideal = m as f64 * (h(p) + h(q));
+                let bound = ideal + 0.5 * (m as f64).log2() + 1.0;
+                assert!(
+                    kt_flag_bits(m, k) <= bound,
+                    "m={m} k={k}: {} exceeds entropy+redundancy {bound}",
+                    kt_flag_bits(m, k)
+                );
+            }
+        }
+    }
+
+    /// The exchangeability the two backends rely on: cost depends only on the
+    /// counts, so summing ones-before-zeros is a free choice of order.
+    #[test]
+    fn kt_flag_bits_is_exchangeable() {
+        // Interleaved sequential coding of the same counts, in an order that is
+        // not ones-first, must land on the same total.
+        let (m, k) = (37usize, 11usize);
+        let mut bits = 0.0;
+        let (mut n0, mut n1) = (0.0f64, 0.0f64);
+        for t in 0..m {
+            let one = t % 3 == 0 && n1 < k as f64;
+            let p1 = (n1 + 0.5) / (n0 + n1 + 1.0);
+            bits -= if one { p1.log2() } else { (1.0 - p1).log2() };
+            if one {
+                n1 += 1.0;
+            } else {
+                n0 += 1.0;
+            }
+        }
+        assert_eq!(n1 as usize, k, "fixture must place all k ones");
+        assert!(
+            (bits - kt_flag_bits(m, k)).abs() < 1e-9,
+            "interleaved {bits} vs ones-first {}",
+            kt_flag_bits(m, k)
+        );
+    }
+
     /// Blank tape with both ports set to one bit — the smallest well-defined
     /// organism, and the one whose emissions are unambiguous to reason about.
     fn blank(n: usize) -> Vec<f32> {
@@ -1026,6 +1212,35 @@ mod tests {
         assert_eq!(m.c[SENSOR_BASE + 1], 0.5);
         assert_eq!(m.c[SENSOR_BASE + 2], w.bit(0) as f32);
         assert_eq!(m.c[SENSOR_BASE + 3], w.bit(1) as f32);
+    }
+
+    #[test]
+    fn thin_input_intervention_changes_only_the_input_cell() {
+        let w = BitSlice {
+            bytes: &[0b1010_0110, 0b1101_0011],
+        };
+        let original: Vec<f32> = (0..1024).map(|i| (i as f32 + 0.25) / 1024.0).collect();
+        let mut m = Machine::from_genome(&original, 0).with_trace();
+        for masked in [false, true] {
+            for pos in 0..w.n_bits() {
+                // Stand in for arbitrary organism writes between steps.
+                for (i, value) in m.c.iter_mut().enumerate() {
+                    *value = original[i] + pos as f32 / 1024.0;
+                }
+                let before = m.c.clone();
+                m.prepare_prediction(&w, pos, true, masked);
+                for (i, &value) in m.c.iter().enumerate() {
+                    let expected = if i != SENSOR_BASE {
+                        before[i]
+                    } else if masked || pos == 0 {
+                        0.5
+                    } else {
+                        w.bit(pos - 1) as f32
+                    };
+                    assert_eq!(value.to_bits(), expected.to_bits(), "cell {i}, step {pos}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1355,6 +1570,101 @@ mod tests {
         active.written[0] = true;
         active.read_first[0] = false;
         assert_eq!(active.description_bits(steps), 0.0);
+    }
+
+    /// The test above uses a one-cell trace, and `kt_flag_bits(1, 0)` and
+    /// `kt_flag_bits(1, 1)` are both exactly 1.0 — so it passes identically
+    /// under the retired flat-bit code and would keep passing if the KT term
+    /// were dropped from `description_bits` altogether. The GPU parity tests
+    /// compare the backends against each other, so a common-mode regression is
+    /// invisible there too. This pins the coupling at `m > 1`, where the two
+    /// codes actually disagree.
+    #[test]
+    fn description_bits_codes_the_flag_sequence_with_kt() {
+        let steps = 65536;
+        // Five cells: three read-first (one nonblank opcode, two reached but
+        // still blank — the shape an online table produces), one written-first,
+        // one never touched.
+        let mut trace = CellTrace::new(&[0.5, 0.5, 0.812_5, 0.5, 0.5]);
+        for i in [0, 1, 2] {
+            trace.read_first[i] = true;
+        }
+        trace.roles[2] = CellRole::Opcode.bit();
+        trace.written[3] = true;
+
+        let (m, k) = (3usize, 1usize);
+        let payload = CellRole::Opcode.bits(trace.read_first.len(), steps);
+        let got = trace.description_bits(steps);
+        assert!(
+            (got - (kt_flag_bits(m, k) + payload)).abs() < 1e-12,
+            "expected kt({m},{k}) + {payload} = {}, got {got}",
+            kt_flag_bits(m, k) + payload
+        );
+        // ...and that this is genuinely a different number from the flat code,
+        // so the assertion above has teeth.
+        assert!(
+            (got - (m as f64 + payload)).abs() > 0.1,
+            "flat and KT agree at m={m}; the fixture cannot detect a regression"
+        );
+    }
+
+    /// KT is exchangeable, which makes the flag charge **non-monotone in `k`
+    /// near `k = m`**: the all-nonblank sequence is more predictable than one
+    /// with a single blank in it, so filling that last blank *saves* flag bits.
+    /// Under the retired flat code this was impossible. It is a real property
+    /// of a universal code rather than a defect, but it is a direction the
+    /// other KT tests do not touch, so it is pinned here deliberately — both
+    /// that the ordinary regime is monotone and that the corner is negligible.
+    #[test]
+    fn kt_flag_charge_is_non_monotone_only_in_the_near_dense_corner() {
+        // Turning one blank read-first cell nonblank moves the flag cost by
+        // exactly log2((m-k-0.5)/(k+0.5)) — negative once k > (m-1)/2.
+        for m in [8usize, 64, 1024] {
+            for k in 0..m {
+                let closed = ((m - k) as f64 - 0.5).log2() - (k as f64 + 0.5).log2();
+                let actual = kt_flag_bits(m, k + 1) - kt_flag_bits(m, k);
+                assert!(
+                    (actual - closed).abs() < 1e-9,
+                    "m={m} k={k}: flip {actual} != closed form {closed}"
+                );
+            }
+        }
+
+        // The cheapest payload any nonblank cell can pay dominates that slope
+        // across the whole ordinary regime, so total charge is strictly
+        // increasing in nonblankness wherever real organisms sit (the densest
+        // competing tape is ~43% nonblank).
+        let steps = 65536;
+        let cheapest = CellRole::ALL
+            .iter()
+            .map(|r| r.bits(1024, steps))
+            .fold(f64::INFINITY, f64::min);
+        for m in [64usize, 1024, 8160] {
+            for k in 0..=(9 * m / 10) {
+                let flip = kt_flag_bits(m, k + 1) - kt_flag_bits(m, k) + cheapest;
+                assert!(
+                    flip > 0.0,
+                    "m={m} k={k}: filling a blank saved {flip} bits inside the ordinary regime"
+                );
+            }
+        }
+
+        // In the corner it does go negative, by at most log2(2m-1) - cheapest.
+        // Bound the exploit rather than pretending it is absent: on the default
+        // 8192-byte window the largest possible saving is well under a
+        // thousandth of a bpb, against rungs three orders of magnitude larger.
+        let m = 1024usize;
+        let best = kt_flag_bits(m, m) - kt_flag_bits(m, m - 1) + cheapest;
+        assert!(best < 0.0, "expected the corner to be non-monotone");
+        assert!(
+            (best + (2.0 * m as f64 - 1.0).log2() - cheapest).abs() < 1e-9,
+            "corner saving {best} does not match -log2(2m-1) + {cheapest}"
+        );
+        assert!(
+            -best / 8192.0 < 0.001,
+            "corner saving {} bits is no longer negligible at the default window",
+            -best
+        );
     }
 
     /// A motor that never moves must read as exactly zero context sensitivity —

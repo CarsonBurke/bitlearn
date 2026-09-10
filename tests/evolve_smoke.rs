@@ -27,11 +27,25 @@ fn small_cfg() -> Config {
         hard_ops_budget: 1_000_000,
         ops_per_step: 128,
         analytics_every: 0,
+        checkpoint_every_secs: 0,
         birth_mutation_cells: 2.0,
         early_stop_patience: 0,
         chain_low5_seed_share: 0.0,
         ..Config::default()
     }
+}
+
+fn temp_run(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "bitlearn-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    path
 }
 
 #[test]
@@ -375,11 +389,12 @@ fn qd_selection_runs_and_fills_the_archive() {
         assert!(h.qd_ctx_cells.is_some() && h.qd_ctx_nonzero_frac.is_some());
     }
     // Parent draws are uniform over occupied cells, so the realized effective
-    // parent count is bounded by the archive, not by the rank gate.
-    for h in &result.history[..cfg.gens - 1] {
+    // parent count is bounded by the archive, not by the rank gate. Final birth
+    // also completes because it is the exact durable continuation boundary.
+    for h in &result.history {
         let eff = h
             .select_effective_n_realized
-            .expect("every non-final gen births");
+            .expect("every generation completes birth");
         let cells = h.qd_cells.unwrap() as f64;
         assert!(
             eff >= 1.0 && eff <= cells + 1e-9,
@@ -389,4 +404,52 @@ fn qd_selection_runs_and_fills_the_archive() {
     }
     assert!(result.best_train_bpb.is_finite());
     assert!(result.best_val_bpb.is_finite());
+}
+
+#[test]
+fn recovery_resume_matches_uninterrupted_evolution_exactly() {
+    let stream = ascii_stream(&"abcd".repeat(512));
+    let pool_n = stream.n_cp() * 3 / 4;
+    let val = stream.slice(pool_n, stream.n_cp() - pool_n);
+    let split_dir = temp_run("resume-split");
+    let full_dir = temp_run("resume-full");
+
+    let mut split = small_cfg();
+    split.pop = 8;
+    split.gens = 2;
+    split.n_max = split.n_init;
+    split.parallel = false;
+    split.val_every = 1;
+    split.analytics_every = 0;
+    split.checkpoint_every_secs = 600;
+    split.tb_logdir = Some(split_dir.join("tb"));
+    let _ = evolve(&split, &stream, pool_n, val).expect("first segment");
+
+    split.gens = 4;
+    split.resume = Some(split_dir.clone());
+    let resumed = evolve(&split, &stream, pool_n, val).expect("resumed segment");
+
+    let mut full = split.clone();
+    full.resume = None;
+    full.tb_logdir = Some(full_dir.join("tb"));
+    let uninterrupted = evolve(&full, &stream, pool_n, val).expect("uninterrupted");
+
+    assert_eq!(resumed.best_genome, uninterrupted.best_genome);
+    assert_eq!(resumed.best_train_bpb, uninterrupted.best_train_bpb);
+    assert_eq!(resumed.best_train_score, uninterrupted.best_train_score);
+    assert_eq!(resumed.best_val_bpb, uninterrupted.best_val_bpb);
+    assert_eq!(
+        resumed
+            .history
+            .iter()
+            .map(|metrics| metrics.train_offset_cp)
+            .collect::<Vec<_>>(),
+        uninterrupted
+            .history
+            .iter()
+            .map(|metrics| metrics.train_offset_cp)
+            .collect::<Vec<_>>()
+    );
+    std::fs::remove_dir_all(split_dir).unwrap();
+    std::fs::remove_dir_all(full_dir).unwrap();
 }

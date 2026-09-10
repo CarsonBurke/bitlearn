@@ -18,7 +18,7 @@ pub const ANALYTICS_PROBE_MAX_BUDGET: usize = 16_384;
 /// Emissions walked by the program-activity probe.
 pub const ANALYTICS_PROBE_STEPS: usize = 16;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BirthStats {
     /// Mean fraction of cells that changed parent → child (|Δ| > tol).
     pub mean_mutation_rate: f64,

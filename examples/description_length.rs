@@ -288,9 +288,10 @@ fn main() -> anyhow::Result<()> {
     }
     println!(
         "\nparams = cells read before ever being written: what a receiver has to be \n\
-         handed. Each pays a one-bit blank/nonblank prefix; nonblank cells then pay at \n\
-         their decoder-role partition (opcode 4 bits, address 11, ip log2(n), port \n\
-         width log2(168), fitted magnitude 0.5*log2(steps); joint roles merge). \n\
+         handed. Together they form a blank/nonblank flag sequence, coded by a KT \n\
+         estimator; nonblank cells then pay at their decoder-role partition (opcode \n\
+         4 bits, address 11, ip log2(n), port width log2(168), fitted magnitude \n\
+         0.5*log2(steps); joint roles merge). \n\
          total = model_bpb + bpb."
     );
     Ok(())
