@@ -8,13 +8,12 @@ use std::collections::HashSet;
 use super::collective_genome::Member;
 
 pub const SENSOR_COUNT: usize = 6;
-pub const CONTROL_COUNT: usize = 7;
+pub const CONTROL_COUNT: usize = 2;
 pub const MAX_LIFE_NODES: usize = 32;
 pub const MAX_MUTATION_EVENTS: f64 = 64.0;
-pub const MAX_BIRTH_ATTEMPTS: usize = 64;
 
-// Three u64 headers (node length, next ID, head length), seven 17-byte
-// heads (tagged source + two f32 alleles), seven f64 actions and six sensors.
+// Three u64 headers (node length, next ID, head length), two 17-byte
+// heads (tagged source + two f32 alleles), two f64 actions and six sensors.
 const LIFE_FIXED_BYTES: usize = 24 + CONTROL_COUNT * (17 + 8) + SENSOR_COUNT * 4;
 // ID, two 9-byte tagged sources, six f32 alleles, double-buffered f32 state.
 const LIFE_NODE_BYTES: usize = 8 + 2 * 9 + 6 * 4 + 2 * 4;
@@ -80,51 +79,25 @@ pub struct LifeGenome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LifeActions {
-    pub birth_weight: f64,
     pub mutation_events: f64,
     pub structural_probability: f64,
-    pub death_probability: f64,
-    pub maturity: f64,
-    pub cooldown: f64,
-    pub birth_phase: f64,
 }
 
 impl LifeActions {
     pub fn from_raw(raw: [f64; CONTROL_COUNT]) -> Self {
-        Self::from_values([
-            0.5 + sigmoid(raw[0]),
-            MAX_MUTATION_EVENTS * sigmoid(raw[1]),
-            sigmoid(raw[2]),
-            sigmoid(raw[3]),
-            softplus(raw[4]),
-            softplus(raw[5]),
-            sigmoid(raw[6]),
-        ])
+        Self::from_values([MAX_MUTATION_EVENTS * sigmoid(raw[0]), sigmoid(raw[1])])
     }
 
     /// Construct from already decoded device output, without decoding twice.
     pub fn from_values(values: [f64; CONTROL_COUNT]) -> Self {
         Self {
-            birth_weight: values[0],
-            mutation_events: values[1],
-            structural_probability: values[2],
-            death_probability: values[3],
-            maturity: values[4],
-            cooldown: values[5],
-            birth_phase: values[6],
+            mutation_events: values[0],
+            structural_probability: values[1],
         }
     }
 
     pub fn values(self) -> [f64; CONTROL_COUNT] {
-        [
-            self.birth_weight,
-            self.mutation_events,
-            self.structural_probability,
-            self.death_probability,
-            self.maturity,
-            self.cooldown,
-            self.birth_phase,
-        ]
+        [self.mutation_events, self.structural_probability]
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -132,27 +105,13 @@ impl LifeActions {
             self.values().iter().all(|x| x.is_finite()),
             "lifecycle actions must be finite"
         );
-        for probability in [
-            self.structural_probability,
-            self.death_probability,
-            self.birth_phase,
-        ] {
-            ensure!(
-                (0.0..=1.0).contains(&probability),
-                "lifecycle probability outside [0,1]"
-            );
-        }
         ensure!(
-            (0.5..=1.5).contains(&self.birth_weight),
-            "invalid birth weight"
+            (0.0..=1.0).contains(&self.structural_probability),
+            "lifecycle probability outside [0,1]"
         );
         ensure!(
             (0.0..=MAX_MUTATION_EVENTS).contains(&self.mutation_events),
             "invalid mutation event count"
-        );
-        ensure!(
-            self.maturity >= 0.0 && self.cooldown >= 0.0,
-            "negative lifecycle interval"
         );
         Ok(())
     }
@@ -310,15 +269,7 @@ impl LifeGenome {
             ];
         }
         // These are inherited, mutable raw offsets, not conditional policies.
-        let offsets = [
-            logit(0.5),
-            logit(2.0 / MAX_MUTATION_EVENTS),
-            logit(0.02),
-            logit(0.001),
-            1.0f64.exp_m1().ln(),
-            1.0f64.exp_m1().ln(),
-            logit(0.5),
-        ];
+        let offsets = [logit(2.0 / MAX_MUTATION_EVENTS), logit(0.02)];
         for offset in offsets {
             life.heads.push(LifeHead {
                 source: life.random_source(rng, predictor),
@@ -584,14 +535,6 @@ fn sigmoid(value: f64) -> f64 {
     }
 }
 
-fn softplus(value: f64) -> f64 {
-    if value > 0.0 {
-        value + (-value).exp().ln_1p()
-    } else {
-        value.exp().ln_1p()
-    }
-}
-
 fn logit(probability: f64) -> f64 {
     (probability / (1.0 - probability)).ln()
 }
@@ -673,12 +616,18 @@ mod tests {
             .reference_tick(&[0.0, 1.0], &[0.0; SENSOR_COUNT], &genome.predictor, None)
             .unwrap();
         assert_eq!(first.state, [1.0, 0.0]);
-        assert_eq!(first.actions.birth_weight, 0.5 + sigmoid(1.0));
+        assert_eq!(
+            first.actions.mutation_events,
+            MAX_MUTATION_EVENTS * sigmoid(1.0)
+        );
         let second = life
             .reference_tick(&first.state, &[0.0; SENSOR_COUNT], &genome.predictor, None)
             .unwrap();
         assert_eq!(second.state, [0.0, 1.0]);
-        assert_eq!(second.actions.birth_weight, 0.5 + sigmoid(-1.0));
+        assert_eq!(
+            second.actions.mutation_events,
+            MAX_MUTATION_EVENTS * sigmoid(-1.0)
+        );
     }
 
     #[test]
@@ -689,28 +638,29 @@ mod tests {
         }
         constant_heads(&mut genome.life, LifeSource::Node(0));
         genome.life.heads[1].source = LifeSource::Predictor(0);
-        genome.life.heads[2].source = LifeSource::Sensor(Sensor::Age);
         let sensors = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let captured = genome
             .life
             .reference_tick(&[0.0, 0.5], &sensors, &genome.predictor, Some(&[1.0, 0.5]))
             .unwrap();
-        assert_eq!(captured.actions.birth_weight, 0.5 + sigmoid(-1.0));
-        assert_eq!(captured.actions.mutation_events, 64.0 * sigmoid(1.0));
+        assert_eq!(
+            captured.actions.mutation_events,
+            MAX_MUTATION_EVENTS * sigmoid(-1.0)
+        );
         assert_eq!(captured.actions.structural_probability, sigmoid(1.0));
         let uncaptured = genome
             .life
             .reference_tick(&[0.0, 0.5], &sensors, &genome.predictor, None)
             .unwrap();
-        assert_eq!(uncaptured.actions.mutation_events, 32.0);
+        assert_eq!(uncaptured.actions.structural_probability, 0.5);
         assert!(genome.life.delete_node(0));
         assert!(genome.predictor.graph.delete_node(0));
         let deleted = genome
             .life
             .reference_tick(&[0.0], &sensors, &genome.predictor, Some(&[1.0]))
             .unwrap();
-        assert_eq!(deleted.actions.birth_weight, 1.0);
         assert_eq!(deleted.actions.mutation_events, 32.0);
+        assert_eq!(deleted.actions.structural_probability, 0.5);
         assert!(genome.life.duplicate_node(0));
         assert!(genome.duplicate_predictor_node(0, 2));
         assert_eq!(genome.life.nodes[1].id, 2);
@@ -719,8 +669,8 @@ mod tests {
             .life
             .reference_tick(&[1.0, 1.0], &sensors, &genome.predictor, Some(&[1.0, 1.0]))
             .unwrap();
-        assert_eq!(duplicated.actions.birth_weight, 1.0);
         assert_eq!(duplicated.actions.mutation_events, 32.0);
+        assert_eq!(duplicated.actions.structural_probability, 0.5);
         genome.life.heads[0].source = LifeSource::Node(genome.life.next_id);
         assert!(genome.life.validate(&genome.predictor).is_err());
         genome.life.heads[0].source = LifeSource::Predictor(genome.predictor.graph.next_id);
@@ -775,7 +725,7 @@ mod tests {
             .life
             .reference_tick(&state, &[1.0; SENSOR_COUNT], &genome.predictor, None)
             .unwrap();
-        assert!(low.actions.birth_weight < high.actions.birth_weight);
+        assert!(low.actions.mutation_events < high.actions.mutation_events);
         let mut rng = StdRng::seed_from_u64(41);
         let weight_field = genome.life.nodes.len() * 8 + 1;
         genome
@@ -785,7 +735,10 @@ mod tests {
             .life
             .reference_tick(&state, &[1.0; SENSOR_COUNT], &genome.predictor, None)
             .unwrap();
-        assert_ne!(altered.actions.birth_weight, high.actions.birth_weight);
+        assert_ne!(
+            altered.actions.mutation_events,
+            high.actions.mutation_events
+        );
         genome.life.heads[0].source = LifeSource::Half;
         let low = genome
             .life
@@ -795,7 +748,7 @@ mod tests {
             .life
             .reference_tick(&state, &[1.0; SENSOR_COUNT], &genome.predictor, None)
             .unwrap();
-        assert_eq!(low.actions.birth_weight, high.actions.birth_weight);
+        assert_eq!(low.actions.mutation_events, high.actions.mutation_events);
     }
 
     #[test]
@@ -859,7 +812,6 @@ mod tests {
             node.lambda = 1.0;
         }
         constant_heads(&mut original.life, LifeSource::Predictor(0));
-        original.life.heads[0].source = LifeSource::Node(0);
         let mut child = original.clone();
         assert!(child.duplicate_predictor_node(0, 3));
         let copy_id = child.predictor.graph.nodes[1].id;
@@ -982,9 +934,8 @@ mod tests {
             .life
             .reference_tick(&state, &[0.0; SENSOR_COUNT], &genome.predictor, None)
             .unwrap();
-        assert_eq!(high.actions.birth_weight, 1.5);
         assert_eq!(high.actions.mutation_events, MAX_MUTATION_EVENTS);
-        assert_eq!(high.actions.maturity, 2.0 * f32::MAX as f64);
+        assert_eq!(high.actions.structural_probability, 1.0);
         for head in &mut genome.life.heads {
             head.weight = -f32::MAX;
             head.bias = -f32::MAX;
@@ -993,7 +944,7 @@ mod tests {
             .life
             .reference_tick(&state, &[0.0; SENSOR_COUNT], &genome.predictor, None)
             .unwrap();
-        assert_eq!(low.actions.values(), [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(low.actions.values(), [0.0; CONTROL_COUNT]);
         LifeActions::from_raw([f64::MAX; CONTROL_COUNT])
             .validate()
             .unwrap();
@@ -1006,9 +957,9 @@ mod tests {
         let mut invalid = high.actions;
         invalid.mutation_events = 65.0;
         assert!(invalid.validate().is_err());
-        for birth_weight in [0.49, 1.51] {
+        for probability in [-0.01, 1.01] {
             let mut invalid = high.actions;
-            invalid.birth_weight = birth_weight;
+            invalid.structural_probability = probability;
             assert!(invalid.validate().is_err());
         }
         assert!(genome

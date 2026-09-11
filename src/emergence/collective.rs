@@ -13,7 +13,7 @@ use super::collective_genome::BYTE_VALUES;
 use super::collective_life::{EcologicalGenome, MAX_LIFE_NODES};
 use super::runner::SourceIdentity;
 
-pub const SCHEMA: u32 = 8;
+pub const SCHEMA: u32 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +37,9 @@ pub struct RunArgs {
     pub max_population: usize,
     #[arg(long, default_value_t = 8192)]
     pub window_bytes: usize,
+    /// Distinct evaluated contexts before replacement; also the recent-rank horizon.
+    #[arg(long, default_value_t = 8)]
+    pub trial_contexts: usize,
     #[arg(long, default_value_t = 32)]
     pub graph_initial_nodes: usize,
     #[arg(long, default_value_t = 8)]
@@ -81,6 +84,7 @@ impl RunArgs {
             max_body_nodes: self.max_body_nodes(),
             memory_bytes: self.memory_bytes,
             window_bytes: self.window_bytes,
+            trial_contexts: self.trial_contexts,
         }
     }
 
@@ -270,8 +274,8 @@ impl Snapshot {
             "configured training path disagrees with recorded identity"
         );
         ensure!(
-            self.train.bytes >= self.args.window_bytes,
-            "recorded training source is too short"
+            self.train.bytes / self.args.window_bytes >= self.args.trial_contexts,
+            "recorded training source needs at least trial_contexts complete nonoverlapping windows"
         );
         Ok(())
     }
@@ -328,7 +332,7 @@ mod runtime {
     use std::io::{BufRead, BufReader, Write};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    use rand::Rng;
+    use rand::seq::SliceRandom;
     use serde_json::{json, Value};
 
     use super::super::collective_cuda::Engine;
@@ -353,14 +357,15 @@ mod runtime {
         lifecycle_ticks: u64,
         births: u64,
         competitive_deaths: u64,
-        independent_deaths: u64,
+        birth_opportunities: u64,
+        deferred_births: u64,
         interrupted_rounds: u64,
         founders: u64,
         elapsed_seconds: f64,
     }
 
     impl Counters {
-        fn validate(&self, ecology: &Ecology) -> Result<()> {
+        fn validate(&self, ecology: &Ecology, args: &RunArgs) -> Result<()> {
             ensure!(
                 self.elapsed_seconds.is_finite() && self.elapsed_seconds >= 0.0,
                 "invalid accumulated elapsed time"
@@ -369,14 +374,18 @@ mod runtime {
                 .founders
                 .checked_add(self.births)
                 .context("birth counter overflow")?;
-            let deaths = self
-                .competitive_deaths
-                .checked_add(self.independent_deaths)
-                .context("death counter overflow")?;
             ensure!(
-                born.checked_sub(deaths) == Some(ecology.organisms.len() as u64)
+                born.checked_sub(self.competitive_deaths) == Some(ecology.organisms.len() as u64)
                     && born == ecology.next_id,
                 "cumulative population accounting failed"
+            );
+            let interval = args.trial_contexts as u64 + 1;
+            ensure!(
+                self.birth_opportunities == self.training_lives / interval
+                    && ecology.birth_credit == self.training_lives % interval
+                    && self.births.checked_add(self.deferred_births)
+                        == Some(self.birth_opportunities),
+                "cumulative evaluation-paced birth accounting failed"
             );
             Ok(())
         }
@@ -406,7 +415,8 @@ mod runtime {
             self.lifecycle_ticks += controllers as u64;
             self.births += outcome.births as u64;
             self.competitive_deaths += outcome.competitive_deaths as u64;
-            self.independent_deaths += outcome.independent_deaths as u64;
+            self.birth_opportunities += outcome.birth_opportunities as u64;
+            self.deferred_births += outcome.deferred_births as u64;
         }
     }
 
@@ -450,7 +460,9 @@ mod runtime {
 
     fn checkpoint(state: &mut Recovery, metrics: &File, events: &File) -> Result<()> {
         state.snapshot.refresh_hash()?;
-        state.counters.validate(&state.snapshot.ecology)?;
+        state
+            .counters
+            .validate(&state.snapshot.ecology, &state.snapshot.args)?;
         metrics.sync_all()?;
         events.sync_all()?;
         state.metrics_len = metrics.metadata()?.len();
@@ -462,11 +474,34 @@ mod runtime {
     fn training_source(args: &RunArgs) -> Result<(Vec<u8>, SourceIdentity)> {
         let train = load_source(&args.train)?;
         ensure!(
-            train.len() >= args.window_bytes,
-            "training needs one complete context"
+            train.len() / args.window_bytes >= args.trial_contexts,
+            "training needs at least {} complete nonoverlapping windows of {} bytes; found {} (the final incomplete tile is ignored)",
+            args.trial_contexts, args.window_bytes, train.len() / args.window_bytes
         );
         let source = identity(&args.train, &train)?;
         Ok((train, source))
+    }
+
+    /// One shuffled cycle, reconstructed from authenticated configuration and source.
+    /// Repeating the same permutation keeps every K consecutive contexts distinct,
+    /// including across cycle boundaries; the committed round is the only cursor.
+    struct TrainingWindows {
+        order: Vec<usize>,
+    }
+
+    impl TrainingWindows {
+        fn new(args: &RunArgs, source: &SourceIdentity) -> Self {
+            let source_digest = Sha256::digest(source.sha256.as_bytes());
+            let source_seed = u64::from_le_bytes(source_digest[..8].try_into().unwrap());
+            let mut rng = stream_rng(args.seed ^ WINDOW, source_seed);
+            let mut order: Vec<_> = (0..source.bytes / args.window_bytes).collect();
+            order.shuffle(&mut rng);
+            Self { order }
+        }
+
+        fn offset(&self, round: u64, window_bytes: usize) -> usize {
+            self.order[(round % self.order.len() as u64) as usize] * window_bytes
+        }
     }
 
     fn expired(start: Instant, args: &RunArgs) -> bool {
@@ -509,6 +544,16 @@ mod runtime {
         let mean = |sum: f64| if n == 0 { 0.0 } else { sum / n as f64 };
         json!({
             "population": n,
+            "trial_contexts": args.trial_contexts,
+            "protected_population": ecology.organisms.iter().filter(|o| o.evaluated_contexts < args.trial_contexts as u64).count(),
+            "replacement_eligible_population": ecology.organisms.iter().filter(|o| o.evaluated_contexts >= args.trial_contexts as u64).count(),
+            "birth_credit": ecology.birth_credit,
+            "mean_evaluated_contexts": mean(ecology.organisms.iter().map(|o| o.evaluated_contexts as f64).sum()),
+            "min_evaluated_contexts": ecology.organisms.iter().map(|o| o.evaluated_contexts).min(),
+            "max_evaluated_contexts": ecology.organisms.iter().map(|o| o.evaluated_contexts).max(),
+            "mean_selection_rank": mean(ecology.organisms.iter().map(|o| o.selection_rank()).sum()),
+            "min_selection_rank": ecology.organisms.iter().map(|o| o.selection_rank()).reduce(f64::min),
+            "max_selection_rank": ecology.organisms.iter().map(|o| o.selection_rank()).reduce(f64::max),
             "mean_age": mean(ecology.organisms.iter().map(|o| ecology.round as f64 - o.born_at).sum()),
             "mean_predictor_nodes": mean(ecology.organisms.iter().map(|o| o.genome.predictor.graph.nodes.len() as f64).sum()),
             "mean_lifecycle_nodes": mean(ecology.organisms.iter().map(|o| o.genome.life.nodes.len() as f64).sum()),
@@ -555,15 +600,7 @@ mod runtime {
                 *sum += value;
             }
         }
-        let names = [
-            "birth_weight",
-            "mutation_events",
-            "structural_probability",
-            "death_probability",
-            "maturity",
-            "cooldown",
-            "birth_phase",
-        ];
+        let names = ["mutation_events", "structural_probability"];
         Value::Object(
             names
                 .into_iter()
@@ -586,14 +623,14 @@ mod runtime {
         engine: &mut Engine,
         state: &Recovery,
         train: &[u8],
+        windows: &TrainingWindows,
         start: Instant,
     ) -> Result<Option<(Snapshot, RoundOutcome, Counters, Value)>> {
         let args = &state.snapshot.args;
         let cfg = args.ecology_config();
         let mut ecology = state.snapshot.ecology.clone();
         let plan = ecology.prepare(&cfg)?;
-        let mut rng = stream_rng(args.seed ^ WINDOW, ecology.round);
-        let offset = rng.gen_range(0..=train.len() - args.window_bytes);
+        let offset = windows.offset(ecology.round, args.window_bytes);
         let window = &train[offset..offset + args.window_bytes];
         let bodies: Vec<_> = plan
             .active_rows
@@ -617,6 +654,11 @@ mod runtime {
             return Ok(None);
         }
         let selection = ecology.record_advantages(&cfg, &plan, &advantages)?;
+        let protected_evaluated = ecology
+            .organisms
+            .iter()
+            .filter(|o| o.evaluated_contexts < args.trial_contexts as u64)
+            .count();
         let sensors = ecology.sensors(&cfg);
         let mut body_rows = vec![None; ecology.organisms.len()];
         for (row, &organism) in plan.active_rows.iter().enumerate() {
@@ -653,21 +695,25 @@ mod runtime {
         }
         let mut counters = state.counters.clone();
         counters.add_round(&outcome, window, nodes, outputs.len());
-        counters.validate(&next.ecology)?;
-        let mut rank_sums = [0.0; 3];
-        let mut event_counts = [0usize; 3];
+        counters.validate(&next.ecology, args)?;
+        let mut rank_sums = [0.0; 2];
+        let mut recent_rank_sums = [0.0; 2];
+        let mut event_counts = [0usize; 2];
         for event in &outcome.events {
             let index = match event.reason.as_str() {
                 "birth" => 0,
                 "competitive_death" => 1,
-                "independent_death" => 2,
                 _ => continue,
             };
             rank_sums[index] += event.predictive_rank;
+            recent_rank_sums[index] += event.selection_rank;
             event_counts[index] += 1;
         }
-        let mean_ranks: [Option<f64>; 3] = std::array::from_fn(|i| {
+        let mean_ranks: [Option<f64>; 2] = std::array::from_fn(|i| {
             (event_counts[i] > 0).then(|| rank_sums[i] / event_counts[i] as f64)
+        });
+        let mean_recent_ranks: [Option<f64>; 2] = std::array::from_fn(|i| {
+            (event_counts[i] > 0).then(|| recent_rank_sums[i] / event_counts[i] as f64)
         });
         let record = json!({
             "kind": "round", "round": next.ecology.round,
@@ -677,13 +723,15 @@ mod runtime {
             "turnover": {
                 "evaluated": outcome.active,
                 "births": outcome.births, "competitive_deaths": outcome.competitive_deaths,
-                "independent_deaths": outcome.independent_deaths,
-                "blocked_maturity": outcome.blocked_maturity, "blocked_cooldown": outcome.blocked_cooldown,
+                "birth_opportunities": outcome.birth_opportunities,
+                "deferred_births": outcome.deferred_births,
+                "protected_evaluated": protected_evaluated,
                 "population_before": outcome.population_before,
                 "population_after": outcome.population_after,
                 "birth_parent_mean_rank": mean_ranks[0],
                 "competitive_death_mean_rank": mean_ranks[1],
-                "independent_death_mean_rank": mean_ranks[2],
+                "birth_parent_mean_selection_rank": mean_recent_ranks[0],
+                "competitive_death_mean_selection_rank": mean_recent_ranks[1],
             },
             "advantage": {
                 "mean_bpb": if advantages.is_empty() { 0.0 } else { advantages.iter().sum::<f64>() / advantages.len() as f64 },
@@ -707,6 +755,7 @@ mod runtime {
         let start = Instant::now();
         let elapsed_before = state.counters.elapsed_seconds;
         let args = state.snapshot.args.clone();
+        let windows = TrainingWindows::new(&args, &state.snapshot.train);
         let mut metrics = journal(
             &args.run_dir.join("metrics.jsonl"),
             state.metrics_len,
@@ -768,7 +817,7 @@ mod runtime {
                     break;
                 }
                 let Some((snapshot, outcome, counters, mut record)) =
-                    advance(&mut engine, &state, &train, start)?
+                    advance(&mut engine, &state, &train, &windows, start)?
                 else {
                     state.counters.interrupted_rounds += 1;
                     state.stop_reason = Some("time_limit".into());
@@ -858,7 +907,10 @@ mod runtime {
         let manifest = json!({"schema":SCHEMA, "args":snapshot.args,
             "train":snapshot.train,
             "provenance":snapshot.provenance,
-            "selection":"free birth; guild-relative leave-one-out advantage; bounded rank-biased reproduction and mortality; no quality admission",
+            "selection":"evaluation-paced free birth; K-context replacement protection; recent mean percentile-rank-biased reproduction and quota replacement; no independent mortality or quality admission",
+            "training_sampling":{"schedule":"seeded shuffled cyclic nonoverlapping full windows",
+                "complete_windows":snapshot.train.bytes / snapshot.args.window_bytes,
+                "ignored_tail_bytes":snapshot.train.bytes % snapshot.args.window_bytes},
             "evaluation":"separate read-only experiment on explicitly supplied held-out data",
             "created_unix":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()});
         atomic_json(&snapshot.args.run_dir.join("manifest.json"), &manifest)?;
@@ -887,7 +939,9 @@ mod runtime {
             "checkpoint changed during loading"
         );
         state.snapshot.validate()?;
-        state.counters.validate(&state.snapshot.ecology)?;
+        state
+            .counters
+            .validate(&state.snapshot.ecology, &state.snapshot.args)?;
         state.snapshot.args.run_dir = run_dir;
         if let Some(additional) = additional_rounds {
             ensure!(additional > 0, "additional_rounds must be positive");
@@ -932,5 +986,115 @@ mod runtime {
             "ecology_advanced":false}))?
         );
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real CUDA; run through mlq with BITLEARN_REQUIRE_CUDA=1"]
+    fn interrupted_round_preserves_evidence_credit_and_next_sample() {
+        assert!(std::env::var_os("BITLEARN_REQUIRE_CUDA").is_some());
+        let args = RunArgs {
+            train: PathBuf::from("training-fixture.txt"),
+            run_dir: PathBuf::from("unused-fixture-run"),
+            initial_population: 2,
+            max_population: 2,
+            window_bytes: 16,
+            trial_contexts: 8,
+            graph_initial_nodes: 3,
+            life_initial_nodes: 3,
+            authority: AuthorityMode::Uniform,
+            work_per_bit: 4,
+            memory_bytes: 65_536,
+            gpu_memory_bytes: 600_000,
+            seed: 1,
+            rounds: 21,
+            time_limit_seconds: 0.0,
+            checkpoint_seconds: 30.0,
+        };
+        args.validate().unwrap();
+        let train = "Aé€𐍈Bé€".repeat(9).into_bytes();
+        let source = SourceIdentity {
+            path: args.train.clone(),
+            bytes: train.len(),
+            sha256: format!("{:x}", Sha256::digest(&train)),
+        };
+        let windows = TrainingWindows::new(&args, &source);
+        let genomes = (0..args.initial_population)
+            .map(|i| {
+                EcologicalGenome::random(
+                    &mut stream_rng(args.seed ^ FOUNDER, i as u64),
+                    &mut stream_rng(args.seed ^ AUTHORITY, i as u64),
+                    args.graph_initial_nodes,
+                    args.life_initial_nodes,
+                )
+            })
+            .collect();
+        let ecology = Ecology::new(genomes, &args.ecology_config()).unwrap();
+        let mut state = Recovery {
+            snapshot: Snapshot {
+                schema: SCHEMA,
+                args,
+                train: source,
+                ecology,
+                provenance: provenance(),
+                state_sha256: String::new(),
+            },
+            counters: Counters {
+                founders: 2,
+                ..Counters::default()
+            },
+            metrics_len: 0,
+            events_len: 0,
+            stop_reason: None,
+        };
+        let mut engine = Engine::new().unwrap();
+        let (snapshot, _, counters, _) =
+            advance(&mut engine, &state, &train, &windows, Instant::now())
+                .unwrap()
+                .unwrap();
+        state.snapshot = snapshot;
+        state.counters = counters;
+        assert_eq!(state.snapshot.ecology.birth_credit, 2);
+        assert!(state
+            .snapshot
+            .ecology
+            .organisms
+            .iter()
+            .all(|o| o.evaluated_contexts == 1));
+        state.snapshot.args.time_limit_seconds = 1.0;
+        state.snapshot.refresh_hash().unwrap();
+        let before = serde_json::to_value(&state).unwrap();
+        // Guarantee expiry at the first post-predictor boundary without timing races.
+        let expired_start = Instant::now() - std::time::Duration::from_secs(2);
+        assert!(
+            advance(&mut engine, &state, &train, &windows, expired_start)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+        state.snapshot.args.time_limit_seconds = 0.0;
+        let (actual, actual_events, actual_counters, mut actual_record) =
+            advance(&mut engine, &state, &train, &windows, Instant::now())
+                .unwrap()
+                .unwrap();
+        let mut clean_engine = Engine::new().unwrap();
+        let (expected, expected_events, expected_counters, mut expected_record) =
+            advance(&mut clean_engine, &state, &train, &windows, Instant::now())
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual.ecology).unwrap(),
+            serde_json::to_value(&expected.ecology).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(actual_events.events).unwrap(),
+            serde_json::to_value(expected_events.events).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(actual_counters).unwrap(),
+            serde_json::to_value(expected_counters).unwrap()
+        );
+        actual_record.as_object_mut().unwrap().remove("timing");
+        expected_record.as_object_mut().unwrap().remove("timing");
+        assert_eq!(actual_record, expected_record);
     }
 }

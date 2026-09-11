@@ -251,7 +251,7 @@ extern "C" __global__ void collective_advantages(
 
 static constexpr int LIFE_NODES = 32;
 static constexpr int LIFE_SENSORS = 6;
-static constexpr int LIFE_HEADS = 7;
+static constexpr int LIFE_HEADS = 2;
 
 // Lifecycle ABI: [0,32) controller index, >=32 terminal predictor index;
 // -2/-3/-4 constants as graph_common, -5-sensor_index external sensors.
@@ -304,9 +304,7 @@ extern "C" __global__ void collective_life(
         const double source = life_source(head_sources[index], next, sensors, predictor);
         const double raw = double(heads[2 * index + 1])
             + double(heads[2 * index]) * (2.0 * source - 1.0);
-        actions[index] = lane == 4 || lane == 5
-            ? fmax(raw, 0.0) + log1p(exp(-fabs(raw)))
-            : (lane == 0 ? 0.5 : 0.0) + (lane == 1 ? 64.0 : 1.0) * life_sigmoid(raw);
+        actions[index] = (lane == 0 ? 64.0 : 1.0) * life_sigmoid(raw);
     }
 }
 

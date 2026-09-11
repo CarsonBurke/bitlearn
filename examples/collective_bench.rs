@@ -1,4 +1,4 @@
-//! Frozen schema-8 quota ecology CUDA workload; queue through mlq, never a training run.
+//! Frozen schema-9 quota ecology CUDA workload; queue through mlq, never a training run.
 //! cargo run --release --example collective_bench -- --run-dir RUN --corpus TRAIN
 //!     --development HELD_OUT --reps 5 --output ecology-bench.json
 #[cfg(not(feature = "cuda"))]
@@ -286,6 +286,8 @@ mod benchmark {
                 "checkpoint":name,
                 "workload":{"snapshot_sha256":hash(&checkpoint_bytes), "state_sha256":snapshot.state_sha256,
                     "round":snapshot.ecology.round, "train":snapshot.train, "development":development_identity,
+                    "trial_contexts":snapshot.args.trial_contexts,
+                    "birth_credit":snapshot.ecology.birth_credit,
                     "window_offset":args.offset,"window_bytes":window.len(),"window_sha256":window_hash},
                 "correctness":reference,
                 "timing":{"stages":["terminal_prediction_mixture_loss_advantages", "all_controllers", "full_development"],
