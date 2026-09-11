@@ -99,14 +99,10 @@ fn controller(nodes: usize) -> LifeGenome {
         next_id: 3 + 7 * nodes as u64,
         heads: (0..CONTROL_COUNT)
             .map(|i| LifeHead {
-                source: match i {
-                    0 => LifeSource::Node(3),
-                    1 => LifeSource::Predictor(7),
-                    2 => LifeSource::Predictor(8), // deleted predictor ID
-                    3 => LifeSource::Zero,
-                    4 => LifeSource::Half,
-                    5 => LifeSource::One,
-                    _ => LifeSource::Sensor(Sensor::Advantage),
+                source: if i == 0 {
+                    LifeSource::Node(3)
+                } else {
+                    LifeSource::Predictor(7)
                 },
                 weight: i as f32 * 0.25 - 0.5,
                 bias: i as f32 * 0.125 - 0.375,
@@ -365,14 +361,16 @@ fn lifecycle_extreme_decoding_and_invalid_shapes_are_not_silently_accepted() {
         head.weight = f32::MAX;
         head.bias = -f32::MAX;
     }
-    life.heads[4].bias = f32::MAX;
-    life.heads[4].source = LifeSource::One;
+    life.heads[0].source = LifeSource::Zero;
+    life.heads[1].bias = f32::MAX;
+    life.heads[1].source = LifeSource::One;
     let initial_state = life.initial_state();
     let state = [initial_state.as_slice()];
     let sensors = [[1.0; SENSOR_COUNT]];
     let actual = engine
         .life_actions(&[&life], &state, &sensors, Some(&terminal), &[Some(0)])
         .unwrap();
+    assert_eq!(actual[0].actions.values(), [0.0, 1.0]);
     let predictor = engine.download_terminal(&terminal).unwrap();
     let expected = life
         .reference_tick(state[0], &sensors[0], &body, Some(&predictor[0]))
@@ -505,6 +503,7 @@ fn rounded_recurrent_state_survives_the_next_tick_and_checkpoint() {
         max_body_nodes: 3,
         memory_bytes: 65_536,
         window_bytes: 1,
+        trial_contexts: 8,
     };
     let mut ecology = Ecology::new(
         vec![EcologicalGenome {

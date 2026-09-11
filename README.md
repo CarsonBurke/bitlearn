@@ -64,15 +64,23 @@ all abstain: P(y) = 1/256
 predictive advantage_i = bpb(guild without i) - bpb(guild)
 ```
 
-### Scarcity, not immediate admission
+### Fair trials and capacity-paced free births
 
-Every living organism predicts on the same sampled training context. Scarcity
-is the population quota plus the existing work/storage ceilings—not a food
-balance. Birth has **no construction charge, reserve transfer, funding gate,
-or accuracy-admission test**. Below quota, children fill vacancies. At quota,
-each birth displaces a sampled living incumbent, possibly its own parent.
-Every newborn survives until its first predictive trial in the next round;
-it cannot reproduce or become a victim during its birth round.
+Every living organism predicts on the same sampled training context.
+`--trial-contexts K` (default **8**) guarantees K evaluated contexts before quota
+replacement and sets the recent-rank history length. Eight is an explicit initial
+experiment setting, **not a calibrated optimum**. Founders receive the same protection.
+After its first evaluation, a child can reproduce while still protected; no organism
+is guaranteed offspring, and newborns cannot act again within their birth round.
+
+Scarcity is the population quota and evaluation capacity—not a food balance.
+There is **no construction charge, reserve transfer, funding balance, or child
+accuracy-admission test**. Each round adds its evaluated population to an integer
+credit counter. Every **K+1 organism-evaluations** grants one birth opportunity;
+only the remainder carries forward. At quota, an opportunity needs a living
+incumbent with at least K evaluations. Otherwise it is forfeited without producing
+a child or saving a later burst. Below quota, produced children fill vacancies.
+Every produced child is admitted, even if worse. A parent can replace itself.
 
 Advantage is the whole-context leave-one-out loss difference above. Removing
 a useful contributor raises loss; removing a harmful contributor lowers it.
@@ -80,47 +88,49 @@ An empty or all-abstaining guild predicts uniform8. Being better than uniform
 does not imply being useful to the current guild. These advantages are **not
 additive credits**, Shapley values, or gradient updates.
 
-Let `r_i` be normalized rank, with 1 best, 0 worst, average ranks for exact
-ties, and .5 for a singleton. With inherited birth weight `b_i` in [.5,1.5]
-and death control `d_i` in [0,1]:
+Each context assigns percentile ranks: 1 best, 0 worst, average rank for ties,
+and .5 for a singleton. Let `s_i` be the mean of organism i's most recent
+`min(K, evaluated_contexts)` ranks:
 
 ```text
-birth intensity_i = exp(4*r_i)*b_i / mean_j(exp(4*r_j)*b_j)
-quota victim weight_i = exp(4*(1-r_i))*(.5+d_i)
-independent hazard_i = -ln(1-(.001+.999*d_i))
-                       * exp(4*(1-r_i)) / mean_j(exp(4*(1-r_j)))
+parent weight_i = exp(4*s_i)                 # every evaluated living original
+victim weight_i = exp(4*(1-s_i))             # only originals with K evaluations
 ```
 
-Victims are sampled, not deterministically culled. Birth intensity has mean
-one before phase, maturity, cooldown and intervening death. Quota mortality
-has full support: no controller can grant an elite exemption. The compulsory
-independent mortality floor prevents a guild with suppressed births and zero
-death controls from becoming immortal; certainty at `d_i=1` remains exact.
-Negative advantages still participate in selection. There is no rescue or
-automatic reseeding.
+Selection remains stochastic and uses order rather than raw score spacing.
+Old lucky or bad encounters age out; the newest context does not overwrite
+the entire selection history. This is recent guild-relative evidence, not
+proof of held-out superiority or a stationary estimate of individual quality.
+The history is evaluator metadata, not an organism-supplied learning algorithm.
+
+There is **no independent mortality** or evolved permission to suppress births.
+The environment supplies recurring opportunities, so the old compulsory-death
+defense against birth-suppressed immortality is unnecessary. Death only occurs
+when a produced child replaces an eligible incumbent. No elites or reseeding.
+At quota 1,024 and K=8, the clock grants about **114 opportunities per encounter**.
+The K+1 rate stays below the N/K trial-service ceiling, leaving capacity for
+incumbent reevaluation; it is disclosed physics, not an empirically optimal rate.
 
 Training consumes all **complete-character** terminal feedback so the lifecycle
 controller can observe final predictor state without changing any scored prediction.
 
-### Inherited, state-dependent lifecycle control
+### Inherited, state-dependent offspring variation
 
 Each genome also carries a recurrent soft-logic controller, initially eight
 nodes, with mutable connections, truth tables, retention, initial state and
 readout offsets/weights. It observes predictor terminal state and six
 normalized ecological sensors: **age, time since last reproduction,
-predictive advantage, predictive rank, crowding, and offspring count**.
+current predictive advantage, recent selection rank, crowding, and offspring count**.
 
-Seven outputs control **birth weight, mutation dose, structural-mutation
-probability, death probability, maturity, cooldown, and birth-phase offset**.
-Controllers tick after current-context advantages are recorded. They do not
-receive per-bit losses or gradients. Predictive graphs receive neither the
-ecological sensors nor automatic parameter updates.
+Only two outputs remain: **mutation dose and structural-mutation probability**.
+Death, birth weight, maturity, cooldown and birth phase are no longer inherited
+controls. Controllers tick after current evidence is recorded. Predictors receive
+neither ecological sensors nor automatic parameter updates; neither graph receives
+per-bit losses or gradients.
 
-Births follow an exponential point process after the phase offset; maturity
-and cooldown apply at actual event times. Independent death has a sampled
-within-round time. Events are chronological, with death winning exact ties.
-A dead parent cannot act later. Replacement samples only evaluated original
-incumbents, never an untested newborn.
+Birth opportunities are processed at the completed-round boundary. Parents
+and victims are sampled from still-living original residents; children wait
+until the next evaluation. This removes the old within-round timing race.
 
 Reproduction mutates the child's predictor and lifecycle genome, never the
 parent's. Offspring reset inherited controller initial state rather than
@@ -142,12 +152,12 @@ becomes rarer merely because a graph grows. No activity bonus or planted learner
 is supplied.
 
 Defaults: **64 founders**, quota **1,024**, 32 predictor nodes, eight lifecycle
-nodes, and 8-KiB contexts. Lifecycle initialization uses jittered, mutable raw
-offsets centered on birth weight `1`, mutation dose `2`, structural probability
-`.02`, death control `.001`, maturity/cooldown `1`, and phase `.5`.
-These are disclosed initialization priors. Bounds are 32 controller nodes,
-64 mutation events per birth and 64 birth attempts per parent per round.
-Maturity/cooldown blocks and realized parent/victim ranks are logged.
+nodes, 8-KiB contexts and **eight trial contexts**. Lifecycle initialization uses
+jittered, mutable raw offsets centered on mutation dose `2` and structural
+probability `.02`. These remain disclosed initialization priors.
+Bounds are 32 controller nodes and 64 mutation events per birth.
+Evaluation counts, protected residents, opportunities/deferred births, recent
+selection ranks and realized parent/victim ranks are logged.
 
 ```bash
 cargo build --release
@@ -157,27 +167,29 @@ mlq submit --name bitlearn-collective --max-parallel-runs 1 --time-limit 12m --c
   --run-dir runs/collective-example --time-limit-seconds 570
 ```
 
-Training takes one raw UTF-8 file containing at least one complete context.
-Each encounter samples a context shared by the living competitors; predictive
-advantage on that encounter drives reproduction and mortality. **There is no
-development evaluation, validation gate, champion selection or patience in the
-evolution loop.** Organisms need not encounter the entire environment.
-The run directory must be new. `--rounds` defaults to 10,000; the only automatic
-stops are the round target, native time limit and extinction, without reseeding.
-The native time limit discards an incomplete transaction.
+Training needs at least **K complete, nonoverlapping windows**: 64 KiB at the
+defaults. A seeded shuffled order cycles through full windows; any K consecutive
+encounters use distinct source windows, including across cycle boundaries.
+The final incomplete training tile is ignored and its byte count logged.
+Distinct windows are not a guarantee of statistically independent content.
+**There is no development evaluation, validation gate, champion selection or
+patience in evolution.** Organisms need not encounter the entire environment.
+The run directory must be new. `--rounds` defaults to 10,000; the native time
+limit discards an incomplete transaction. Quota replacement cannot extinguish a
+nonempty guild; an explicitly empty recovered guild stops without reseeding.
 
 `collective-resume --run-dir runs/collective-example` resumes the saved target;
 `--additional-rounds N` sets a target N rounds beyond the committed round.
-Ages, reproduction history, controller state, predictive advantages/ranks, IDs
-and namespaced RNG progression survive resume. Predictive states still reset
-per context. A finished resume repairs exports without advancing life.
+Ages, reproduction history, controller state, evaluation counts, recent rank
+histories, credit remainder, IDs and sampling position survive resume exactly.
+Predictive states reset per context. A finished resume repairs exports without advancing life.
 
-Checkpoints use **schema 8**. `initial.json` preserves the founding population;
+Checkpoints use **schema 9**. `initial.json` preserves the founding population;
 `latest.json` stores the current complete ecology and committed
 `metrics.jsonl`/`events.jsonl` offsets, not a population chosen by a held-out score.
 Resume truncates uncommitted suffixes and rebuilds TensorBoard exports. Full
 snapshot digests and source/dependency/PTX provenance reject incompatible replay.
-JSON preserves exact floating-point state. **Schema-4/5/6/7 collective runs remain
+JSON preserves exact floating-point state. **Schema-4/5/6/7/8 collective runs remain
 untouched and require their original frozen executables; no conversion exists.**
 Standalone `emerge` checkpoints are now schema 3 because shared graph mutation
 changed; its older checkpoints likewise require their frozen executable.
@@ -225,9 +237,11 @@ within-query adaptation can escape this diagnostic.
 
 `metrics.jsonl` and TensorBoard's `collective/*`, `ecology/*`, `turnover/*`,
 `actions/*`, `advantage/*` and `timing/*` expose sampled training loss,
-population/age, births/deaths, parent/victim ranks, blocked attempts and mean
-decoded controls. `events.jsonl` records stable parent/child identities, event
-times, reasons, predictive advantage/rank and mutation counts.
+population/age, evaluation counts, protection, opportunities/deferred births,
+parent/victim ranks and decoded variation controls. `events.jsonl` records stable
+parent/child IDs, boundary times, reasons, instantaneous advantage/rank, recent
+selection rank, evaluated contexts and mutation counts. Birth-event evidence
+belongs to the parent; a child starts with no inherited evaluation credit.
 Training loss varies with sampled context difficulty; it is not a held-out
 progress curve. Separate frozen evaluations measure generalization without
 feeding their results back into the ecology.
@@ -248,7 +262,7 @@ and bounds full-guild/development working sets; CUDA context storage is
 separate. Full development is chunked without changing independent-life
 boundaries or byte weighting. Traces and policy execution stay on CUDA.
 
-The current benchmark replays authenticated schema-8 initial/latest snapshots,
+The current benchmark replays authenticated schema-9 initial/latest snapshots,
 terminal prediction/leave-one-out advantages, every controller, and separately
 supplied full development:
 
@@ -264,7 +278,21 @@ It uses synchronized timings and unchanged checkpoint/result checks, not a
 training allocation or evidence that an online learner was discovered.
 See [PLAN.md](./PLAN.md#collective-predictive-contribution) for the research contract.
 
-**Schema-5 verification:** all **336 release tests passed**, zero failed or
+**Schema-9 verification:** **352 release tests passed**, none failed or skipped,
+including real CUDA and nine CLI scenarios. Recovery tests cross sampling cycles
+with nonzero history/credit, and discard a real interrupted CUDA evaluation without
+consuming the next sample. Twelve lifecycle/terminal CUDA fixtures passed
+Compute Sanitizer with zero hazards/errors/warnings. Two independent reviews found
+no concrete issues.
+
+The actual CLI correctness fixture used quota 4, K=8 and 40 synthetic-data
+encounters: 14 replacements, minimum nine evaluated contexts at death, 17
+opportunities, three deferred and credit remainder seven. Every eight consecutive
+windows were distinct. This is **implementation proof, not learning evidence**.
+Jobs 6292/6293/6294 used `max-parallel-runs=1` and hard limits 12/5/8 minutes.
+Frozen executables and proof: `runs/fair_sampling_verification_6292/`.
+
+**Historical schema-5 verification:** all **336 release tests passed**, zero failed or
 ignored, including real CUDA recurrence/credit/terminal parity and CLI recovery.
 CUDA race-checking of the seven lifecycle fixtures reported **zero hazards,
 errors or warnings**. CUDA-disabled all-targets compilation also passed.
@@ -297,7 +325,7 @@ was essentially unchanged. These are stage timings, not a measured whole-run
 speedup; source packing, allocation and the named scoring reductions are included.
 That schema-4 benchmark used 289 candidate rows and 64 × 14 independent
 8-KiB development lives. Reproduction requires its frozen before/after
-executables and benchmark source, not the current schema-8 command.
+executables and benchmark source, not the current schema-9 command.
 The archived `--compare` check required identical workloads and results. Evidence:
 [`runs/categorical_performance_20260911T000745Z/softmax-cache.json`](runs/categorical_performance_20260911T000745Z/softmax-cache.json),
 paired with `initial-baseline.json` in that directory.

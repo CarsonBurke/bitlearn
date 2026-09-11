@@ -1,26 +1,24 @@
 //! Prediction-driven quota turnover; model execution belongs to CUDA.
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+};
 
 use anyhow::{ensure, Context, Result};
-use rand::{distributions::Open01, Rng};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 use super::collective_life::LifeActions;
 use super::collective_life::{
-    EcologicalGenome, LifeOutput, MutationReport, MAX_BIRTH_ATTEMPTS, MAX_MUTATION_EVENTS,
-    SENSOR_COUNT,
+    EcologicalGenome, LifeOutput, MutationReport, MAX_MUTATION_EVENTS, SENSOR_COUNT,
 };
 use crate::rng::stream_rng;
 
-const DEATH_COIN: u64 = 0x4543_0002;
-const DEATH_TIME: u64 = 0x4543_0003;
-const BIRTH_TIME: u64 = 0x4543_0004;
+const PARENT: u64 = 0x4543_0004;
 const MUTATION: u64 = 0x4544_0000;
 const COMPETITIVE_DEATH: u64 = 0x4545_0000;
 const RANK_PRESSURE: f64 = 4.0;
-/// Compulsory independent mortality prevents a birth-suppressed guild becoming immortal.
-const BASELINE_DEATH_PROBABILITY: f64 = 0.001;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EcologyConfig {
@@ -28,12 +26,19 @@ pub struct EcologyConfig {
     pub max_body_nodes: usize,
     pub memory_bytes: usize,
     pub window_bytes: usize,
+    /// Independent evaluated contexts guaranteed before quota replacement.
+    pub trial_contexts: usize,
 }
 
 impl EcologyConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.max_population > 0, "max_population must be positive");
         ensure!(self.window_bytes > 0, "window_bytes must be positive");
+        ensure!(self.trial_contexts > 0, "trial_contexts must be positive");
+        u64::try_from(self.trial_contexts)
+            .ok()
+            .and_then(|k| k.checked_add(1))
+            .context("trial context period overflow")?;
         ensure!(
             self.max_body_nodes > 0
                 && self.max_body_nodes
@@ -41,7 +46,7 @@ impl EcologyConfig {
             "body/memory limits cannot accommodate the ecological genome"
         );
         self.max_population
-            .checked_mul(MAX_BIRTH_ATTEMPTS + 1)
+            .checked_mul(2)
             .context("event capacity overflow")?;
         Ok(())
     }
@@ -60,6 +65,19 @@ pub struct Organism {
     pub last_advantage: f64,
     /// Average tied rank, high is good. Unevaluated newborns and singletons use 0.5.
     pub last_rank: f64,
+    pub evaluated_contexts: u64,
+    /// Recent current-window percentile ranks, oldest first.
+    pub rank_history: VecDeque<f64>,
+}
+
+impl Organism {
+    pub fn selection_rank(&self) -> f64 {
+        if self.rank_history.is_empty() {
+            0.5
+        } else {
+            sum(self.rank_history.iter().copied()) / self.rank_history.len() as f64
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,6 +94,7 @@ pub struct Ecology {
     pub round: u64,
     pub next_id: u64,
     pub organisms: Vec<Organism>,
+    pub birth_credit: u64,
     #[serde(skip)]
     phase: Phase,
 }
@@ -89,6 +108,7 @@ pub struct RoundPlan {
     config: EcologyConfig,
     residents: Vec<u64>,
     next_id: u64,
+    birth_credit: u64,
 }
 
 /// Move-only receipt binding evaluated advantages/ranks to this round's residents.
@@ -97,6 +117,7 @@ pub struct Selection {
     token: Arc<()>,
     round: u64,
     scores: Vec<(f64, f64)>,
+    history: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,6 +127,8 @@ pub struct LifeEvent {
     pub time: f64,
     pub predictive_advantage: f64,
     pub predictive_rank: f64,
+    pub evaluated_contexts: u64,
+    pub selection_rank: f64,
     pub reason: String,
     pub mutation: Option<MutationReport>,
 }
@@ -118,6 +141,8 @@ impl LifeEvent {
             time,
             predictive_advantage: organism.last_advantage,
             predictive_rank: organism.last_rank,
+            evaluated_contexts: organism.evaluated_contexts,
+            selection_rank: organism.selection_rank(),
             reason: reason.into(),
             mutation: None,
         }
@@ -130,9 +155,8 @@ pub struct RoundOutcome {
     pub active: usize,
     pub births: usize,
     pub competitive_deaths: usize,
-    pub independent_deaths: usize,
-    pub blocked_maturity: usize,
-    pub blocked_cooldown: usize,
+    pub birth_opportunities: usize,
+    pub deferred_births: usize,
     pub population_before: usize,
     pub population_after: usize,
     pub events: Vec<LifeEvent>,
@@ -145,9 +169,8 @@ impl RoundOutcome {
             active: population,
             births: 0,
             competitive_deaths: 0,
-            independent_deaths: 0,
-            blocked_maturity: 0,
-            blocked_cooldown: 0,
+            birth_opportunities: 0,
+            deferred_births: 0,
             population_before: population,
             population_after: population,
             events: Vec::new(),
@@ -218,12 +241,15 @@ impl Ecology {
                 offspring: 0,
                 last_advantage: 0.0,
                 last_rank: 0.5,
+                evaluated_contexts: 0,
+                rank_history: VecDeque::new(),
             });
         }
         let ecology = Self {
             round: 0,
             next_id,
             organisms,
+            birth_credit: 0,
             phase: Phase::Idle,
         };
         ecology.validate(cfg)?;
@@ -236,14 +262,18 @@ impl Ecology {
             matches!(self.phase, Phase::Idle),
             "ecology has an incomplete round"
         );
-        self.validate_population(cfg, self.round as f64)
+        self.validate_population(cfg, self.round)
     }
 
-    fn validate_population(&self, cfg: &EcologyConfig, latest_time: f64) -> Result<()> {
+    fn validate_population(&self, cfg: &EcologyConfig, boundary: u64) -> Result<()> {
         cfg.validate()?;
         ensure!(
             self.round <= u32::MAX as u64,
             "ecology round exceeds RNG namespace"
+        );
+        ensure!(
+            self.birth_credit < cfg.trial_contexts as u64 + 1,
+            "birth credit exceeds remainder bound"
         );
         ensure!(
             self.organisms.len() <= cfg.max_population,
@@ -266,13 +296,38 @@ impl Ecology {
                 "invalid predictive selection state"
             );
             ensure!(
-                nonnegative(organism.born_at) && organism.born_at <= latest_time,
-                "invalid organism birth time"
+                nonnegative(organism.born_at)
+                    && organism.born_at.fract() == 0.0
+                    && organism.born_at <= boundary as f64,
+                "invalid organism birth boundary"
+            );
+            ensure!(
+                organism.evaluated_contexts == boundary - organism.born_at as u64,
+                "evaluation count disagrees with birth boundary"
+            );
+            ensure!(
+                organism.rank_history.len()
+                    == organism.evaluated_contexts.min(cfg.trial_contexts as u64) as usize
+                    && organism
+                        .rank_history
+                        .iter()
+                        .all(|rank| rank.is_finite() && (0.0..=1.0).contains(rank)),
+                "invalid recent rank history"
+            );
+            ensure!(
+                organism
+                    .rank_history
+                    .back()
+                    .is_none_or(|&rank| rank == organism.last_rank)
+                    && (organism.evaluated_contexts != 0
+                        || (organism.last_rank == 0.5 && organism.last_advantage == 0.0)),
+                "latest selection evidence disagrees with history"
             );
             ensure!(
                 organism.last_birth.is_none_or(|time| time.is_finite()
-                    && time >= organism.born_at
-                    && time <= latest_time),
+                    && time.fract() == 0.0
+                    && time > organism.born_at
+                    && time <= boundary as f64),
                 "invalid reproduction time"
             );
             ensure!(
@@ -292,7 +347,7 @@ impl Ecology {
         Ok(())
     }
 
-    fn check_plan(&self, cfg: &EcologyConfig, plan: &RoundPlan) -> Result<()> {
+    fn check_plan(&self, cfg: &EcologyConfig, plan: &RoundPlan, boundary: u64) -> Result<()> {
         ensure!(
             self.round == plan.round && *cfg == plan.config,
             "round/configuration mismatch"
@@ -303,6 +358,7 @@ impl Ecology {
         );
         ensure!(
             self.next_id == plan.next_id
+                && self.birth_credit == plan.birth_credit
                 && plan
                     .residents
                     .iter()
@@ -310,7 +366,7 @@ impl Ecology {
                     .eq(self.organisms.iter().map(|o| o.id)),
             "resident identity changed during round"
         );
-        self.validate_population(cfg, self.round as f64)
+        self.validate_population(cfg, boundary)
     }
 
     pub fn prepare(&mut self, cfg: &EcologyConfig) -> Result<RoundPlan> {
@@ -324,6 +380,7 @@ impl Ecology {
             config: cfg.clone(),
             residents: self.organisms.iter().map(|o| o.id).collect(),
             next_id: self.next_id,
+            birth_credit: self.birth_credit,
         };
         self.phase = Phase::Prepared(token);
         Ok(plan)
@@ -339,7 +396,7 @@ impl Ecology {
             matches!(&self.phase, Phase::Prepared(token) if Arc::ptr_eq(token, &plan.token)),
             "selection requires this ecology's prepared round"
         );
-        self.check_plan(cfg, plan)?;
+        self.check_plan(cfg, plan, self.round)?;
         ensure!(
             advantages.len() == plan.active_rows.len() && advantages.iter().all(|v| v.is_finite()),
             "advantages must be finite and aligned with prediction rows"
@@ -349,12 +406,22 @@ impl Ecology {
         for (organism, &(advantage, rank)) in self.organisms.iter_mut().zip(&scores) {
             organism.last_advantage = advantage;
             organism.last_rank = rank;
+            organism.evaluated_contexts += 1;
+            if organism.rank_history.len() == cfg.trial_contexts {
+                organism.rank_history.pop_front();
+            }
+            organism.rank_history.push_back(rank);
         }
         self.phase = Phase::Evaluated(Arc::clone(&plan.token));
         Ok(Selection {
             token: Arc::clone(&plan.token),
             round: self.round,
             scores,
+            history: self
+                .organisms
+                .iter()
+                .flat_map(|o| o.rank_history.iter().copied())
+                .collect(),
         })
     }
 
@@ -369,7 +436,7 @@ impl Ecology {
                     ratio(age),
                     ratio(since_birth),
                     (0.5 + 0.5 * (o.last_advantage / (1.0 + o.last_advantage.abs()))) as f32,
-                    o.last_rank as f32,
+                    o.selection_rank() as f32,
                     (self.organisms.len() as f64 / cfg.max_population as f64) as f32,
                     ratio(o.offspring as f64),
                 ]
@@ -394,13 +461,20 @@ impl Ecology {
         // A consumed, failed finish cannot be retried/checkpointed. The runner discards
         // its staged clone, including when subsequent device development fails.
         self.phase = Phase::Failed;
-        self.check_plan(cfg, &plan)?;
+        self.check_plan(cfg, &plan, self.round + 1)?;
         ensure!(
             selection.scores.iter().copied().eq(self
                 .organisms
                 .iter()
                 .map(|o| (o.last_advantage, o.last_rank))),
             "selection state changed after evaluation"
+        );
+        ensure!(
+            selection.history.iter().copied().eq(self
+                .organisms
+                .iter()
+                .flat_map(|o| o.rank_history.iter().copied())),
+            "recent selection history changed after evaluation"
         );
         ensure!(
             outputs.len() == self.organisms.len(),
@@ -414,77 +488,99 @@ impl Ecology {
                 "invalid updated controller state"
             );
         }
-        let pressure = SelectionPressure::new(&self.organisms, outputs);
-        let scheduled = schedule(self.round, &self.organisms, outputs, &pressure, seed);
+        let total = self.birth_credit as u128 + self.organisms.len() as u128;
+        let period = cfg.trial_contexts as u128 + 1;
         let mut outcome = RoundOutcome::new(self.round, self.organisms.len());
+        outcome.birth_opportunities = (total / period) as usize;
+        self.birth_credit = (total % period) as u64;
         for (organism, output) in self.organisms.iter_mut().zip(outputs) {
             organism.controller_state.clone_from(&output.state);
         }
-        self.apply_events(cfg, outputs, &pressure, seed, &scheduled, &mut outcome)?;
+        self.apply_opportunities(cfg, outputs, seed, &mut outcome)?;
         ensure!(
             outcome
                 .population_before
                 .checked_add(outcome.births)
                 .and_then(|n| n.checked_sub(outcome.competitive_deaths))
-                .and_then(|n| n.checked_sub(outcome.independent_deaths))
                 == Some(outcome.population_after),
             "population ledger failed conservation"
         );
-        self.validate_population(cfg, self.round as f64 + 1.0)?;
+        ensure!(
+            outcome.births + outcome.deferred_births == outcome.birth_opportunities,
+            "birth opportunity ledger failed conservation"
+        );
+        self.validate_population(cfg, self.round + 1)?;
         self.round = self.round.checked_add(1).context("round overflow")?;
         self.phase = Phase::Idle;
         Ok(outcome)
     }
 
-    fn apply_events(
+    fn apply_opportunities(
         &mut self,
         cfg: &EcologyConfig,
         outputs: &[LifeOutput],
-        pressure: &SelectionPressure,
         seed: u64,
-        scheduled: &[ScheduledEvent],
         outcome: &mut RoundOutcome,
     ) -> Result<()> {
-        // Original rows stay stable until the batch ends. Newborns have no scheduled
-        // events or victim weight: every admitted child survives to its first trial.
+        if outcome.birth_opportunities == 0 {
+            return Ok(());
+        }
+        if self.organisms.len() == cfg.max_population
+            && !self
+                .organisms
+                .iter()
+                .any(|o| o.evaluated_contexts >= cfg.trial_contexts as u64)
+        {
+            outcome.deferred_births = outcome.birth_opportunities;
+            return Ok(());
+        }
+        self.organisms.reserve(outcome.birth_opportunities);
+        outcome.events.reserve(outcome.birth_opportunities * 2);
+        // Rows and weights are fixed for this batch; children never enter either lottery.
         let originals = self.organisms.len();
         let mut dead = vec![false; originals];
+        let mut parent_weights = Vec::with_capacity(originals);
+        let mut victim_weights = Vec::with_capacity(originals);
+        for organism in &self.organisms {
+            let rank = organism.selection_rank();
+            parent_weights.push((RANK_PRESSURE * rank).exp());
+            victim_weights.push(
+                if organism.evaluated_contexts >= cfg.trial_contexts as u64 {
+                    (RANK_PRESSURE * (1.0 - rank)).exp()
+                } else {
+                    0.0
+                },
+            );
+        }
         let mut living = originals;
-        for event in scheduled {
-            let row = event.row;
-            if dead[row] {
-                continue;
-            }
-            if event.death {
-                outcome.events.push(LifeEvent::new(
-                    &self.organisms[row],
-                    event.time,
-                    "independent_death",
-                ));
-                dead[row] = true;
-                living -= 1;
-                outcome.independent_deaths += 1;
-                continue;
-            }
-            let actions = &outputs[row].actions;
+        let time = (self.round + 1) as f64;
+        let root = seed ^ (self.round << 32);
+        for ordinal in 0..outcome.birth_opportunities {
+            // Decide admission before inheritance or mutation. A forfeited opportunity
+            // never creates a child, spends an ID, or accumulates for a later burst.
+            let victim = if living == cfg.max_population {
+                let Some(victim) = sample_weighted(
+                    &victim_weights,
+                    &dead,
+                    &mut stream_rng(root ^ COMPETITIVE_DEATH, ordinal as u64),
+                ) else {
+                    outcome.deferred_births += outcome.birth_opportunities - ordinal;
+                    break;
+                };
+                Some(victim)
+            } else {
+                None
+            };
+            let Some(row) = sample_weighted(
+                &parent_weights,
+                &dead,
+                &mut stream_rng(root ^ PARENT, ordinal as u64),
+            ) else {
+                outcome.deferred_births += outcome.birth_opportunities - ordinal;
+                break;
+            };
             let parent = &self.organisms[row];
-            if event.time - parent.born_at < actions.maturity {
-                outcome.blocked_maturity += 1;
-                outcome
-                    .events
-                    .push(LifeEvent::new(parent, event.time, "immature"));
-                continue;
-            }
-            if parent
-                .last_birth
-                .is_some_and(|time| event.time - time < actions.cooldown)
-            {
-                outcome.blocked_cooldown += 1;
-                outcome
-                    .events
-                    .push(LifeEvent::new(parent, event.time, "cooldown"));
-                continue;
-            }
+            let actions = &outputs[row].actions;
             let child_id = self.next_id;
             let next_id = child_id
                 .checked_add(1)
@@ -497,10 +593,7 @@ impl Ecology {
             // Capture inheritance before replacement: the parent itself is eligible.
             let mut genome = parent.genome.clone();
             let mutation = genome.mutate(
-                &mut stream_rng(
-                    seed ^ (MUTATION + event.ordinal as u64) ^ (self.round << 32),
-                    parent_id,
-                ),
+                &mut stream_rng(root ^ MUTATION, ordinal as u64),
                 cfg.max_body_nodes,
                 actions.mutation_events,
                 actions.structural_probability,
@@ -515,25 +608,18 @@ impl Ecology {
                 parent_id: Some(parent_id),
                 controller_state: genome.life.initial_state(),
                 genome,
-                born_at: event.time,
+                born_at: time,
                 last_birth: None,
                 offspring: 0,
                 last_advantage: 0.0,
                 last_rank: 0.5,
+                evaluated_contexts: 0,
+                rank_history: VecDeque::new(),
             };
-            if living == cfg.max_population {
-                let victim = sample_victim(
-                    &pressure.death_weights,
-                    &dead,
-                    &mut stream_rng(
-                        seed ^ (COMPETITIVE_DEATH + event.ordinal as u64) ^ (self.round << 32),
-                        parent_id,
-                    ),
-                )
-                .context("full population has no evaluated incumbent")?;
+            if let Some(victim) = victim {
                 outcome.events.push(LifeEvent::new(
                     &self.organisms[victim],
-                    event.time,
+                    time,
                     "competitive_death",
                 ));
                 dead[victim] = true;
@@ -541,9 +627,9 @@ impl Ecology {
                 outcome.competitive_deaths += 1;
             }
             let parent = &mut self.organisms[row];
-            parent.last_birth = Some(event.time);
+            parent.last_birth = Some(time);
             parent.offspring = offspring;
-            let mut record = LifeEvent::new(parent, event.time, "birth");
+            let mut record = LifeEvent::new(parent, time, "birth");
             record.organism_id = child.id;
             record.parent_id = child.parent_id;
             record.mutation = Some(mutation);
@@ -568,66 +654,18 @@ impl Ecology {
     }
 }
 
-struct SelectionPressure {
-    birth_rates: Vec<f64>,
-    death_weights: Vec<f64>,
-    independent_probabilities: Vec<f64>,
-}
-
-impl SelectionPressure {
-    fn new(organisms: &[Organism], outputs: &[LifeOutput]) -> Self {
-        let mut birth_rates: Vec<_> = organisms
-            .iter()
-            .zip(outputs)
-            .map(|(o, output)| (RANK_PRESSURE * o.last_rank).exp() * output.actions.birth_weight)
-            .collect();
-        let reverse: Vec<_> = organisms
-            .iter()
-            .map(|o| (RANK_PRESSURE * (1.0 - o.last_rank)).exp())
-            .collect();
-        let mut death_weights = Vec::with_capacity(organisms.len());
-        let mut independent_probabilities = Vec::with_capacity(organisms.len());
-        if !organisms.is_empty() {
-            let birth_mean = sum(birth_rates.iter().copied()) / organisms.len() as f64;
-            let reverse_mean = sum(reverse.iter().copied()) / organisms.len() as f64;
-            for rate in &mut birth_rates {
-                *rate /= birth_mean;
-            }
-            for (reverse, output) in reverse.into_iter().zip(outputs) {
-                let probability = output.actions.death_probability;
-                // A bounded controller modulates, but cannot zero, compulsory risk.
-                death_weights.push(reverse * (0.5 + probability));
-                // Even a controller at zero cannot suppress the independent hazard.
-                let probability =
-                    BASELINE_DEATH_PROBABILITY + (1.0 - BASELINE_DEATH_PROBABILITY) * probability;
-                // Scale the hazard, not the probability: valid at both endpoints.
-                independent_probabilities.push(if probability == 1.0 {
-                    1.0
-                } else {
-                    -((-probability).ln_1p() * (reverse / reverse_mean)).exp_m1()
-                });
-            }
-        }
-        Self {
-            birth_rates,
-            death_weights,
-            independent_probabilities,
-        }
-    }
-}
-
-fn sample_victim(weights: &[f64], dead: &[bool], rng: &mut impl Rng) -> Option<usize> {
+fn sample_weighted(weights: &[f64], dead: &[bool], rng: &mut impl Rng) -> Option<usize> {
     let total = sum(weights
         .iter()
         .zip(dead)
-        .filter_map(|(&w, &d)| (!d).then_some(w)));
+        .filter_map(|(&weight, &is_dead)| (!is_dead).then_some(weight)));
     if total == 0.0 {
         return None;
     }
     let mut target = rng.gen::<f64>() * total;
     let mut last = None;
     for (row, (&weight, &is_dead)) in weights.iter().zip(dead).enumerate() {
-        if is_dead {
+        if is_dead || weight == 0.0 {
             continue;
         }
         last = Some(row);
@@ -640,72 +678,6 @@ fn sample_victim(weights: &[f64], dead: &[bool], rng: &mut impl Rng) -> Option<u
     last
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ScheduledEvent {
-    time: f64,
-    death: bool,
-    id: u64,
-    row: usize,
-    ordinal: usize,
-}
-
-fn schedule(
-    round: u64,
-    organisms: &[Organism],
-    outputs: &[LifeOutput],
-    pressure: &SelectionPressure,
-    seed: u64,
-) -> Vec<ScheduledEvent> {
-    let mut events = Vec::new();
-    let root = seed ^ (round << 32);
-    for (row, (organism, output)) in organisms.iter().zip(outputs).enumerate() {
-        let actions = &output.actions;
-        if stream_rng(root ^ DEATH_COIN, organism.id)
-            .gen_bool(pressure.independent_probabilities[row])
-        {
-            events.push(ScheduledEvent {
-                time: round as f64 + stream_rng(root ^ DEATH_TIME, organism.id).gen::<f64>(),
-                death: true,
-                id: organism.id,
-                row,
-                ordinal: 0,
-            });
-        }
-        let mut rng = stream_rng(root ^ BIRTH_TIME, organism.id);
-        let mut offset = actions.birth_phase;
-        for ordinal in 0..MAX_BIRTH_ATTEMPTS {
-            let uniform: f64 = rng.sample(Open01);
-            offset += -uniform.ln() / pressure.birth_rates[row];
-            if offset >= 1.0 {
-                break;
-            }
-            let time = round as f64 + offset;
-            if time >= round as f64 + 1.0 {
-                break;
-            }
-            events.push(ScheduledEvent {
-                time,
-                death: false,
-                id: organism.id,
-                row,
-                ordinal,
-            });
-        }
-    }
-    sort_events(&mut events);
-    events
-}
-
-fn sort_events(events: &mut [ScheduledEvent]) {
-    events.sort_by(|a, b| {
-        a.time
-            .total_cmp(&b.time)
-            .then_with(|| b.death.cmp(&a.death))
-            .then_with(|| a.id.cmp(&b.id))
-            .then_with(|| a.ordinal.cmp(&b.ordinal))
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,6 +688,7 @@ mod tests {
             max_body_nodes: 8,
             memory_bytes: 65_536,
             window_bytes: 8192,
+            trial_contexts: 4,
         }
     }
 
@@ -737,7 +710,7 @@ mod tests {
     }
 
     fn actions() -> LifeActions {
-        LifeActions::from_values([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        LifeActions::from_values([0.0, 0.0])
     }
 
     fn outputs(ecology: &Ecology, actions: LifeActions) -> Vec<LifeOutput> {
@@ -761,50 +734,18 @@ mod tests {
         let plan = ecology.prepare(cfg).unwrap();
         let selection = ecology.record_advantages(cfg, &plan, advantages).unwrap();
         let tick = outputs(ecology, actions);
-        ecology.finish(cfg, plan, selection, &tick, seed).unwrap()
-    }
-
-    fn birth(row: usize, time: f64, ordinal: usize) -> ScheduledEvent {
-        ScheduledEvent {
-            time,
-            death: false,
-            id: row as u64,
-            row,
-            ordinal,
-        }
-    }
-
-    fn death(row: usize, time: f64) -> ScheduledEvent {
-        ScheduledEvent {
-            death: true,
-            ..birth(row, time, 0)
-        }
-    }
-
-    fn apply(
-        ecology: &mut Ecology,
-        cfg: &EcologyConfig,
-        tick: &[LifeOutput],
-        seed: u64,
-        mut events: Vec<ScheduledEvent>,
-    ) -> RoundOutcome {
-        sort_events(&mut events);
-        let pressure = SelectionPressure::new(&ecology.organisms, tick);
-        let mut outcome = RoundOutcome::new(ecology.round, ecology.organisms.len());
-        ecology
-            .apply_events(cfg, tick, &pressure, seed, &events, &mut outcome)
-            .unwrap();
+        let outcome = ecology.finish(cfg, plan, selection, &tick, seed).unwrap();
         assert_eq!(
             outcome.population_after,
-            outcome.population_before + outcome.births
-                - outcome.competitive_deaths
-                - outcome.independent_deaths
+            outcome.population_before + outcome.births - outcome.competitive_deaths
+        );
+        assert_eq!(
+            outcome.births + outcome.deferred_births,
+            outcome.birth_opportunities
         );
         assert!(outcome.population_after <= cfg.max_population);
-        assert!(outcome
-            .events
-            .windows(2)
-            .all(|pair| pair[0].time <= pair[1].time));
+        assert!(ecology.birth_credit <= cfg.trial_contexts as u64);
+        ecology.validate(cfg).unwrap();
         outcome
     }
 
@@ -821,456 +762,315 @@ mod tests {
     }
 
     #[test]
-    fn every_resident_predicts_and_receives_current_advantage_sensors() {
-        let cfg = config();
-        let mut ecology = founders(3, &cfg);
-        let mut quiet = actions();
-        quiet.birth_phase = 1.0;
-        ecology.organisms[0].last_rank = 0.0;
-        ecology.organisms[2].last_rank = 1.0;
-        let tick = outputs(&ecology, quiet);
-        let pressure = SelectionPressure::new(&ecology.organisms, &tick);
-        let seed = (0..100)
-            .find(|&seed| schedule(0, &ecology.organisms, &tick, &pressure, seed).is_empty())
-            .unwrap();
-        complete(&mut ecology, &cfg, &[-2.0, 0.0, 2.0], quiet, seed);
-        let plan = ecology.prepare(&cfg).unwrap();
-        assert_eq!(plan.active_rows, vec![0, 1, 2]);
-        let selection = ecology
-            .record_advantages(&cfg, &plan, &[-f64::MAX, 0.0, f64::MAX])
-            .unwrap();
-        let sensors = ecology.sensors(&cfg);
-        assert_eq!(sensors[0], [0.5, 0.5, 0.0, 0.0, 3.0 / 16.0, 0.0]);
-        assert_eq!(sensors[1][2..4], [0.5, 0.5]);
-        assert_eq!(sensors[2][2..4], [1.0, 1.0]);
-        assert!(sensors
+    fn adverse_first_samples_cannot_remove_founders_until_the_exact_floor() {
+        let cfg = EcologyConfig {
+            max_population: 10,
+            ..config()
+        };
+        let mut ecology = founders(10, &cfg);
+        let advantages: Vec<_> = (0..10).map(|i| i as f64 - 100.0).collect();
+        for round in 1..cfg.trial_contexts {
+            let outcome = complete(&mut ecology, &cfg, &advantages, actions(), 17);
+            assert_eq!(
+                (outcome.birth_opportunities, outcome.deferred_births),
+                (2, 2)
+            );
+            assert_eq!((outcome.births, outcome.competitive_deaths), (0, 0));
+            assert!(ecology
+                .organisms
+                .iter()
+                .enumerate()
+                .all(|(i, o)| o.id == i as u64 && o.evaluated_contexts == round as u64));
+        }
+        let outcome = complete(&mut ecology, &cfg, &advantages, actions(), 17);
+        assert_eq!((outcome.births, outcome.competitive_deaths), (2, 2));
+        assert!(outcome
+            .events
             .iter()
-            .flatten()
-            .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
-        let tick = outputs(&ecology, quiet);
-        ecology.finish(&cfg, plan, selection, &tick, 8).unwrap();
+            .all(|e| e.evaluated_contexts == 4 && e.time == 4.0));
+        assert_eq!(ecology.organisms.iter().filter(|o| o.id < 10).count(), 8);
         assert!(ecology
             .organisms
             .iter()
-            .all(|o| o.controller_state == vec![0.875]));
+            .filter(|o| o.id >= 10)
+            .all(|o| o.evaluated_contexts == 0 && o.rank_history.is_empty()));
     }
 
     #[test]
-    fn predictive_rank_dominates_controller_extremes_and_every_victim_has_support() {
-        let cfg = config();
-        let mut ecology = founders(2, &cfg);
-        let plan = ecology.prepare(&cfg).unwrap();
-        ecology
-            .record_advantages(&cfg, &plan, &[-10.0, -1.0])
-            .unwrap();
-        let mut tick = outputs(&ecology, actions());
-        tick[0].actions.birth_weight = 1.5;
-        tick[0].actions.death_probability = 0.0;
-        tick[1].actions.birth_weight = 0.5;
-        tick[1].actions.death_probability = 1.0;
-        let pressure = SelectionPressure::new(&ecology.organisms, &tick);
-        assert!(pressure.birth_rates[1] > 18.0 * pressure.birth_rates[0]);
-        assert!(pressure.death_weights[0] > 18.0 * pressure.death_weights[1]);
-        assert!((sum(pressure.birth_rates.iter().copied()) - 2.0).abs() < 1e-14);
-        for poor in [0.0, 1.0] {
-            for good in [0.0, 1.0] {
-                tick[0].actions.death_probability = poor;
-                tick[1].actions.death_probability = good;
-                let pressure = SelectionPressure::new(&ecology.organisms, &tick);
-                assert!(pressure
-                    .death_weights
-                    .iter()
-                    .all(|w| *w > 0.0 && w.is_finite()));
-                let mut counts = [0; 2];
-                let mut rng = stream_rng(711, 0);
-                for _ in 0..8192 {
-                    counts[sample_victim(&pressure.death_weights, &[false, false], &mut rng)
-                        .unwrap()] += 1;
-                }
-                assert!(counts[0] > 10 * counts[1]);
-                assert!(
-                    counts[1] > 10,
-                    "even the protected incumbent must remain replaceable"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn better_predictors_have_more_actual_offspring_and_less_independent_mortality() {
-        let cfg = config();
-        let mut template = founders(2, &cfg);
-        template.organisms[0].last_rank = 0.0;
-        template.organisms[1].last_rank = 1.0;
-        let mut controls = actions();
-        controls.death_probability = 0.25;
-        let tick = outputs(&template, controls);
-        let pressure = SelectionPressure::new(&template.organisms, &tick);
-        assert!(
-            pressure.independent_probabilities[0] > 20.0 * pressure.independent_probabilities[1]
+    fn trial_parents_reproduce_without_quality_admission_and_children_reset_state() {
+        let cfg = EcologyConfig {
+            trial_contexts: 8,
+            ..config()
+        };
+        let mut ecology = founders(5, &cfg);
+        let inherited: Vec<_> = ecology.organisms.iter().map(|o| o.genome.clone()).collect();
+        let controls = LifeActions::from_values([MAX_MUTATION_EVENTS, 1.0]);
+        complete(&mut ecology, &cfg, &[-100.0; 5], controls, 27);
+        let outcome = complete(&mut ecology, &cfg, &[-100.0; 5], controls, 27);
+        assert_eq!((outcome.births, outcome.competitive_deaths), (1, 0));
+        let event = &outcome.events[0];
+        assert_eq!((event.evaluated_contexts, event.selection_rank), (2, 0.5));
+        assert_eq!(event.predictive_advantage, -100.0);
+        assert_eq!(
+            event.mutation.as_ref().unwrap().events,
+            MAX_MUTATION_EVENTS as usize
         );
-        let mut births = [0; 2];
-        let mut deaths = [0; 2];
-        for seed in 0..2048 {
-            let mut ecology = template.clone();
-            let scheduled = schedule(0, &ecology.organisms, &tick, &pressure, seed);
-            let outcome = apply(&mut ecology, &cfg, &tick, seed, scheduled);
-            for event in outcome.events {
-                if event.reason == "birth" {
-                    births[event.parent_id.unwrap() as usize] += 1;
-                } else if event.reason == "independent_death" {
-                    deaths[event.organism_id as usize] += 1;
-                }
-            }
-        }
-        assert!(births[1] > 20 * births[0]);
-        assert!(deaths[0] > 15 * deaths[1]);
+        let child = ecology.organisms.last().unwrap();
+        let parent_id = child.parent_id.unwrap() as usize;
+        assert_ne!(child.genome, inherited[parent_id]);
+        assert_eq!(ecology.organisms[parent_id].genome, inherited[parent_id]);
+        assert_eq!(ecology.organisms[parent_id].offspring, 1);
+        assert_eq!(ecology.organisms[parent_id].controller_state, vec![0.875]);
+        assert_eq!(child.controller_state, child.genome.life.initial_state());
+        assert_eq!(
+            (child.evaluated_contexts, child.offspring, child.last_birth),
+            (0, 0, None)
+        );
+        assert_eq!(child.selection_rank(), 0.5);
     }
 
     #[test]
-    fn tied_and_singleton_pressure_is_neutral_even_for_negative_advantages() {
-        let cfg = config();
-        for count in [0, 1, 4] {
-            let mut ecology = founders(count, &cfg);
-            let plan = ecology.prepare(&cfg).unwrap();
-            ecology
-                .record_advantages(&cfg, &plan, &vec![-9.0; count])
-                .unwrap();
-            let mut controls = actions();
-            controls.death_probability = 0.3;
-            let pressure = SelectionPressure::new(&ecology.organisms, &outputs(&ecology, controls));
-            assert_eq!(pressure.birth_rates, vec![1.0; count]);
-            assert!(pressure
-                .independent_probabilities
-                .iter()
-                .all(|p| (*p - 0.3007).abs() < 1e-14));
-            assert!(pressure.death_weights.windows(2).all(|w| w[0] == w[1]));
-        }
-    }
-
-    #[test]
-    fn negative_contributor_grows_freely_with_mutated_children_and_no_accuracy_admission() {
-        let cfg = config();
-        let mut ecology = founders(1, &cfg);
-        ecology.organisms[0].last_advantage = -100.0;
-        let inherited = ecology.organisms[0].genome.clone();
-        let mut controls = actions();
-        controls.mutation_events = MAX_MUTATION_EVENTS;
-        controls.structural_probability = 1.0;
-        let tick = outputs(&ecology, controls);
-        let outcome = apply(
+    fn no_mature_victim_defers_before_constructing_or_mutating_a_child() {
+        let cfg = EcologyConfig {
+            max_population: 10,
+            ..config()
+        };
+        let mut ecology = founders(10, &cfg);
+        // Constructing even one child would fail on the exhausted ID.
+        ecology.next_id = u64::MAX;
+        let genomes: Vec<_> = ecology.organisms.iter().map(|o| o.genome.clone()).collect();
+        let outcome = complete(
             &mut ecology,
             &cfg,
-            &tick,
-            27,
-            vec![birth(0, 0.25, 0), birth(0, 0.75, 1)],
+            &[0.0; 10],
+            LifeActions::from_values([MAX_MUTATION_EVENTS, 1.0]),
+            1,
         );
-        assert_eq!((outcome.births, outcome.competitive_deaths), (2, 0));
-        assert_eq!(ecology.organisms[0].genome, inherited);
-        assert_eq!(ecology.organisms[0].offspring, 2);
-        assert_eq!(ecology.organisms[0].last_birth, Some(0.75));
-        for child in &ecology.organisms[1..] {
-            assert_eq!(child.parent_id, Some(0));
-            assert_ne!(child.genome, inherited);
-            assert_eq!(child.controller_state, child.genome.life.initial_state());
-            assert_eq!(child.offspring, 0);
-            assert_eq!(child.last_birth, None);
-        }
-        assert!(outcome.events.iter().all(|e| e.reason == "birth"
-            && e.predictive_advantage == -100.0
-            && e.predictive_rank == 0.5
-            && e.mutation.as_ref().unwrap().events == MAX_MUTATION_EVENTS as usize));
+        assert_eq!(
+            (outcome.birth_opportunities, outcome.deferred_births),
+            (2, 2)
+        );
+        assert_eq!(outcome.births, 0);
+        assert!(outcome.events.is_empty());
+        assert_eq!(ecology.next_id, u64::MAX);
+        assert_eq!(ecology.birth_credit, 0);
+        assert!(ecology
+            .organisms
+            .iter()
+            .zip(genomes)
+            .all(|(o, genome)| o.genome == genome && o.offspring == 0));
     }
 
     #[test]
-    fn quota_one_allows_parent_replacement_and_child_first_trial() {
+    fn children_get_full_trials_and_never_parent_or_die_in_the_birth_round() {
+        let cfg = EcologyConfig {
+            max_population: 9,
+            trial_contexts: 2,
+            ..config()
+        };
+        let mut ecology = founders(7, &cfg);
+        let mut total_births = 0;
+        for round in 0..40 {
+            let originals: HashSet<_> = ecology.organisms.iter().map(|o| o.id).collect();
+            let advantages: Vec<_> = ecology
+                .organisms
+                .iter()
+                .map(|o| if o.parent_id.is_some() { -1000.0 } else { 1.0 })
+                .collect();
+            let outcome = complete(&mut ecology, &cfg, &advantages, actions(), 19);
+            total_births += outcome.births;
+            let mut dead = HashSet::new();
+            let mut paired_victim = None;
+            for event in &outcome.events {
+                assert_eq!(event.time, (round + 1) as f64);
+                if event.reason == "competitive_death" {
+                    assert!(originals.contains(&event.organism_id));
+                    assert!(dead.insert(event.organism_id));
+                    assert!(event.evaluated_contexts >= cfg.trial_contexts as u64);
+                    paired_victim = Some(event.organism_id);
+                } else {
+                    let parent = event.parent_id.unwrap();
+                    assert!(originals.contains(&parent));
+                    assert!(!dead.contains(&parent) || paired_victim == Some(parent));
+                    paired_victim = None;
+                    assert!(ecology.organisms.iter().any(|o| o.id == event.organism_id
+                        && o.evaluated_contexts == 0
+                        && o.offspring == 0));
+                }
+            }
+        }
+        assert!(total_births > 40);
+        assert_eq!(ecology.organisms.len(), cfg.max_population);
+    }
+
+    #[test]
+    fn small_populations_accumulate_fractional_credit_and_allow_self_replacement() {
         let cfg = EcologyConfig {
             max_population: 1,
             ..config()
         };
         let mut ecology = founders(1, &cfg);
-        let parent_genome = ecology.organisms[0].genome.clone();
-        let tick = outputs(&ecology, actions());
-        let outcome = apply(
-            &mut ecology,
-            &cfg,
-            &tick,
-            1,
-            vec![birth(0, 0.25, 0), birth(0, 0.5, 1), death(0, 0.75)],
-        );
-        assert_eq!(
-            (
-                outcome.births,
-                outcome.competitive_deaths,
-                outcome.independent_deaths
-            ),
-            (1, 1, 0)
-        );
-        assert_eq!(outcome.events[0].reason, "competitive_death");
-        assert_eq!(outcome.events[1].reason, "birth");
-        assert_eq!(outcome.events[0].time, outcome.events[1].time);
+        let inherited = ecology.organisms[0].genome.clone();
+        for round in 1..=4 {
+            let outcome = complete(&mut ecology, &cfg, &[-1000.0], actions(), 11);
+            assert_eq!(outcome.birth_opportunities, 0);
+            assert_eq!(ecology.birth_credit, round);
+            assert_eq!(ecology.organisms[0].id, 0);
+        }
+        let outcome = complete(&mut ecology, &cfg, &[-1000.0], actions(), 11);
+        assert_eq!((outcome.births, outcome.competitive_deaths), (1, 1));
+        assert_eq!(outcome.events[0].evaluated_contexts, 5);
+        assert_eq!(ecology.birth_credit, 0);
         assert_eq!(ecology.organisms[0].id, 1);
         assert_eq!(ecology.organisms[0].parent_id, Some(0));
-        assert_eq!(ecology.organisms[0].genome, parent_genome);
-        ecology.round = 1;
-        let plan = ecology.prepare(&cfg).unwrap();
-        assert_eq!(plan.active_rows, vec![0]);
-        let selection = ecology.record_advantages(&cfg, &plan, &[-1000.0]).unwrap();
-        let mut quiet = actions();
-        quiet.birth_phase = 1.0;
-        let tick = outputs(&ecology, quiet);
-        let pressure = SelectionPressure::new(&ecology.organisms, &tick);
-        let seed = (0..100)
-            .find(|&seed| schedule(1, &ecology.organisms, &tick, &pressure, seed).is_empty())
-            .unwrap();
-        ecology.finish(&cfg, plan, selection, &tick, seed).unwrap();
-        assert_eq!(ecology.organisms[0].last_advantage, -1000.0);
-    }
-
-    #[test]
-    fn full_quota_never_selects_newborns_as_victims_or_reproducers() {
-        let cfg = EcologyConfig {
-            max_population: 4,
-            ..config()
-        };
-        let template = founders(4, &cfg);
-        let tick = outputs(&template, actions());
-        for seed in 0..64 {
-            let mut ecology = template.clone();
-            let events = (0..8)
-                .flat_map(|ordinal| {
-                    (0..4)
-                        .map(move |row| birth(row, (ordinal * 4 + row + 1) as f64 / 40.0, ordinal))
-                })
-                .collect();
-            let outcome = apply(&mut ecology, &cfg, &tick, seed, events);
-            assert_eq!(outcome.births, outcome.competitive_deaths);
-            let children: Vec<_> = outcome
-                .events
-                .iter()
-                .filter(|e| e.reason == "birth")
-                .map(|e| e.organism_id)
-                .collect();
-            assert!(!children.is_empty());
-            assert!(children
-                .iter()
-                .all(|id| ecology.organisms.iter().any(|o| o.id == *id)));
-            assert!(outcome
-                .events
-                .iter()
-                .filter(|e| e.reason == "competitive_death")
-                .all(|e| e.organism_id < 4));
-            assert!(ecology
-                .organisms
-                .iter()
-                .filter(|o| o.id >= 4)
-                .all(|o| o.offspring == 0));
+        assert_eq!(ecology.organisms[0].genome, inherited);
+        for round in 1..=4 {
+            complete(&mut ecology, &cfg, &[-1000.0], actions(), 11);
+            assert_eq!(ecology.organisms[0].id, 1);
+            assert_eq!(ecology.organisms[0].evaluated_contexts, round);
         }
     }
 
     #[test]
-    fn chronological_independent_death_frees_vacancy_and_wins_birth_ties() {
+    fn deferred_whole_opportunities_never_bank_for_a_maturity_burst() {
+        let cfg = EcologyConfig {
+            max_population: 10,
+            trial_contexts: 8,
+            ..config()
+        };
+        let mut ecology = founders(10, &cfg);
+        for round in 1..=8 {
+            let outcome = complete(&mut ecology, &cfg, &[0.0; 10], actions(), 12);
+            assert_eq!(outcome.birth_opportunities, 1);
+            assert_eq!(ecology.birth_credit, round);
+            if round < 8 {
+                assert_eq!((outcome.births, outcome.deferred_births), (0, 1));
+            } else {
+                assert_eq!((outcome.births, outcome.deferred_births), (1, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn one_context_floor_permits_replacement_immediately_after_evaluation() {
+        let cfg = EcologyConfig {
+            max_population: 2,
+            trial_contexts: 1,
+            ..config()
+        };
+        let mut ecology = founders(2, &cfg);
+        let outcome = complete(&mut ecology, &cfg, &[-1.0, 1.0], actions(), 3);
+        assert_eq!((outcome.births, outcome.competitive_deaths), (1, 1));
+        assert_eq!(outcome.events[0].evaluated_contexts, 1);
+    }
+
+    #[test]
+    fn ancient_lucky_and_bad_evidence_age_out_of_sensors_and_actual_selection() {
         let cfg = EcologyConfig {
             max_population: 2,
             ..config()
         };
-        let mut ecology = founders(2, &cfg);
-        let tick = outputs(&ecology, actions());
-        let outcome = apply(
-            &mut ecology,
-            &cfg,
-            &tick,
-            1,
-            vec![
-                birth(0, 0.25, 0),
-                birth(1, 0.25, 0),
-                death(0, 0.25),
-                death(1, 0.75),
-            ],
-        );
-        assert_eq!(
-            (
-                outcome.independent_deaths,
-                outcome.births,
-                outcome.competitive_deaths
-            ),
-            (2, 1, 0)
-        );
-        assert_eq!(ecology.organisms.len(), 1);
-        assert_eq!(ecology.organisms[0].id, 2);
-        assert_eq!(ecology.organisms[0].parent_id, Some(1));
-        assert_eq!(
-            outcome
-                .events
-                .iter()
-                .map(|e| e.reason.as_str())
-                .collect::<Vec<_>>(),
-            vec!["independent_death", "birth", "independent_death"]
-        );
-    }
-
-    #[test]
-    fn maturity_and_cooldown_use_continuous_times_without_capacity_blocking() {
-        let cfg = config();
-        let mut ecology = founders(1, &cfg);
-        let mut controls = actions();
-        controls.maturity = 0.25;
-        controls.cooldown = 0.5;
-        let tick = outputs(&ecology, controls);
-        let outcome = apply(
-            &mut ecology,
-            &cfg,
-            &tick,
-            1,
-            vec![
-                birth(0, 0.125, 0),
-                birth(0, 0.25, 1),
-                birth(0, 0.5, 2),
-                birth(0, 0.75, 3),
-            ],
-        );
-        assert_eq!(
-            (
-                outcome.blocked_maturity,
-                outcome.blocked_cooldown,
-                outcome.births
-            ),
-            (1, 1, 2)
-        );
-        assert_eq!(ecology.organisms[0].last_birth, Some(0.75));
-        assert_eq!(ecology.organisms[1].born_at, 0.25);
-        assert_eq!(ecology.organisms[2].born_at, 0.75);
-    }
-
-    #[test]
-    fn controller_state_persists_in_survivors_but_resets_in_newborns() {
-        let cfg = config();
-        let template = founders(1, &cfg);
-        let tick = outputs(&template, actions());
-        let pressure = SelectionPressure::new(&template.organisms, &tick);
-        let seed = (0..100)
-            .find(|&seed| {
-                let events = schedule(0, &template.organisms, &tick, &pressure, seed);
-                !events.is_empty() && events.iter().all(|e| !e.death)
-            })
-            .unwrap();
-        let mut ecology = template;
-        let outcome = complete(&mut ecology, &cfg, &[-1.0], actions(), seed);
-        assert!(outcome.births > 0);
-        assert_eq!(ecology.organisms[0].controller_state, vec![0.875]);
-        for child in &ecology.organisms[1..] {
-            assert_eq!(child.controller_state, child.genome.life.initial_state());
-            assert_ne!(
-                child.controller_state,
-                ecology.organisms[0].controller_state
-            );
+        let mut lucky = founders(2, &cfg);
+        let mut unlucky = lucky.clone();
+        complete(&mut lucky, &cfg, &[1.0, -1.0], actions(), 10);
+        complete(&mut unlucky, &cfg, &[-1.0, 1.0], actions(), 10);
+        for _ in 0..3 {
+            complete(&mut lucky, &cfg, &[-1.0, 1.0], actions(), 10);
+            complete(&mut unlucky, &cfg, &[-1.0, 1.0], actions(), 10);
         }
-        let mut quiet = actions();
-        quiet.birth_phase = 1.0;
-        let count = ecology.organisms.len();
-        complete(&mut ecology, &cfg, &vec![0.0; count], quiet, seed);
-        assert!(ecology
-            .organisms
-            .iter()
-            .all(|o| o.controller_state == vec![0.875]));
-    }
-
-    #[test]
-    fn birth_stream_is_independent_of_death_and_mutation_draws() {
-        let cfg = config();
-        let ecology = founders(3, &cfg);
-        let mut controls = actions();
-        controls.birth_phase = 0.25;
-        let first = outputs(&ecology, controls);
-        controls.death_probability = 1.0;
-        controls.mutation_events = MAX_MUTATION_EVENTS;
-        let second = outputs(&ecology, controls);
+        assert_eq!(lucky.organisms[0].selection_rank(), 0.25);
+        assert_eq!(unlucky.organisms[0].selection_rank(), 0.0);
         for seed in 0..32 {
-            let births = |tick: &[LifeOutput]| {
-                schedule(
-                    0,
-                    &ecology.organisms,
-                    tick,
-                    &SelectionPressure::new(&ecology.organisms, tick),
-                    seed,
-                )
-                .into_iter()
-                .filter(|e| !e.death)
-                .collect::<Vec<_>>()
+            let mut a = lucky.clone();
+            let mut b = unlucky.clone();
+            let advance = |ecology: &mut Ecology| {
+                let plan = ecology.prepare(&cfg).unwrap();
+                let selection = ecology
+                    .record_advantages(&cfg, &plan, &[-1.0, 1.0])
+                    .unwrap();
+                assert_eq!(ecology.sensors(&cfg)[0][3], 0.0);
+                assert_eq!(ecology.sensors(&cfg)[1][3], 1.0);
+                let tick = outputs(ecology, actions());
+                ecology.finish(&cfg, plan, selection, &tick, seed).unwrap()
             };
-            let before = births(&first);
-            assert_eq!(before, births(&second));
-            assert!(before.iter().all(|e| e.time > 0.25 && e.time < 1.0));
-            assert!(before.len() <= ecology.organisms.len() * MAX_BIRTH_ATTEMPTS);
+            assert_eq!(
+                serde_json::to_value(advance(&mut a)).unwrap(),
+                serde_json::to_value(advance(&mut b)).unwrap()
+            );
+            assert_eq!(a.organisms, b.organisms);
         }
-        controls.birth_phase = 1.0;
-        controls.death_probability = 0.0;
-        let tick = outputs(&ecology, controls);
-        assert!(schedule(
-            0,
-            &ecology.organisms,
-            &tick,
-            &SelectionPressure::new(&ecology.organisms, &tick),
-            1
-        )
-        .iter()
-        .all(|e| e.death));
     }
 
     #[test]
-    fn zero_death_and_suppressed_births_cannot_make_a_stalled_guild_immortal() {
-        let cfg = config();
-        let mut ecology = founders(2, &cfg);
-        ecology.organisms[0].last_rank = 0.0;
-        ecology.organisms[1].last_rank = 1.0;
-        let mut controls = actions();
-        controls.birth_phase = 1.0;
-        controls.maturity = f64::MAX;
-        controls.cooldown = f64::MAX;
-        let tick = outputs(&ecology, controls);
-        let pressure = SelectionPressure::new(&ecology.organisms, &tick);
-        assert!(pressure
-            .independent_probabilities
+    fn repeated_evidence_outweighs_latest_reversal_in_both_full_support_lotteries() {
+        let cfg = EcologyConfig {
+            max_population: 2,
+            ..config()
+        };
+        let mut template = founders(2, &cfg);
+        for _ in 0..4 {
+            complete(&mut template, &cfg, &[-10.0, -1.0], actions(), 10);
+        }
+        let mut births = [0; 2];
+        let mut deaths = [0; 2];
+        for seed in 0..2048 {
+            let mut ecology = template.clone();
+            let outcome = complete(&mut ecology, &cfg, &[-1.0, -10.0], actions(), seed);
+            assert_eq!((outcome.births, outcome.competitive_deaths), (1, 1));
+            for event in outcome.events {
+                let row = if event.reason == "birth" {
+                    let row = event.parent_id.unwrap() as usize;
+                    births[row] += 1;
+                    row
+                } else {
+                    let row = event.organism_id as usize;
+                    deaths[row] += 1;
+                    row
+                };
+                assert_eq!(event.selection_rank, if row == 0 { 0.25 } else { 0.75 });
+                assert_eq!(event.predictive_rank, if row == 0 { 1.0 } else { 0.0 });
+            }
+        }
+        assert!(births[1] > 5 * births[0] && births[0] > 50);
+        assert!(deaths[0] > 5 * deaths[1] && deaths[1] > 50);
+    }
+
+    #[test]
+    fn tied_negative_evidence_is_neutral_in_actual_parent_and_victim_selection() {
+        let cfg = EcologyConfig {
+            max_population: 2,
+            trial_contexts: 1,
+            ..config()
+        };
+        let template = founders(2, &cfg);
+        let mut births = [0; 2];
+        let mut deaths = [0; 2];
+        for seed in 0..1024 {
+            let mut ecology = template.clone();
+            let outcome = complete(&mut ecology, &cfg, &[-9.0; 2], actions(), seed);
+            for event in outcome.events {
+                assert_eq!(event.selection_rank, 0.5);
+                if event.reason == "birth" {
+                    births[event.parent_id.unwrap() as usize] += 1;
+                } else {
+                    deaths[event.organism_id as usize] += 1;
+                }
+            }
+        }
+        assert!(births
             .iter()
-            .all(|p| *p > 0.0 && *p < 1.0));
-        assert!(
-            pressure.independent_probabilities[0] > 50.0 * pressure.independent_probabilities[1]
-        );
-        let seed = (0..100_000)
-            .find(|&seed| {
-                schedule(0, &ecology.organisms, &tick, &pressure, seed)
-                    .iter()
-                    .any(|event| event.death && event.row == 0)
-            })
-            .unwrap();
-        let outcome = complete(&mut ecology, &cfg, &[-1.0, 1.0], controls, seed);
-        assert_eq!(outcome.births, 0);
-        assert!(outcome.independent_deaths >= 1);
-        assert!(ecology.organisms.iter().all(|o| o.id != 0));
-        assert!(outcome.events.iter().any(|e| e.organism_id == 0
-            && e.reason == "independent_death"
-            && e.predictive_advantage == -1.0
-            && e.predictive_rank == 0.0));
-
-        let singleton = founders(1, &cfg);
-        let pressure = SelectionPressure::new(&singleton.organisms, &outputs(&singleton, controls));
-        assert!((pressure.independent_probabilities[0] - BASELINE_DEATH_PROBABILITY).abs() < 1e-15);
-        controls.death_probability = 1.0;
-        let pressure = SelectionPressure::new(&singleton.organisms, &outputs(&singleton, controls));
-        assert_eq!(pressure.independent_probabilities, vec![1.0]);
+            .chain(&deaths)
+            .all(|&count| (400..625).contains(&count)));
     }
 
     #[test]
-    fn serialized_resume_replays_events_mutations_and_controller_state_exactly() {
+    fn serialized_resume_replays_nonempty_history_credit_events_and_mutations_exactly() {
         let cfg = EcologyConfig {
             max_population: 6,
             ..config()
         };
         let mut uninterrupted = founders(4, &cfg);
-        let mut controls = actions();
-        controls.mutation_events = 4.5;
-        controls.structural_probability = 0.25;
-        controls.death_probability = 0.03;
+        let controls = LifeActions::from_values([4.5, 0.25]);
         let advance = |ecology: &mut Ecology| {
             let advantages: Vec<_> = ecology
                 .organisms
@@ -1279,18 +1079,19 @@ mod tests {
                 .collect();
             complete(ecology, &cfg, &advantages, controls, 613)
         };
-        for _ in 0..4 {
-            advance(&mut uninterrupted);
-        }
-        uninterrupted.validate(&cfg).unwrap();
+        advance(&mut uninterrupted);
+        assert_eq!(uninterrupted.birth_credit, 4);
+        assert!(uninterrupted
+            .organisms
+            .iter()
+            .all(|o| !o.rank_history.is_empty()));
         let mut resumed: Ecology =
             serde_json::from_slice(&serde_json::to_vec(&uninterrupted).unwrap()).unwrap();
-        for _ in 0..12 {
-            let expected = advance(&mut uninterrupted);
-            let actual = advance(&mut resumed);
+        resumed.validate(&cfg).unwrap();
+        for _ in 0..20 {
             assert_eq!(
-                serde_json::to_value(expected).unwrap(),
-                serde_json::to_value(actual).unwrap()
+                serde_json::to_value(advance(&mut uninterrupted)).unwrap(),
+                serde_json::to_value(advance(&mut resumed)).unwrap()
             );
             assert_eq!(
                 serde_json::to_value(&uninterrupted).unwrap(),
@@ -1300,21 +1101,21 @@ mod tests {
     }
 
     #[test]
-    fn empty_guild_stays_empty_without_reseeding() {
+    fn empty_guild_has_no_opportunities_or_reseeding() {
         let cfg = config();
-        let mut ecology = founders(1, &cfg);
-        let mut controls = actions();
-        controls.death_probability = 1.0;
-        controls.birth_phase = 1.0;
-        let outcome = complete(&mut ecology, &cfg, &[0.0], controls, 1);
-        assert_eq!(outcome.independent_deaths, 1);
+        let mut ecology = founders(0, &cfg);
         for _ in 0..3 {
             let outcome = complete(&mut ecology, &cfg, &[], actions(), 1);
             assert_eq!(
-                (outcome.active, outcome.births, outcome.population_after),
-                (0, 0, 0)
+                (
+                    outcome.active,
+                    outcome.birth_opportunities,
+                    outcome.births,
+                    outcome.population_after,
+                    ecology.birth_credit
+                ),
+                (0, 0, 0, 0, 0)
             );
-            assert_eq!(ecology.next_id, 1);
         }
     }
 
@@ -1327,12 +1128,15 @@ mod tests {
         assert!(ecology.prepare(&cfg).is_err());
         for invalid in [vec![], vec![f64::NAN], vec![f64::INFINITY], vec![0.0, 1.0]] {
             assert!(ecology.record_advantages(&cfg, &plan, &invalid).is_err());
+            assert_eq!(ecology.organisms[0].evaluated_contexts, 0);
         }
         let mut other = founders(1, &cfg);
         let other_plan = other.prepare(&cfg).unwrap();
         assert!(other.record_advantages(&cfg, &plan, &[0.0]).is_err());
         let selection = ecology.record_advantages(&cfg, &plan, &[0.0]).unwrap();
         assert!(ecology.record_advantages(&cfg, &plan, &[0.0]).is_err());
+        assert_eq!(ecology.organisms[0].evaluated_contexts, 1);
+        assert_eq!(ecology.organisms[0].rank_history, VecDeque::from([0.5]));
         assert!(ecology.finish(&cfg, plan, selection, &[], 0).is_err());
         assert!(ecology.validate(&cfg).is_err());
         assert!(ecology.prepare(&cfg).is_err());
@@ -1344,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_rows_residents_config_scores_and_controller_alignment_are_rejected() {
+    fn changed_rows_residents_config_evidence_credit_and_outputs_are_rejected() {
         let cfg = config();
         let mut ecology = founders(2, &cfg);
         let mut plan = ecology.prepare(&cfg).unwrap();
@@ -1355,25 +1159,26 @@ mod tests {
         assert!(ecology.record_advantages(&cfg, &plan, &[0.0, 1.0]).is_err());
         ecology.organisms.swap(0, 1);
         let changed = EcologyConfig {
-            window_bytes: cfg.window_bytes + 1,
+            trial_contexts: cfg.trial_contexts + 1,
             ..cfg.clone()
         };
         assert!(ecology
             .record_advantages(&changed, &plan, &[0.0, 1.0])
             .is_err());
-        let selection = ecology.record_advantages(&cfg, &plan, &[0.0, 1.0]).unwrap();
-        ecology.organisms[0].last_rank = 0.5;
-        let tick = outputs(&ecology, actions());
-        assert!(ecology.finish(&cfg, plan, selection, &tick, 0).is_err());
-        for invalid in 0..3 {
-            let mut ecology = founders(1, &cfg);
+        for invalid in 0..7 {
+            let mut ecology = founders(2, &cfg);
+            complete(&mut ecology, &cfg, &[0.0, 1.0], actions(), 0);
             let plan = ecology.prepare(&cfg).unwrap();
-            let selection = ecology.record_advantages(&cfg, &plan, &[0.0]).unwrap();
+            let selection = ecology.record_advantages(&cfg, &plan, &[0.0, 1.0]).unwrap();
             let mut tick = outputs(&ecology, actions());
             match invalid {
                 0 => tick[0].state.clear(),
                 1 => tick[0].state[0] = f32::NAN,
-                _ => tick[0].actions.birth_weight = 0.0,
+                2 => tick[0].actions.mutation_events = -1.0,
+                3 => ecology.organisms[0].last_advantage = 1.0,
+                4 => ecology.organisms[0].rank_history[0] = 0.5,
+                5 => ecology.birth_credit = 0,
+                _ => ecology.organisms[0].evaluated_contexts += 1,
             }
             assert!(ecology.finish(&cfg, plan, selection, &tick, 0).is_err());
             assert!(ecology.validate(&cfg).is_err());
@@ -1381,13 +1186,21 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_validation_rejects_invalid_selection_provenance_state_and_time() {
+    fn recovery_rejects_malformed_history_counts_credit_provenance_and_state() {
         let cfg = config();
-        let ecology = founders(2, &cfg);
+        let mut ecology = founders(2, &cfg);
+        complete(&mut ecology, &cfg, &[-1.0, 1.0], actions(), 0);
         let corruptions: Vec<Box<dyn Fn(&mut Ecology)>> = vec![
             Box::new(|e| e.organisms[0].last_advantage = f64::NAN),
             Box::new(|e| e.organisms[0].last_rank = -1.0),
-            Box::new(|e| e.organisms[0].last_rank = f64::INFINITY),
+            Box::new(|e| e.organisms[0].last_rank = 0.5),
+            Box::new(|e| e.organisms[0].rank_history.clear()),
+            Box::new(|e| e.organisms[0].rank_history.push_back(0.0)),
+            Box::new(|e| e.organisms[0].rank_history[0] = f64::NAN),
+            Box::new(|e| e.organisms[0].rank_history[0] = 1.1),
+            Box::new(|e| e.organisms[0].evaluated_contexts = 0),
+            Box::new(|e| e.organisms[0].evaluated_contexts = u64::MAX),
+            Box::new(|e| e.birth_credit = 5),
             Box::new(|e| e.organisms[0].controller_state[0] = f32::INFINITY),
             Box::new(|e| e.organisms[0].controller_state.clear()),
             Box::new(|e| e.organisms[1].id = 0),
@@ -1401,25 +1214,32 @@ mod tests {
             corrupt(&mut invalid);
             assert!(invalid.validate(&cfg).is_err());
         }
+        assert!(EcologyConfig {
+            trial_contexts: 0,
+            ..cfg.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(EcologyConfig {
+            trial_contexts: usize::MAX,
+            ..cfg
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
     fn organism_id_exhaustion_fails_without_wrapping_or_committing() {
-        let cfg = config();
-        let template = founders(1, &cfg);
-        let tick = outputs(&template, actions());
-        let pressure = SelectionPressure::new(&template.organisms, &tick);
-        let seed = (0..100)
-            .find(|&seed| {
-                let events = schedule(0, &template.organisms, &tick, &pressure, seed);
-                !events.is_empty() && events.iter().all(|e| !e.death)
-            })
-            .unwrap();
-        let mut ecology = template;
+        let cfg = EcologyConfig {
+            trial_contexts: 1,
+            ..config()
+        };
+        let mut ecology = founders(2, &cfg);
         ecology.next_id = u64::MAX;
         let plan = ecology.prepare(&cfg).unwrap();
-        let selection = ecology.record_advantages(&cfg, &plan, &[0.0]).unwrap();
-        assert!(ecology.finish(&cfg, plan, selection, &tick, seed).is_err());
+        let selection = ecology.record_advantages(&cfg, &plan, &[0.0; 2]).unwrap();
+        let tick = outputs(&ecology, actions());
+        assert!(ecology.finish(&cfg, plan, selection, &tick, 1).is_err());
         assert_eq!(ecology.next_id, u64::MAX);
         assert_eq!(ecology.round, 0);
         assert!(ecology.validate(&cfg).is_err());

@@ -104,12 +104,11 @@ uniform mode ignores it. The mutation-locus rule is paired, not the subsequent
 selection trajectory.
 
 Birth is free: there is **no food charge, reserve transfer, or child
-accuracy-admission gate**. Below quota, births fill vacancies; at quota each
-birth displaces a sampled evaluated incumbent. Better predictive contributors
-reproduce more often and are less likely to be victims. A temporarily inferior
-descendant enters without first improving the mixture, and survives to its
-first predictive trial. Only sampled training competition determines reproduction
-and survival; held-out evaluation is a separate experiment, never a champion selector.
+accuracy-admission gate**. Evaluation capacity paces opportunities. Below quota,
+produced children fill vacancies; at quota a child replaces an incumbent that has
+received its promised trial contexts. Every produced child enters even if worse.
+Recent repeated predictive contribution biases parent/victim selection. Only
+training evidence participates; held-out evaluation remains a separate experiment.
 
 Selection uses the whole-context guild-relative marginal:
 
@@ -126,7 +125,7 @@ Predictive parameters and guild membership remain frozen inside each life.
 Probabilities, not logits or losses, are pooled. Loss is
 `sum_bytes -log2(P(actual byte))/scored_bytes`, without another factor of eight.
 
-**Prediction contract (schema 8).** One shared readout has 256 inherited logits,
+**Prediction contract (schema 9; unchanged from schema 8).** One shared readout has 256 inherited logits,
 `bias + weight * (2 * source_state - 1)`, with real-valued weight/bias and a stable
 graph-node source ID. Deleted sources read 0.5. All 256 logits start from
 corpus-blind near-uniform random parameters and remain mutation targets.
@@ -162,62 +161,71 @@ clusters can span multiple code points.
 Every forecast byte pays NLL, including the initial prediction. Training terminal
 capture consumes all **complete-unit** feedback, even after the last prediction;
 pending prefixes remain withheld. Ordinary frozen scoring may omit unused final
-feedback without changing probabilities. Collective schema 8 rejects older
+feedback without changing probabilities. Collective schema 9 rejects older
 snapshots with frozen-executable guidance, without conversion or timing switches.
-Native `evolve` is unchanged. Standalone `emerge` inference retains its schedule,
-but shared graph mutation changes require its checkpoint schema 2→3 cutover.
+Native `evolve` and standalone `emerge` are unchanged by this fair-sampling cutover.
+The earlier connected-growth change moved standalone `emerge` to schema 3.
 
-**Lifecycle contract.** Defaults are 64 founders, a quota of 1,024 organisms,
-32 predictor nodes, eight lifecycle nodes and 8-KiB contexts. Every living
-organism predicts on the same sampled training context; there are no balances,
-food-paid dormant states, construction charges, or funding thresholds.
-Scarcity is the quota plus per-organism work/storage bounds. No rescue,
-automatic reseeding, elite exemption or fixed lifespan exists.
+**Fair-sampling lifecycle contract.** Defaults are 64 founders, quota 1,024,
+32 predictor nodes, eight lifecycle nodes, 8-KiB contexts and
+`--trial-contexts K=8`. K is both the minimum evaluated contexts before removal
+and the rolling rank-history length. Eight is a declared initial experiment
+setting, **not a measured optimum**. Founders and offspring receive the same
+trial floor. A tested child may reproduce before finishing probation; no child is
+guaranteed offspring, and no quality test controls its admission.
 
-Whole-context predictive advantages receive average tied ranks normalized to
-`r in [0,1]`, high=good; singleton rank is .5. Birth intensities are
-`exp(4*r_i)*b_i`, divided by their population mean. Controller birth weight
-`b_i=.5+sigmoid(raw)` lies in [.5,1.5], so rank pressure cannot be cancelled
-by its extremes. Compulsory quota-victim weights are
-`exp(4*(1-r_i))*(.5+d_i)`, with `d_i` the inherited death probability.
-Every evaluated incumbent has positive victim weight, including the parent.
-Negative advantages are ranked, never barred from reproduction.
+Each context gives current guild-relative advantages average tied percentile
+ranks in [0,1], high=good; singleton rank is .5. Store the most recent K ranks,
+oldest first, and use their mean `s_i` for `exp(4*s_i)` parent weights and
+`exp(4*(1-s_i))` victim weights. Only living originals with K evaluated contexts
+can be victims; all evaluated living originals can be parents. Negative current
+advantages remain eligible. Old luck ages out rather than becoming a permanent
+elite exemption. The recent history is evaluator metadata, not predictor memory
+or proof of stationary individual quality: companions and contexts change.
 
-Independent mortality uses `p_i=.001+.999*d_i`, then probability
-`1-exp(log(1-p_i)*exp(4*(1-r_i))/mean_j(exp(4*(1-r_j))))`.
-The `.001` compulsory floor prevents a birth-suppressed guild with zero death
-controls from becoming immortal; `d_i=1` yields certain death. The rank
-pressure and mortality floor are disclosed environmental constants, not
-corpus-fitted parameters. Independent deaths can leave vacancies; quota is a
-ceiling, not an artificial minimum population.
+After each completed evaluation, add the number evaluated to integer credit.
+Divide by K+1 to obtain this round's birth opportunities, retaining only the
+remainder. At quota, an opportunity without an eligible victim is forfeited
+before child construction, mutation or ID allocation; unspent whole opportunities
+never bank. Below quota, opportunities fill vacancies. Thus population 1 still
+progresses even when K is larger than the quota. The K+1 rate is below the N/K
+theoretical trial-service ceiling, leaving capacity for incumbent reevaluation.
+At N=1,024 and K=8 it grants about 114 opportunities per encounter.
+
+This paces **production opportunities**, not admission quality. Finite quota,
+unlimited production and a multi-context guarantee cannot all hold simultaneously.
+Slower turnover deliberately exchanges some new variants per GPU-minute for more
+evidence and opportunities per variant. The environment now always supplies birth
+opportunities, so the independent-death floor for birth-suppressed immortality
+is removed. Death is only paired quota replacement; a nonempty guild cannot go
+extinct under these rules. There is no rescue, reseeding or permanent elite.
 
 After evaluation, CUDA ticks each inherited recurrent lifecycle graph once.
 Its six sensors are age, time since reproduction, current predictive
-advantage, predictive rank, crowding and offspring count. Age/time/count use
+advantage, recent selection rank, crowding and offspring count. Age/time/count use
 `x/(1+x)`; advantage uses `.5+.5*a/(1+abs(a))`; rank/crowding are already
 normalized. It can read terminal predictor state. Neither predictive graphs
 nor controllers receive per-bit losses, gradients or automatic parameter
 updates.
 
-Seven source/weight/offset heads decode birth weight, mutation dose,
-structural probability, death probability, maturity, cooldown and birth phase.
-Dose uses `64*sigmoid`; maturity/cooldown use softplus; remaining probability
-heads use sigmoid. Initial raw offsets have +/-0.25 jitter centered on birth
-weight 1, dose 2, structural probability .02, death control .001,
-maturity/cooldown 1 and phase .5, with random sources/weights. Controller size
-is bounded by 32 nodes. These are supplied physics and initialization priors.
+Two source/weight/offset heads remain: mutation dose `64*sigmoid(raw[0])` and
+structural probability `sigmoid(raw[1])`. Initial raw offsets have +/-0.25
+jitter around dose 2 and structural probability .02, with random sources/weights.
+Controller size remains bounded by 32 nodes. Death probability, birth weight,
+maturity, cooldown and birth phase are removed from host/device layout, mutation,
+initialization, storage and telemetry—not retained as ineffective controls.
+This narrows life-history search deliberately; it does not supply a predictor.
 
-Birth times follow exponential interarrivals after phase, with at most 64
-attempts per parent-round. Maturity/cooldown apply at actual event times.
-Independent deaths have sampled within-round times. Events are chronological;
-death wins exact ties, and dead parents cannot act later. At quota, inheritance
-is captured before sampling a victim, so parent self-replacement works.
-Newborns are neither victims nor reproducers until the next round's evaluation.
-Births mutate body/lifecycle loci and structure without altering parental
-genomes; children reset inherited controller state and reproduction history.
+Opportunities execute at the completed-round boundary, without phase or a
+within-round timing race. Still-living original parents and eligible victims
+are sampled separately; inheritance precedes removal, preserving self-replacement.
+Children wait until next round to act. Birth mutates body/lifecycle loci and
+structure without altering the parent. Children reset inherited controller state,
+evaluation count, recent-rank history and reproduction history.
 
-Ages, offspring counts, last reproduction, last evaluated advantage/rank and
-controller memory persist across contexts; predictive states do not.
+Ages, offspring counts, last reproduction, current advantage/rank, evaluation
+counts, recent-rank histories, credit remainder and controller memory persist
+across contexts; predictive states do not.
 Source IDs remain stable in separate body/controller namespaces: deleted
 sources are neutral and never-allocated IDs invalid. Genetic soft parameters
 and ecological sensors lie in [0,1]. Recurrent state is finite f32 without
@@ -242,11 +250,16 @@ priors are explicit, not a claim of prior-free evolution.
 
 **Training-only evolution and recovery.** Each staged round is
 `prepare -> terminal predictions -> predictive advantages/ranks -> CUDA controls
--> events -> commit`. Incomplete rounds are discarded. Competitors encounter
-the same sampled training context; they need not see the entire environment.
+-> paced opportunities -> commit`. Incomplete rounds consume no committed
+evidence, credit or sampling position. Training requires at least K full,
+nonoverlapping windows. A corpus/seed-qualified permutation is built once per
+invocation and cycled with committed round as cursor. Any K consecutive windows
+are distinct, including at cycle boundaries; distinct positions do not imply
+statistical independence. The final incomplete training tile is ignored and
+logged. Competitors share each context and need not encounter the whole file.
 There is no development stage, validation gate, champion selection or patience.
-Only the configured round target, native wall limit or extinction stops evolution.
-Extinction commits the empty current population without reseeding.
+Round target and native wall limit stop evolution; explicitly empty recovery
+also stops without reseeding.
 
 Held-out scoring is a separate read-only `collective-eval --checkpoint --data`
 experiment on an initial/latest snapshot. It scores the entire explicitly
@@ -256,7 +269,7 @@ Canonical path and content hash must both differ from recorded training.
 The source identity and snapshot digest accompany the result; no score feeds
 back into evolution. An empty guild is the uniform 8-bpb compressor.
 
-Schema-8 initial/latest snapshots record the complete ecology and
+Schema-9 initial/latest snapshots record the complete ecology and
 configuration/training/source/dependency/PTX digests. The recovery file stores
 the current population and journal offsets, not a selected champion; fsynced
 JSON rename is the commit point. Resume truncates incomplete metrics/events
@@ -268,10 +281,10 @@ no-op resume only repairs exports. Older frozen runs are not modified.
 
 **Physics and compute.** Birth never debits a parent or mints a newborn food
 endowment. Prediction comes from the shared physical compute supply; at quota,
-a newborn takes a displaced organism's place. Per-round and cumulative checked
-population ledgers reconcile founders, births, competitive deaths, independent
-deaths and live stable IDs. `--resource-supply` and `--initial-reserve` are
-removed, not reinterpreted.
+a newborn takes an eligible displaced organism's place. Checked population ledgers
+reconcile founders, births, competitive deaths and live IDs; opportunity ledgers
+reconcile total evaluations, K+1 pacing, deferred births and remainder credit.
+`--resource-supply` and `--initial-reserve` remain removed, not reinterpreted.
 
 Pooling and authority are supplied composition, not an organism-invented
 collaboration protocol. K64x32 costs 2,048 recurrent updates per revealed bit,
@@ -292,14 +305,45 @@ development chunks, with staging reserve; the CUDA context is separate.
 Stable leaveout residuals add 16 bytes/member/corpus byte in both authority
 modes, and the three mixture planes cost 24 bytes/corpus byte.
 No full prediction matrix is downloaded by the training runtime.
-Metrics/events expose evaluated population, all seven controls, advantages,
-birth/death counts, parent/victim predictive ranks and the population ledger.
-`examples/collective_bench.rs` measures authenticated schema-8 terminal/advantage,
+Metrics/events expose evaluated/protected population, recent selection ranks,
+trial counts, both variation controls, opportunities/deferred births and ledgers.
+Birth-event selection evidence refers to the parent; death evidence to the victim.
+`examples/collective_bench.rs` measures authenticated schema-9 terminal/advantage,
 controller and explicitly supplied full-development workloads, without training
 or mutation. Offline acquisition diagnostics likewise take an explicit
 development source and use the latest population.
 
-**Schema-8 verification.** Queued release job 6287 passed **352 tests**, zero
+**Why fair sampling replaced the schema-8 lifecycle.** The committed audit of
+`causal_schema8_8cec478_seed1` at round 1119 / 332.944 seconds reconciled
+1,136,159 organism-evaluations: 303,167 competitive deaths, 2,256 independent
+deaths, 306,383 births and 1,024 survivors. Of 306,135 organisms reaching a first
+evaluation, 91,199 (29.79%) died there; 86,534 (28.27%) died there childless.
+Completed lives saw a median three evaluations. Positive contributors faced
+7.95% death per evaluation versus 40.16% for negative contributors, so selection
+worked directionally while giving little contextual evidence. These are
+training-window contribution statistics, not proof that extinct branches would
+beat survivors on held-out data. Audit: `runs/causal_schema8_8cec478_seed1.analysis/lifecycle.json`.
+
+**Schema-9 implementation verification.** Queued release job 6292 passed
+**352 tests**, none failed or skipped, including real CUDA and nine CLI scenarios.
+Behavioral checks cover the exact trial boundary, reproduction during probation,
+history aging and selection, capacity deferral before mutation, small quotas,
+deterministic resume over sampling cycles, and discarded CUDA evaluations without
+consuming history, credit or the next window. CUDA-disabled all-targets compilation
+and both offline diagnostic builds passed. Two independent reviews found no
+concrete issues.
+
+Actual CLI fixture job 6293 used synthetic data, quota 4, K=8 and 40 encounters:
+14 replacements with minimum nine evaluations at death, 17 opportunities, three
+deferred, credit remainder seven; every eight consecutive windows were distinct.
+Compute Sanitizer job 6294 passed all 12 lifecycle/terminal CUDA fixtures with
+zero hazards/errors/warnings. All jobs used `max-parallel-runs=1`, hard limits
+12/5/8 minutes respectively. Evidence and frozen executables are stored outside
+the disposable worktree at `runs/fair_sampling_verification_6292/`.
+No new learning experiment was launched: the contract is verified, not an
+evolutionary bpb gain.
+
+**Historical schema-8 verification.** Queued release job 6287 passed **352 tests**, zero
 failed or ignored, including real CUDA, train-only CLI/resume, charged neutral
 ticks, independent character-delay/target-separation oracles, pending-prefix
 withholding, and connected duplication with later specialization. CUDA-disabled

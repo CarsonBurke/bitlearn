@@ -9,6 +9,7 @@ use bitlearn::emergence::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -65,6 +66,10 @@ impl Fixture {
     }
 
     fn run(&self, name: &str, rounds: &str) {
+        self.run_with(name, rounds, "4", "16", "3");
+    }
+
+    fn run_with(&self, name: &str, rounds: &str, initial: &str, capacity: &str, trials: &str) {
         success(self.command(&[
             "collective",
             "--train",
@@ -72,11 +77,13 @@ impl Fixture {
             "--run-dir",
             name,
             "--initial-population",
-            "4",
+            initial,
             "--max-population",
-            "16",
+            capacity,
             "--window-bytes",
             "16",
+            "--trial-contexts",
+            trials,
             "--graph-initial-nodes",
             "3",
             "--life-initial-nodes",
@@ -133,31 +140,6 @@ impl Fixture {
         fs::write(self.0.join(name), serde_json::to_vec(value).unwrap()).unwrap();
     }
 
-    // Authored lifecycle controls exercise free birth and deterministic turnover,
-    // not an evolved result or a learning claim.
-    fn birth_fixture(&self, run: &str) {
-        let name = format!("{run}/latest.json");
-        let mut recovery = self.json(&name);
-        let mut snapshot = read_snapshot(&self.0.join(&name)).unwrap();
-        for organism in &mut snapshot.ecology.organisms {
-            let heads = &mut organism.genome.life.heads;
-            for head in heads.iter_mut() {
-                head.weight = 0.0;
-            }
-            for (head, bias) in heads
-                .iter_mut()
-                .zip([0.0, -3.4, -3.9, -100.0, -100.0, -100.0, -100.0])
-            {
-                head.bias = bias;
-            }
-        }
-        snapshot.refresh_hash().unwrap();
-        for (key, value) in serde_json::to_value(snapshot).unwrap().as_object().unwrap() {
-            recovery[key] = value.clone();
-        }
-        self.save(&name, &recovery);
-    }
-
     fn eval(&self, checkpoint: &str, data: &str) -> Output {
         self.command(&[
             "collective-eval",
@@ -204,22 +186,31 @@ fn close(actual: f64, expected: f64) {
 fn continuous_and_resumed_rounds_preserve_ecology_genetics_controllers_and_events() {
     queued_cuda();
     let f = Fixture::new();
+    // Nine disjoint tiles plus an ignored tail; run across two cycle boundaries.
+    fs::write(
+        f.0.join("train.txt"),
+        format!("{}tail", "Aé€𐍈Bé€".repeat(9)),
+    )
+    .unwrap();
     for name in ["continuous", "resumed"] {
-        f.run(name, "1");
-        f.birth_fixture(name);
+        f.run_with(name, "1", "2", "2", "8");
     }
     let start = f.json("continuous/latest.json");
+    assert_eq!(start["ecology"]["birth_credit"], 2);
     // No development file was present during either new run. Unrelated files
     // may appear, change, or disappear without entering resume authentication.
     fs::write(f.0.join("dev.txt"), b"unrelated offline diagnostic source").unwrap();
-    f.resume("continuous", "6");
+    f.resume("continuous", "20");
     fs::write(f.0.join("dev.txt"), b"changed offline source").unwrap();
     f.resume("resumed", "2");
+    let paused = f.json("resumed/latest.json");
+    assert_eq!(paused["ecology"]["birth_credit"], 6);
+    assert_eq!(paused["ecology"]["organisms"][0]["evaluated_contexts"], 3);
     fs::remove_file(f.0.join("dev.txt")).unwrap();
-    f.resume("resumed", "4");
+    f.resume("resumed", "18");
     let continuous = f.json("continuous/latest.json");
     let resumed = f.json("resumed/latest.json");
-    assert_eq!(continuous["ecology"]["round"], 7);
+    assert_eq!(continuous["ecology"]["round"], 21);
     assert_eq!(
         continuous["ecology"], resumed["ecology"],
         "stable IDs, genomes, predictive selection state and controllers must replay exactly"
@@ -257,8 +248,26 @@ fn continuous_and_resumed_rounds_preserve_ecology_genetics_controllers_and_event
             .collect::<Vec<_>>()
     };
     assert_eq!(rounds("continuous"), rounds("resumed"));
+    let sampled: Vec<_> = rounds("continuous")
+        .iter()
+        .map(|row| row["training_window_offset"].as_u64().unwrap())
+        .collect();
+    assert!(sampled
+        .iter()
+        .all(|offset| offset % 16 == 0 && *offset < 9 * 16));
+    for contexts in sampled.windows(8) {
+        assert_eq!(contexts.iter().collect::<BTreeSet<_>>().len(), 8);
+    }
+    assert_eq!(&sampled[..9], &sampled[9..18]);
+    assert_eq!(&sampled[..3], &sampled[18..]);
+    assert_eq!(continuous["ecology"]["birth_credit"], 42 % 9);
     let organisms = continuous["ecology"]["organisms"].as_array().unwrap();
     for organism in organisms {
+        let contexts = organism["evaluated_contexts"].as_u64().unwrap();
+        assert_eq!(
+            organism["rank_history"].as_array().unwrap().len(),
+            contexts.min(8) as usize
+        );
         if let Some(original) = start["ecology"]["organisms"]
             .as_array()
             .unwrap()
@@ -340,10 +349,17 @@ fn incompatible_snapshots_and_changed_sources_fail_without_committing() {
     f.run("run", "1");
     f.held_out();
     let original = f.json("run/latest.json");
-    for field in ["schema", "provenance", "state"] {
+    for field in [
+        "schema",
+        "provenance",
+        "state",
+        "history",
+        "credit",
+        "contexts",
+    ] {
         let mut modified = original.clone();
         match field {
-            "schema" => modified["schema"] = json!(7),
+            "schema" => modified["schema"] = json!(8),
             "provenance" => {
                 // Reauthenticate to isolate implementation mismatch from digest rejection.
                 let mut snapshot: Snapshot = serde_json::from_value(modified.clone()).unwrap();
@@ -352,6 +368,11 @@ fn incompatible_snapshots_and_changed_sources_fail_without_committing() {
                 modified["provenance"] = serde_json::to_value(&snapshot.provenance).unwrap();
                 modified["state_sha256"] = json!(snapshot.state_sha256);
             }
+            "history" => {
+                modified["ecology"]["organisms"][0]["rank_history"][0] = json!(0.123456789)
+            }
+            "credit" => modified["ecology"]["birth_credit"] = json!(1),
+            "contexts" => modified["ecology"]["organisms"][0]["evaluated_contexts"] = json!(2),
             _ => modified["ecology"]["organisms"][0]["last_advantage"] = json!(123.0),
         }
         f.save("run/latest.json", &modified);
@@ -506,7 +527,7 @@ fn recurrent_work_charges_continuation_prediction_ticks() {
     queued_cuda();
     let f = Fixture::new();
     // Seven complete characters, sixteen bytes: nine neutral continuation ticks.
-    fs::write(f.0.join("train.txt"), "Aé€𐍈Bé€").unwrap();
+    fs::write(f.0.join("train.txt"), "Aé€𐍈Bé€".repeat(3)).unwrap();
     f.run("run", "1");
     let state = f.json("run/latest.json");
     let nodes = 4 * 3;
@@ -546,50 +567,87 @@ fn nested_run_directories_are_created_without_reusing_existing_runs() {
 }
 
 #[test]
+fn insufficient_disjoint_training_contexts_fail_before_creating_run() {
+    let f = Fixture::new();
+    // A nearly complete eighth tile is not an eighth independent context.
+    fs::write(f.0.join("train.txt"), vec![b'A'; 8 * 16 - 1]).unwrap();
+    failed(f.command(&[
+        "collective",
+        "--train",
+        "train.txt",
+        "--run-dir",
+        "missing-parent/run",
+        "--window-bytes",
+        "16",
+        "--trial-contexts",
+        "8",
+    ]));
+    assert!(!f.0.join("missing-parent").exists());
+    failed(f.command(&[
+        "collective",
+        "--train",
+        "train.txt",
+        "--run-dir",
+        "zero-trials",
+        "--window-bytes",
+        "16",
+        "--trial-contexts",
+        "0",
+    ]));
+    assert!(!f.0.join("zero-trials").exists());
+}
+
+#[test]
 #[ignore = "requires real CUDA; run through mlq with BITLEARN_REQUIRE_CUDA=1"]
-fn independent_extinction_has_no_rescue_and_preserves_initial_state() {
+fn quota_smaller_than_trial_horizon_preserves_protection_and_eventually_turns_over() {
     queued_cuda();
     let f = Fixture::new();
-    f.run("run", "1");
-    f.held_out();
-    let initial = fs::read(f.0.join("run/initial.json")).unwrap();
-    let mut recovery = f.json("run/latest.json");
-    let mut snapshot = read_snapshot(&f.0.join("run/latest.json")).unwrap();
-    let population = snapshot.ecology.organisms.len() as u64;
-    let prior_deaths = recovery["counters"]["independent_deaths"].as_u64().unwrap();
-    for organism in &mut snapshot.ecology.organisms {
-        for head in &mut organism.genome.life.heads {
-            head.weight = 0.0;
+    f.run_with("run", "24", "2", "2", "8");
+    let mut credit = 0;
+    let mut births = 0;
+    let mut deferred = 0;
+    for row in f
+        .rows("run/metrics.jsonl")
+        .into_iter()
+        .filter(|row| row["kind"] == "round")
+    {
+        let turnover = &row["turnover"];
+        let round = row["round"].as_u64().unwrap();
+        let opportunities = (credit + 2) / 9;
+        credit = (credit + 2) % 9;
+        let actual = turnover["births"].as_u64().unwrap();
+        let skipped = turnover["deferred_births"].as_u64().unwrap();
+        assert_eq!(turnover["evaluated"], 2);
+        assert_eq!(turnover["population_before"], 2);
+        assert_eq!(turnover["population_after"], 2);
+        assert_eq!(turnover["birth_opportunities"], opportunities);
+        assert_eq!(row["ecology"]["birth_credit"], credit);
+        assert_eq!(actual + skipped, opportunities);
+        assert_eq!(turnover["competitive_deaths"], actual);
+        if round < 8 {
+            assert_eq!(actual, 0, "founders must survive their probation");
         }
-        // Certain independent death, with birth phase at the end of the round.
-        organism.genome.life.heads[3].bias = 1000.0;
-        organism.genome.life.heads[6].bias = 1000.0;
+        births += actual;
+        deferred += skipped;
     }
-    snapshot.refresh_hash().unwrap();
-    for (key, value) in serde_json::to_value(snapshot).unwrap().as_object().unwrap() {
-        recovery[key] = value.clone();
+    assert!(
+        births > 0,
+        "small quotas must not prevent eventual replacement"
+    );
+    assert!(
+        deferred > 0,
+        "early opportunities must be forfeited rather than banked"
+    );
+    let snapshot = f.json("run/latest.json");
+    assert_eq!(snapshot["ecology"]["next_id"], 2 + births);
+    assert_eq!(snapshot["counters"]["births"], births);
+    assert_eq!(snapshot["counters"]["deferred_births"], deferred);
+    assert_eq!(snapshot["counters"]["training_lives"], 48);
+    for row in f.rows("run/events.jsonl") {
+        if row["event"]["reason"] == "competitive_death" {
+            let event = &row["event"];
+            assert!(event["evaluated_contexts"].as_u64().unwrap() >= 8);
+            assert!((0.0..=1.0).contains(&event["selection_rank"].as_f64().unwrap()));
+        }
     }
-    f.save("run/latest.json", &recovery);
-    f.resume("run", "9");
-    let latest = f.json("run/latest.json");
-    assert_eq!(latest["stop_reason"], "extinction");
-    assert_eq!(latest["ecology"]["round"], 2);
-    assert_eq!(latest["ecology"]["organisms"], json!([]));
-    assert_eq!(
-        latest["counters"]["independent_deaths"],
-        prior_deaths + population
-    );
-    assert_eq!(
-        initial,
-        fs::read(f.0.join("run/initial.json")).unwrap(),
-        "extinction must not rewrite the initial state"
-    );
-    let events = fs::read(f.0.join("run/events.jsonl")).unwrap();
-    f.resume("run", "5");
-    assert_eq!(f.json("run/latest.json")["ecology"], latest["ecology"]);
-    assert!(!f.0.join("run/champion.json").exists());
-    assert_eq!(fs::read(f.0.join("run/events.jsonl")).unwrap(), events);
-    let empty = decoded(f.eval("run/latest.json", "dev.txt"));
-    close(empty["collective_bpb"].as_f64().unwrap(), 8.0);
-    success(f.eval("run/initial.json", "dev.txt"));
 }

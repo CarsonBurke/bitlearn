@@ -623,7 +623,7 @@ impl Engine {
         ensure!(
             MAX_LIFE_NODES == 32
                 && SENSOR_COUNT == 6
-                && CONTROL_COUNT == 7
+                && CONTROL_COUNT == 2
                 && MAX_LIFE_NODES <= self.runtime.max_threads
                 && 2 * MAX_LIFE_NODES * std::mem::size_of::<f32>() <= self.runtime.max_shared_bytes,
             "lifecycle CUDA ABI or launch limits differ"
