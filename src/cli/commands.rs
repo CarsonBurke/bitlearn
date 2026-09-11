@@ -19,11 +19,9 @@ pub(super) fn run(command: Command) -> Result<()> {
             run_dir,
             additional_rounds,
         } => bitlearn::emergence::collective::resume(&run_dir, additional_rounds)?,
-        Command::CollectiveEval {
-            checkpoint,
-            data,
-            fresh_test,
-        } => bitlearn::emergence::collective::evaluate(&checkpoint, &data, fresh_test)?,
+        Command::CollectiveEval { checkpoint, data } => {
+            bitlearn::emergence::collective::evaluate(&checkpoint, &data)?
+        }
         Command::Emerge(args) => bitlearn::emergence::runner::run(args)?,
         Command::EmergeResume { run_dir } => bitlearn::emergence::runner::resume(&run_dir)?,
         Command::EmergeStage {

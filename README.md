@@ -19,35 +19,38 @@ Historical native results retain their original physics and accounting.
 
 ## Collective predictive contribution
 
-`collective` evolves a **resource-funded population with overlapping lives**.
-Organisms can survive temporary losses, finance descendants, and change their
-lifecycle decisions with their current state. CUDA performs all predictor and
-controller inference. Native `evolve` and the earlier `emerge` controls are unchanged.
+`collective` evolves a **population with free births and prediction-driven
+turnover under a quota**. Better predictive contributors reproduce more often
+and face less mortality. CUDA performs all predictor and recurrent lifecycle
+inference. Native `evolve` is unchanged; shared graph mutation also affects `emerge`.
 
-Residents commit **four categorical byte distributions**, each a softmax over all
-256 byte values. Each of the 1,024 logits has an inherited graph-node source,
-real-valued weight and bias: `bias + weight * (2 * state - 1)`. Initialization is
-corpus-blind, near-uniform random output—not a fitted frequency table.
+Residents use **one shared 256-way categorical next-byte readout**. Each logit
+has an inherited graph-node source, real-valued weight and bias:
+`bias + weight * (2 * state - 1)`. Initialization is corpus-blind, near-uniform
+random output—not a fitted frequency table.
 
-The initial four distributions read initial graph state before any input.
-After a complete d-byte UTF-8 code point is revealed:
+True bytes remain hidden until their complete UTF-8 character is finished:
 
-1. Consume its d already-committed distributions.
-2. Process **all d bytes**, MSB-first, with one recurrent graph tick per input bit.
-3. Carry the remaining 4−d distributions and their authorities **unchanged**.
-4. Append d distributions from horizon heads `4−d..3` of the updated graph.
+1. Predict the next byte from the current graph state, initially inherited state.
+2. For each further byte of the unfinished character, advance the graph once
+   with neutral `0.5` input, then predict using the same shared readout.
+3. Only after all predictions for the complete character exist, reveal **all
+   its bytes**, MSB-first, with one synchronous recurrent tick per input bit.
+4. Predict the next character immediately from the updated state.
 
-A one-byte character carries three forecasts forward; a four-byte character
-consumes the entire buffer. This is no longer a scalar readout with a 32-bit
-sensor delay. The graph receives the actual completed input, but no loss,
-correctness flag, gradient, or automatic parameter update. Learning within a
-life must arise through recurrent state dynamics; parameters change only at birth.
+There is no stale four-byte forecast queue, no reset between characters, and
+no feedback of a guessed byte as though it were truth. The organism receives
+actual completed input, not loss, correctness flags, gradients or automatic
+parameter updates. Within-life learning must arise through recurrent state;
+parameters change only at birth.
 
-Predictive state and forecasts reset per scoring life; lifecycle state does not.
-Valid UTF-8 code points occupy 1–4 bytes;
-invalid/truncated bytes, including window-edge fragments, are single-byte units.
-Four categorical marginals are **not a joint character distribution** and do
-not enforce valid UTF-8 output. Grapheme clusters may span multiple code points.
+Predictive state resets per scoring life; lifecycle state does not. Valid UTF-8
+code points occupy 1–4 bytes. Malformed bytes, including orphan continuations,
+are singleton feedback units. A **valid but truncated final prefix remains
+withheld**, including from terminal controller state. Its continuation
+predictions still receive neutral ticks. Predictions do not enforce valid UTF-8
+output or form an observed-prefix-conditioned joint character distribution.
+Grapheme clusters may span multiple code points.
 Stable f64 softmax is mixed with a total `1e-6` uniform probability mass before
 f32 storage, preserving support without independently clipping categories.
 
@@ -58,117 +61,126 @@ f32 storage, preserving support without independently clipping categories.
 P(y) = sum_i a_i * p_i(y) / sum_i a_i
 uniform: a_i = 1; evolved: a_i = clipped authority readout in [0,1]
 all abstain: P(y) = 1/256
-resource credit is additive log-score contribution relative to the uniform predictor
+predictive advantage_i = bpb(guild without i) - bpb(guild)
 ```
 
 ### Scarcity, not immediate admission
 
-Every round samples one shared training context. Organisms pay for computation
-and storage **before** seeing it. An organism unable to afford awake computation
-falls back to paid dormancy; inability to pay dormant upkeep causes death.
-Dormant organisms do not predict or earn income. No rescue, reseeding, random
-eviction, fixed lifespan, or elite exemption exists.
+Every living organism predicts on the same sampled training context. Scarcity
+is the population quota plus the existing work/storage ceilings—not a food
+balance. Birth has **no construction charge, reserve transfer, funding gate,
+or accuracy-admission test**. Below quota, children fill vacancies. At quota,
+each birth displaces a sampled living incumbent, possibly its own parent.
+Every newborn survives until its first predictive trial in the next round;
+it cannot reproduce or become a victim during its birth round.
 
-For each observed byte let `U=1/256`, `w_i=a_i/sum(a)`, and `P=sum(w_i*p_i)`.
-An organism's context credit is
+Advantage is the whole-context leave-one-out loss difference above. Removing
+a useful contributor raises loss; removing a harmful contributor lowers it.
+An empty or all-abstaining guild predicts uniform8. Being better than uniform
+does not imply being useful to the current guild. These advantages are **not
+additive credits**, Shapley values, or gradient updates.
 
-```text
-C_i = mean_bytes[ w_i * (p_i - U) * log2(P/U)/(P-U) ]
-limit of log2(P/U)/(P-U) at P=U: 1/(U*ln(2))
-sum_i C_i = 8 - collective_bpb
-income_i = resource_supply * max(C_i,0) / sum_j max(C_j,0)
-```
-
-Aggregate across the **whole context before** taking the positive part.
-No positive credits means no distributed income; all-abstain credits are zero.
-Duplicate useful predictors split credit rather than each manufacturing a new
-resource grant. Compute is priced separately, so break-even depends on
-contribution versus cost—not the dimensionally misleading `bpb/compute` ratio.
-This is an explicit attribution rule, not exact Shapley credit or a supplied
-gradient optimizer. Negative contributors can still live and reproduce from reserves.
-
-The resource unit is `R=4,194,304` semantic work units. With context bytes `W`,
-predictor nodes `N`, lifecycle nodes `H`, and logical organism bytes `M`:
+Let `r_i` be normalized rank, with 1 best, 0 worst, average ranks for exact
+ties, and .5 for a singleton. With inherited birth weight `b_i` in [.5,1.5]
+and death control `d_i` in [0,1]:
 
 ```text
-awake upkeep   = (W*(256 + 8*N) + M + H) / R
-dormant upkeep = (M + H) / R
-assembly      = (max(parent_M, child_M) + 8*mutation_events) / R
+birth intensity_i = exp(4*r_i)*b_i / mean_j(exp(4*r_j)*b_j)
+quota victim weight_i = exp(4*(1-r_i))*(.5+d_i)
+independent hazard_i = -ln(1-(.001+.999*d_i))
+                       * exp(4*(1-r_i)) / mean_j(exp(4*(1-r_j)))
 ```
 
-Semantic work, not backend cache hits or wall time, determines prices. Training
-consumes all terminal source feedback so its final predictor state is available
-to the lifecycle controller, without rewriting any frozen forecast.
+Victims are sampled, not deterministically culled. Birth intensity has mean
+one before phase, maturity, cooldown and intervening death. Quota mortality
+has full support: no controller can grant an elite exemption. The compulsory
+independent mortality floor prevents a guild with suppressed births and zero
+death controls from becoming immortal; certainty at `d_i=1` remains exact.
+Negative advantages still participate in selection. There is no rescue or
+automatic reseeding.
+
+Training consumes all **complete-character** terminal feedback so the lifecycle
+controller can observe final predictor state without changing any scored prediction.
 
 ### Inherited, state-dependent lifecycle control
 
 Each genome also carries a recurrent soft-logic controller, initially eight
 nodes, with mutable connections, truth tables, retention, initial state and
-readout offsets/weights. It observes predictor terminal state and eight
-normalized ecological sensors: **reserves, age, time since last reproduction,
-income, cost, crowding, offspring count, and paid activity**.
+readout offsets/weights. It observes predictor terminal state and six
+normalized ecological sensors: **age, time since last reproduction,
+predictive advantage, predictive rank, crowding, and offspring count**.
 
-Nine outputs control **activity, birth rate, offspring investment, mutation
-dose, structural-mutation probability, programmed-death probability, maturity,
-cooldown, and birth-phase offset**. The controller ticks after income; activity
-selects next round's requested awake mask. Body observations are neutral while
-dormant. The controller never receives per-bit losses or gradients.
+Seven outputs control **birth weight, mutation dose, structural-mutation
+probability, death probability, maturity, cooldown, and birth-phase offset**.
+Controllers tick after current-context advantages are recorded. They do not
+receive per-bit losses or gradients. Predictive graphs receive neither the
+ecological sensors nor automatic parameter updates.
 
-Births follow an exponential point process after the phase offset; maturity and
-cooldown apply at each actual event time. Programmed death has a sampled
-within-round time; death wins exact event-time ties. A dead parent cannot act
-later, and newborns first act in the next round.
+Births follow an exponential point process after the phase offset; maturity
+and cooldown apply at actual event times. Independent death has a sampled
+within-round time. Events are chronological, with death winning exact ties.
+A dead parent cannot act later. Replacement samples only evaluated original
+incumbents, never an untested newborn.
 
-Parents offer a fraction of their balance, pay assembly from that offer, and
-transfer the remainder as the child's endowment. A child must receive
-at least one awake-round cost, but faces **no accuracy-admission test**.
-Unaffordable offers are screened using the maximum assembly bound plus minimum
-possible predictive work; a constructed but under-endowed child still costs
-assembly. Capacity blocks births without evicting incumbents. Reproduction
-mutates the child's predictor and lifecycle genome, never the parent's.
-Offspring reset inherited controller initial state rather than copying parental
-activity, age or controller memory.
+Reproduction mutates the child's predictor and lifecycle genome, never the
+parent's. Offspring reset inherited controller initial state rather than
+copying parental age or controller memory. A worse child is still admitted:
+this is not a return to greedy replacement.
 
-Defaults: **64 founders**, capacity **1,024**, supply **64 units/round**,
-founder reserves **eight own awake-round costs**, 32 predictor nodes, and
-8-KiB contexts. Lifecycle initialization uses jittered, mutable raw offsets
-centered on activity `.95`, birth rate `.25`, investment `.5`, mutation dose `2`,
-structural probability `.02`, death probability `.001`, maturity/cooldown `1`,
-and phase `.5`. These are disclosed initialization priors, not fixed conditional
-policies. Safety bounds are 32 controller nodes, 64 mutation events per birth,
-and 64 birth attempts per parent per round. Capacity, funding, maturity and
-cooldown blocks are logged.
+Growth copies exact node parameters, inputs and initial state, then alternates
+existing consumers between the original and copy. Predictions remain unchanged
+until a later mutation specializes either node. Predictor duplication includes
+categorical/authority readouts and lifecycle taps; controller duplication includes
+its recurrent consumers and control heads. Sparse consumers can still leave one
+copy unused. Deletion leaves dangling sources neutral and is not an exact inverse.
+
+Source mutation first chooses a kind uniformly, then an address: predictor
+internal/input/constant, or controller internal/predictor/sensor/constant.
+Constants are uniform among zero/half/one. These are explicit mutation priors;
+input connections are heritable, not compulsory, and input access no longer
+becomes rarer merely because a graph grows. No activity bonus or planted learner
+is supplied.
+
+Defaults: **64 founders**, quota **1,024**, 32 predictor nodes, eight lifecycle
+nodes, and 8-KiB contexts. Lifecycle initialization uses jittered, mutable raw
+offsets centered on birth weight `1`, mutation dose `2`, structural probability
+`.02`, death control `.001`, maturity/cooldown `1`, and phase `.5`.
+These are disclosed initialization priors. Bounds are 32 controller nodes,
+64 mutation events per birth and 64 birth attempts per parent per round.
+Maturity/cooldown blocks and realized parent/victim ranks are logged.
 
 ```bash
 cargo build --release
 mlq submit --name bitlearn-collective --max-parallel-runs 1 --time-limit 12m --cwd "$PWD" -- \
   target/release/bitlearn collective \
-  --train train.utf8 --development development.utf8 \
+  --train train.utf8 \
   --run-dir runs/collective-example --time-limit-seconds 570
 ```
 
-Both inputs must be distinct raw UTF-8 files. Training needs one complete
-context; development is scored in full, including its short final life.
-The run directory must be new. `--rounds` defaults to 10,000; development runs
-initially and every five completed rounds, not automatically at the round
-limit. Extinction retains the **pre-extinction** champion: terminal uniform
-8-bpb evaluation cannot replace it with an empty population.
-`--patience` counts development evaluations without improvement and defaults
-to disabled. The native time limit discards an incomplete transaction.
+Training takes one raw UTF-8 file containing at least one complete context.
+Each encounter samples a context shared by the living competitors; predictive
+advantage on that encounter drives reproduction and mortality. **There is no
+development evaluation, validation gate, champion selection or patience in the
+evolution loop.** Organisms need not encounter the entire environment.
+The run directory must be new. `--rounds` defaults to 10,000; the only automatic
+stops are the round target, native time limit and extinction, without reseeding.
+The native time limit discards an incomplete transaction.
 
 `collective-resume --run-dir runs/collective-example` resumes the saved target;
 `--additional-rounds N` sets a target N rounds beyond the committed round.
-Balances, age, reproduction history, controller state, awake masks, IDs and
-namespaced RNG progression survive resume. Predictive states still reset per
-context. An already finished resume repairs exports without advancing life.
+Ages, reproduction history, controller state, predictive advantages/ranks, IDs
+and namespaced RNG progression survive resume. Predictive states still reset
+per context. A finished resume repairs exports without advancing life.
 
-Checkpoints use **schema 5**. `initial.json`, `latest.json`, and `champion.json`
-contain complete ecological snapshots; the recovery file embeds the authoritative
-champion and committed `metrics.jsonl`/`events.jsonl` offsets. Resume truncates
-uncommitted suffixes and rebuilds champion/TensorBoard exports. Full snapshot
-digests and source/dependency/PTX provenance reject incompatible replay.
-JSON preserves exact floating-point state. **Schema-4 runs remain untouched
-and require their original frozen executables; no conversion exists.**
+Checkpoints use **schema 8**. `initial.json` preserves the founding population;
+`latest.json` stores the current complete ecology and committed
+`metrics.jsonl`/`events.jsonl` offsets, not a population chosen by a held-out score.
+Resume truncates uncommitted suffixes and rebuilds TensorBoard exports. Full
+snapshot digests and source/dependency/PTX provenance reject incompatible replay.
+JSON preserves exact floating-point state. **Schema-4/5/6/7 collective runs remain
+untouched and require their original frozen executables; no conversion exists.**
+Standalone `emerge` checkpoints are now schema 3 because shared graph mutation
+changed; its older checkpoints likewise require their frozen executable.
 
 Randomness is isolated by seed, round, stable organism ID and action domain.
 Diagnostics and GPU staging do not advance birth/window streams. Fixed-round
@@ -178,15 +190,18 @@ settings; wall-clock completion and timing counters are not deterministic.
 ```bash
 mlq submit --name bitlearn-collective-replay --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
   target/release/bitlearn collective-eval \
-  --checkpoint runs/collective-example/champion.json --data development.utf8
+  --checkpoint runs/collective-example/latest.json --data development.utf8
 ```
 
-Frozen evaluation reports the entire saved awake guild's bpb and actual scored
-bytes. It resets predictive state per life but **does not tick controllers,
-change participation, fund reproduction, or alter checkpoints**.
-An empty awake guild is the uniform 8-bpb predictor, not an automatic rescue.
-`--fresh-test` explicitly permits a separately supplied file and rejects
-training/development identities.
+Held-out evaluation is a **separate, explicitly requested experiment**, not a
+stage of evolution. It scores the entire supplied nonempty raw UTF-8 file,
+including short tails with byte weighting, and reports its path, byte count and
+digest alongside the frozen population's bpb and snapshot digest. The source
+must differ from training in both canonical path and content hash.
+Evaluation resets predictive state per life but **does not tick controllers,
+perform selection, reproduce, or alter checkpoints**. It can score `initial.json`
+or `latest.json` without the original training file being present.
+An empty guild is the uniform 8-bpb predictor, not an automatic rescue.
 
 For a frozen acquisition diagnostic, build the matching
 `collective_acquisition` example and queue it separately:
@@ -195,47 +210,53 @@ For a frozen acquisition diagnostic, build the matching
 cargo build --release --example collective_acquisition
 mlq submit --name bitlearn-collective-acquisition --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
   target/release/examples/collective_acquisition \
-  --run-dir runs/collective-example --output runs/collective-example-acquisition.json
+  --run-dir runs/collective-example --development development.utf8 \
+  --output runs/collective-example-acquisition.json
 ```
 
-It replays the complete development score, then compares correct, neutral and
-mismatched 4 KiB prefixes on 64 disjoint lives. Neutral intervention masks every
-prefix source bit while retaining input codepoint boundaries; subsequent query
-inputs/targets are matched. When a codepoint crosses the prefix boundary,
-query evidence can affect appended forecasts 1–4 bytes into the query.
-First-64-byte and later-query effects are separate, excluding buffered forecasts
-from the late comparison.
+It scores the current saved population on the supplied development file, then
+compares correct, neutral and mismatched 4 KiB prefixes on 64 disjoint lives.
+Neutral intervention masks prefix input bits while retaining character boundaries;
+query inputs and targets are matched. Query evidence first becomes available
+after the containing character completes. First-64-byte and later-query effects
+are separated to distinguish boundary transients from persistent state.
 Useful persistent state is not automatically a learned algorithm, and fast
 within-query adaptation can escape this diagnostic.
 
-`metrics.jsonl` and TensorBoard's `collective/*`, `ecology/*`, `resources/*`,
-`actions/*`, `credits/*` and `timing/*` expose predictive scores, paid versus
-scheduled activity, reserves/runway, population/age, births/deaths, blocked
-attempts, prices, conservation residuals and mean decoded controls.
-`events.jsonl` records stable parent/child identities, event times, reasons,
-assembly, endowments and mutation counts. More diversity or longer life is not
-success by itself: the experiment must demonstrate useful descendant progress.
+`metrics.jsonl` and TensorBoard's `collective/*`, `ecology/*`, `turnover/*`,
+`actions/*`, `advantage/*` and `timing/*` expose sampled training loss,
+population/age, births/deaths, parent/victim ranks, blocked attempts and mean
+decoded controls. `events.jsonl` records stable parent/child identities, event
+times, reasons, predictive advantage/rank and mutation counts.
+Training loss varies with sampled context difficulty; it is not a held-out
+progress curve. Separate frozen evaluations measure generalization without
+feeding their results back into the ecology.
 
 The ensemble is not free: K64×32 nodes perform 2,048 updates per revealed input
-bit, plus 256 logits/softmax per forecast byte per member. `--work-per-bit`
-bounds recurrent predictor updates, not categorical output work.
-`--memory-bytes` includes the complete organism, with room reserved for the
-maximum controller. Raw bpb excludes transmitting the inherited population.
+bit, plus neutral continuation ticks and 256 logits/softmax per forecast byte/member.
+`--work-per-bit` bounds recurrent updates with a conservative nine-ticks-per-byte
+envelope: the body cap is `floor(8*work_per_bit/9)`, or **113 nodes** by default,
+further bounded by memory. Counters charge actual work: eight ticks per revealed
+byte plus one per continuation prediction. Pending final prefixes pay no feedback
+ticks. Categorical output work is separate. `--memory-bytes` includes the complete
+organism, reserving space for the maximum controller. The shared readout costs
+4,112 persistent bytes, with no forecast FIFO; raw bpb excludes genome transmission.
 
 Each f32 categorical trace plus authority costs **1,028 bytes per organism per
 corpus byte**—514 MiB for K64 on 8 KiB. `--gpu-memory-bytes` defaults to 16 GiB
-and bounds active-guild/development working sets; CUDA context storage is
+and bounds full-guild/development working sets; CUDA context storage is
 separate. Full development is chunked without changing independent-life
 boundaries or byte weighting. Traces and policy execution stay on CUDA.
 
-The current benchmark replays authenticated schema-5 snapshots, terminal
-prediction/credit attribution, every survivor's controller, and full development:
+The current benchmark replays authenticated schema-8 initial/latest snapshots,
+terminal prediction/leave-one-out advantages, every controller, and separately
+supplied full development:
 
 ```bash
 cargo build --release --example collective_bench
 mlq submit --name bitlearn-ecology-bench --max-parallel-runs 1 --time-limit 6m --cwd "$PWD" -- \
   target/release/examples/collective_bench \
-  --run-dir runs/collective-example --corpus train.utf8 \
+  --run-dir runs/collective-example --corpus train.utf8 --development development.utf8 \
   --reps 3 --output /tmp/ecology-bench.json
 ```
 
@@ -276,7 +297,7 @@ was essentially unchanged. These are stage timings, not a measured whole-run
 speedup; source packing, allocation and the named scoring reductions are included.
 That schema-4 benchmark used 289 candidate rows and 64 × 14 independent
 8-KiB development lives. Reproduction requires its frozen before/after
-executables and benchmark source, not the current schema-5 command.
+executables and benchmark source, not the current schema-8 command.
 The archived `--compare` check required identical workloads and results. Evidence:
 [`runs/categorical_performance_20260911T000745Z/softmax-cache.json`](runs/categorical_performance_20260911T000745Z/softmax-cache.json),
 paired with `initial-baseline.json` in that directory.

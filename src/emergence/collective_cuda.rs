@@ -1,9 +1,9 @@
 //! Device-resident categorical mixtures of causal recurrent graph forecasts.
 //!
-//! Traces are f32 [row][byte][256], authorities f32 [row][byte]. Four initial
-//! forecasts read the initial state. A completed source codepoint is then fully
-//! processed MSB-first; surviving commitments stay frozen and only consumed
-//! horizons are replenished. Scoring targets never enter graph dynamics.
+//! Traces are f32 [row][byte][256], authorities f32 [row][byte]. One shared
+//! readout predicts each byte, with neutral recurrent ticks within a character.
+//! Only complete source characters are then processed MSB-first; unfinished
+//! suffixes remain withheld. Scoring targets never enter graph dynamics.
 //! Weighted scoring retains f64 observed-byte numerator/denominator sums and
 //! positive prefix/suffix leave-one-out sums to avoid dominant-vote cancellation.
 
@@ -19,7 +19,7 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 
-use super::collective_genome::{Member, BYTE_VALUES, LOOKAHEAD_BYTES};
+use super::collective_genome::{Member, BYTE_VALUES};
 use super::collective_life::{
     LifeActions, LifeGenome, LifeOutput, LifeSource, CONTROL_COUNT, MAX_LIFE_NODES, SENSOR_COUNT,
 };
@@ -36,7 +36,7 @@ const FUNCTIONS: &[&str] = &[
     "collective_gather",
     "collective_fingerprints",
     "collective_equal",
-    "collective_credits",
+    "collective_advantages",
     "collective_life",
 ];
 
@@ -251,8 +251,8 @@ impl Engine {
         })
     }
 
-    /// Collective four-byte forecasts with prediction and authority read from the
-    /// same committed state. Every life, including a short tail, starts afresh.
+    /// Causal next-byte predictions and authority share the current graph state.
+    /// Every life, including a short tail, starts from inherited initial state.
     pub fn predict_members(
         &mut self,
         members: &[Member],
@@ -263,10 +263,10 @@ impl Engine {
         self.predict_inputs(members, evolved_authority, bytes, bytes, window_bytes, 0)
     }
 
-    /// Forecast separate scoring targets from source inputs. Source codepoints
-    /// are revealed only after consuming their frozen forecasts. Every byte in
-    /// `neutral_prefix_bytes` feeds neutral 0.5 for all eight ticks in each life.
-    /// Parsing uses inputs; targets never affect boundaries or graph dynamics.
+    /// Predict separate scoring targets from source inputs. Complete source
+    /// characters are revealed only after all their next-byte predictions.
+    /// `neutral_prefix_bytes` masks feedback bits only, independently in each life.
+    /// Partial-character prediction ticks are always neutral; targets never drive state.
     pub fn predict_inputs(
         &mut self,
         members: &[Member],
@@ -300,8 +300,8 @@ impl Engine {
             .map(|(predictions, _)| predictions)
     }
 
-    /// One fresh predictive life per borrowed member, with all input feedback
-    /// consumed after its frozen forecasts have been committed.
+    /// One fresh predictive life per borrowed member, consuming each complete
+    /// character after prediction. Valid unfinished suffixes remain withheld.
     pub fn predict_terminal(
         &mut self,
         members: &[&Member],
@@ -368,8 +368,8 @@ impl Engine {
             "collective corpus exceeds CUDA indexing range"
         );
         ensure!(
-            rows <= i32::MAX as usize / (2 * LOOKAHEAD_BYTES * BYTE_VALUES),
-            "collective categorical heads exceed CUDA indexing range"
+            rows <= i32::MAX as usize / (2 * BYTE_VALUES),
+            "collective categorical readouts exceed CUDA indexing range"
         );
         let windows = targets.len().div_ceil(window_bytes);
         let lives = rows
@@ -601,7 +601,7 @@ impl Engine {
         ))
     }
 
-    /// CUDA-only recurrent lifecycle tick and action decoding. Dormant predictor
+    /// CUDA-only recurrent lifecycle tick and action decoding. Uncaptured predictor
     /// sources are neutral; callers validate their full ecological genomes.
     pub fn life_actions(
         &mut self,
@@ -622,8 +622,8 @@ impl Engine {
         );
         ensure!(
             MAX_LIFE_NODES == 32
-                && SENSOR_COUNT == 8
-                && CONTROL_COUNT == 9
+                && SENSOR_COUNT == 6
+                && CONTROL_COUNT == 7
                 && MAX_LIFE_NODES <= self.runtime.max_threads
                 && 2 * MAX_LIFE_NODES * std::mem::size_of::<f32>() <= self.runtime.max_shared_bytes,
             "lifecycle CUDA ABI or launch limits differ"
@@ -649,7 +649,7 @@ impl Engine {
             );
             let body = if let Some(index) = body_rows[row] {
                 let terminal = terminal
-                    .ok_or_else(|| anyhow!("awake lifecycle row requires terminal states"))?;
+                    .ok_or_else(|| anyhow!("mapped lifecycle row requires terminal states"))?;
                 ensure!(
                     index < terminal.node_ids.len() && index <= i32::MAX as usize,
                     "lifecycle terminal row out of range"
@@ -826,15 +826,16 @@ impl Engine {
             .collect()
     }
 
-    /// Full-context baseline-anchored per-row credits, reduced entirely on device.
-    pub fn compression_credits(&mut self, mixture: &Mixture) -> Result<Vec<f64>> {
+    /// Full-context per-row loss without this voter minus guild loss, in bpb.
+    /// Empty/abstaining leave-one-out guilds predict uniform8. Not additive.
+    pub fn predictive_advantages(&mut self, mixture: &Mixture) -> Result<Vec<f64>> {
         let predictions = &mixture.predictions;
         let (tiles, launch) = self.prepare_reduction(predictions.n_bytes(), predictions.len())?;
         let function = self
             .runtime
             .dev
-            .get_func(MODULE, "collective_credits")
-            .ok_or_else(|| anyhow!("missing collective credit kernel"))?;
+            .get_func(MODULE, "collective_advantages")
+            .ok_or_else(|| anyhow!("missing collective advantage kernel"))?;
         unsafe {
             function.launch(
                 launch,
@@ -842,13 +843,15 @@ impl Engine {
                     &predictions.traces,
                     &predictions.authorities,
                     &mixture.sums,
+                    &mixture.residuals,
                     &predictions.corpus.device,
                     self.partials.as_mut().unwrap(),
                     predictions.n_bytes() as u64,
+                    predictions.len() as i32,
                 ),
             )
         }
-        .context("attributing collective compression credits")?;
+        .context("scoring collective predictive advantages")?;
         self.finish_reduction(tiles, predictions.len(), predictions.n_bytes())
     }
 
@@ -874,19 +877,15 @@ impl Engine {
         );
         let n_bytes = predictions.n_bytes();
         let count = n_bytes
-            .checked_mul(2)
+            .checked_mul(3)
             .filter(|&count| count.checked_mul(8).is_some())
             .ok_or_else(|| anyhow!("collective sum size overflow"))?;
         let sums = unsafe { self.runtime.dev.alloc::<f64>(count) }?;
-        let residual_count = if predictions.evolved {
-            count
-                .checked_mul(predictions.rows)
-                .filter(|&count| count.checked_mul(8).is_some())
-                .ok_or_else(|| anyhow!("collective residual size overflow"))?
-        } else {
-            1
-        };
-        // The uniform kernel never dereferences this one-element residual buffer.
+        let residual_count = n_bytes
+            .checked_mul(2)
+            .and_then(|count| count.checked_mul(predictions.rows))
+            .filter(|&count| count.checked_mul(8).is_some())
+            .ok_or_else(|| anyhow!("collective residual size overflow"))?;
         let residuals = unsafe { self.runtime.dev.alloc::<f64>(residual_count) }?;
         let mut mixture = Mixture {
             predictions,
@@ -915,7 +914,6 @@ impl Engine {
                     &mut mixture.residuals,
                     predictions.n_bytes() as u64,
                     predictions.rows as i32,
-                    predictions.evolved as i32,
                 ),
             )
         }
@@ -1483,7 +1481,7 @@ impl Engine {
     pub fn download_authority_sums(&self, mixture: &Mixture) -> Result<Vec<f64>> {
         self.runtime
             .dev
-            .dtoh_sync_copy(&mixture.sums.slice(mixture.predictions.n_bytes()..))
+            .dtoh_sync_copy(&mixture.sums.slice(mixture.n_bytes()..2 * mixture.n_bytes()))
             .context("downloading collective total-authority fixture")
     }
 }

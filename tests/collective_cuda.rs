@@ -4,9 +4,8 @@
 
 use bitlearn::config::DEFAULT_EPS;
 use bitlearn::emergence::collective_cuda::Engine;
-use bitlearn::emergence::collective_genome::{ByteLogit, Member, BYTE_VALUES, LOOKAHEAD_BYTES};
+use bitlearn::emergence::collective_genome::{ByteLogit, Member, BYTE_VALUES};
 use bitlearn::emergence::graph::{Graph, Node, Source};
-use std::collections::VecDeque;
 
 fn near(a: f64, b: f64, tolerance: f64) {
     assert!(
@@ -34,14 +33,14 @@ fn uniform() -> Member {
                 weight: 0.0,
                 bias: 0.0
             };
-            LOOKAHEAD_BYTES * BYTE_VALUES
+            BYTE_VALUES
         ],
     }
 }
 fn binary(p: f32) -> Member {
     let mut m = uniform();
     for (i, l) in m.logits.iter_mut().enumerate() {
-        l.bias = match i % BYTE_VALUES {
+        l.bias = match i {
             255 => p.ln(),
             0 => (1.0 - p).ln(),
             _ => -40.0,
@@ -49,31 +48,30 @@ fn binary(p: f32) -> Member {
     }
     m
 }
-// Last input bit drives logits, penultimate bit drives authority. Both must be
-// available when refilling after a completed multi-byte character.
+// Last tick drives logits; the previous tick drives authority. Distinct inherited
+// states expose an unwanted initial neutral tick as well as premature feedback.
 fn sensor_member() -> Member {
     let mut m = uniform();
     m.graph.nodes[0].sources = [Source::PreviousInput, Source::Half];
     m.graph.nodes[0].q = [0.0, 0.0, 1.0, 1.0];
+    m.graph.nodes[0].initial = 0.25;
     m.graph.nodes.push(Node {
         id: 19,
         sources: [Source::Node(7), Source::Half],
         q: [0.0, 0.0, 1.0, 1.0],
         lambda: 1.0,
-        initial: 0.5,
+        initial: 0.75,
     });
     m.graph.next_id = 20;
     m.authority = 19;
-    for head in 0..LOOKAHEAD_BYTES {
-        m.logits[head * BYTE_VALUES + 255].weight = 2.0;
-        m.logits[head * BYTE_VALUES + 255].bias = head as f32 * 0.25;
-    }
+    m.logits[255].weight = 2.0;
+    m.logits[255].bias = 0.375;
     m
 }
-// Independent analytic oracle: no graph reference implementation, delayed bit
-// indexing, or kernel calls. A FIFO of whole categorical distributions.
-fn distribution(head: usize, last_bit: f32) -> Vec<f32> {
-    let exp = (head as f64 * 0.25 + 2.0 * (2.0 * last_bit as f64 - 1.0)).exp();
+// Independent analytic readout and UTF-8 parser: neither calls graph/reference
+// inference nor the production boundary helper.
+fn distribution(last_bit: f32) -> Vec<f32> {
+    let exp = (0.375 + 2.0 * (2.0 * last_bit as f64 - 1.0)).exp();
     (0..BYTE_VALUES)
         .map(|b| {
             let p = if b == 255 { exp } else { 1.0 };
@@ -81,53 +79,101 @@ fn distribution(head: usize, last_bit: f32) -> Vec<f32> {
         })
         .collect()
 }
-fn character_fifo(text: &str) -> Vec<(Vec<f32>, f32)> {
-    let mut pending: VecDeque<_> = (0..LOOKAHEAD_BYTES)
-        .map(|head| (distribution(head, 0.5), 0.5))
-        .collect();
-    let mut committed = Vec::new();
-    for character in text.chars() {
-        let mut encoded = [0; 4];
-        let bytes = character.encode_utf8(&mut encoded).as_bytes();
-        committed.extend(pending.drain(..bytes.len()));
-        let last = *bytes.last().unwrap();
-        for head in LOOKAHEAD_BYTES - bytes.len()..LOOKAHEAD_BYTES {
-            pending.push_back((
-                distribution(head, (last & 1) as f32),
-                ((last >> 1) & 1) as f32,
-            ));
+fn source_unit(bytes: &[u8]) -> (usize, bool) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.chars().next().unwrap().len_utf8(), true),
+        Err(error) if error.valid_up_to() > 0 => (
+            std::str::from_utf8(&bytes[..error.valid_up_to()])
+                .unwrap()
+                .chars()
+                .next()
+                .unwrap()
+                .len_utf8(),
+            true,
+        ),
+        Err(error) if error.error_len().is_none() => (bytes.len(), false),
+        Err(_) => (1, true),
+    }
+}
+
+fn character_predictions(
+    bytes: &[u8],
+    window: usize,
+    neutral_prefix: usize,
+) -> Vec<(Vec<f32>, f32)> {
+    let mut predicted = Vec::new();
+    for life in bytes.chunks(window) {
+        let (mut last, mut previous) = (0.25, 0.75);
+        let mut position = 0;
+        while position < life.len() {
+            let (width, complete) = source_unit(&life[position..]);
+            for byte in 0..width {
+                if byte > 0 {
+                    previous = last;
+                    last = 0.5;
+                }
+                predicted.push((distribution(last), previous));
+            }
+            if complete {
+                for (offset, &byte) in life[position..position + width].iter().enumerate() {
+                    for bit in (0..8).rev() {
+                        previous = last;
+                        last = if position + offset < neutral_prefix {
+                            0.5
+                        } else {
+                            ((byte >> bit) & 1) as f32
+                        };
+                    }
+                }
+            }
+            position += width;
         }
     }
-    committed
+    predicted
 }
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq"]
-fn rolling_forecasts_use_complete_characters_and_preserve_carried_distributions() {
+fn shared_next_byte_readout_matches_independent_delayed_character_oracle() {
     let mut engine = Engine::new().unwrap();
-    let text = "Aé𐍈€zñ語𐐀tail123456";
-    let predictions = engine
-        .predict_members(&[sensor_member()], true, text.as_bytes(), text.len())
-        .unwrap();
-    let actual = engine.download_predictions(&predictions).unwrap();
-    let authorities = engine.download_authorities(&predictions).unwrap();
-    for (byte, (expected, a)) in character_fifo(text).iter().enumerate() {
-        for category in 0..BYTE_VALUES {
-            near(
-                actual[byte * BYTE_VALUES + category] as f64,
-                expected[category] as f64,
-                1e-8,
-            );
+    let inputs: &[&[u8]] = &[
+        "Aé𐍈€zñ語𐐀tail".as_bytes(),
+        b"\x80\xc0\x80\xed\xa0\x80\xf4\x90\x80\x80\xe2A\xff",
+        b"A\xe2\x82",
+        b"B\xf0\x90\x8d",
+        b"\xe0\x80",
+    ];
+    for &bytes in inputs {
+        for window in [1, 2, 3, 5, 7, bytes.len()] {
+            for prefix in [0, 1, window.min(3)] {
+                let predictions = engine
+                    .predict_inputs(&[sensor_member()], true, bytes, bytes, window, prefix)
+                    .unwrap();
+                let actual = engine.download_predictions(&predictions).unwrap();
+                let authorities = engine.download_authorities(&predictions).unwrap();
+                for (byte, (expected, authority)) in character_predictions(bytes, window, prefix)
+                    .iter()
+                    .enumerate()
+                {
+                    for category in 0..BYTE_VALUES {
+                        near(
+                            actual[byte * BYTE_VALUES + category] as f64,
+                            expected[category] as f64,
+                            1e-8,
+                        );
+                    }
+                    assert_eq!(authorities[byte], *authority);
+                    near(
+                        actual[byte * BYTE_VALUES..(byte + 1) * BYTE_VALUES]
+                            .iter()
+                            .map(|p| *p as f64)
+                            .sum(),
+                        1.0,
+                        1e-7,
+                    );
+                }
+            }
         }
-        near(authorities[byte] as f64, *a as f64, 0.0);
-        near(
-            actual[byte * BYTE_VALUES..(byte + 1) * BYTE_VALUES]
-                .iter()
-                .map(|p| *p as f64)
-                .sum(),
-            1.0,
-            1e-7,
-        );
     }
 }
 
@@ -163,8 +209,9 @@ fn whole_characters_cannot_influence_their_predictions_or_authorities() {
             .unwrap();
         let changed_p = engine.download_predictions(&prediction).unwrap();
         let changed_a = engine.download_authorities(&prediction).unwrap();
-        // These include the entire changed codepoint and every older carried forecast.
-        let influence = start + LOOKAHEAD_BYTES;
+        // The changed character cannot affect any of its own predictions, but
+        // its last two bits affect the very next character without an extra tick.
+        let influence = end;
         assert_eq!(
             &p[..influence * BYTE_VALUES],
             &changed_p[..influence * BYTE_VALUES]
@@ -180,7 +227,74 @@ fn whole_characters_cannot_influence_their_predictions_or_authorities() {
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq"]
-fn source_prefix_mask_and_forecast_fifo_restart_for_each_life_and_short_tail() {
+fn character_length_and_scoring_targets_do_not_enter_partial_character_predictions() {
+    let mut engine = Engine::new().unwrap();
+    let mut common: Option<(Vec<f32>, Vec<f32>)> = None;
+    // Different values, widths, and completion status share the same prediction
+    // prefix. In particular an unfinished two-byte suffix gets no first-byte feedback.
+    for bytes in [
+        b"\xe2\x82".as_slice(),
+        b"\xe3\x83",
+        "é".as_bytes(),
+        "€".as_bytes(),
+        "𐍈".as_bytes(),
+    ] {
+        let prediction = engine
+            .predict_members(&[sensor_member()], true, bytes, bytes.len())
+            .unwrap();
+        let p = engine.download_predictions(&prediction).unwrap();
+        let a = engine.download_authorities(&prediction).unwrap();
+        if let Some((expected_p, expected_a)) = &common {
+            assert_eq!(&p[..2 * BYTE_VALUES], expected_p);
+            assert_eq!(&a[..2], expected_a);
+        } else {
+            common = Some((p[..2 * BYTE_VALUES].to_vec(), a[..2].to_vec()));
+        }
+    }
+    let ascii = engine
+        .predict_members(&[sensor_member()], true, b"A", 1)
+        .unwrap();
+    let (p, a) = common.unwrap();
+    assert_eq!(
+        engine.download_predictions(&ascii).unwrap(),
+        p[..BYTE_VALUES]
+    );
+    assert_eq!(engine.download_authorities(&ascii).unwrap(), a[..1]);
+
+    let inputs = "Aé€𐍈z".as_bytes();
+    let baseline = engine
+        .predict_inputs(&[sensor_member()], true, inputs, inputs, inputs.len(), 1)
+        .unwrap();
+    let p = engine.download_predictions(&baseline).unwrap();
+    let a = engine.download_authorities(&baseline).unwrap();
+    for target in [0, 255] {
+        let targets = vec![target; inputs.len()];
+        let prediction = engine
+            .predict_inputs(&[sensor_member()], true, inputs, &targets, inputs.len(), 1)
+            .unwrap();
+        assert_eq!(engine.download_predictions(&prediction).unwrap(), p);
+        assert_eq!(engine.download_authorities(&prediction).unwrap(), a);
+        let expected = a
+            .iter()
+            .enumerate()
+            .map(|(byte, &authority)| {
+                let probability = if authority == 0.0 {
+                    1.0 / BYTE_VALUES as f64
+                } else {
+                    p[byte * BYTE_VALUES + target as usize] as f64
+                };
+                -probability.log2()
+            })
+            .sum::<f64>()
+            / inputs.len() as f64;
+        let mixture = engine.mixture(prediction).unwrap();
+        near(engine.loss(&mixture).unwrap(), expected, 1e-10);
+    }
+}
+
+#[test]
+#[ignore = "requires real CUDA; run through mlq"]
+fn source_prefix_mask_restarts_for_each_life_and_short_tail() {
     let mut engine = Engine::new().unwrap();
     let member = sensor_member();
     let inputs = [0; 17];
@@ -224,7 +338,7 @@ fn source_prefix_mask_and_forecast_fifo_restart_for_each_life_and_short_tail() {
     let changed_a = engine.download_authorities(&changed).unwrap();
     for start in (0..inputs.len()).step_by(window) {
         let end = (start + window).min(inputs.len());
-        let influence = (start + 5).min(end);
+        let influence = (start + 2).min(end);
         assert_eq!(
             &p[start * BYTE_VALUES..influence * BYTE_VALUES],
             &changed_p[start * BYTE_VALUES..influence * BYTE_VALUES]
@@ -272,7 +386,7 @@ fn inferior_individual_is_useful_until_its_strategy_is_abundant() {
     near(revised[0], 0.0, 1e-14);
     assert!(
         revised[1] < 0.0,
-        "refresh credit after replacing another resident"
+        "refresh replacement gain after replacing another resident"
     );
 }
 
@@ -286,9 +400,7 @@ fn tiny_replacement_gain_is_not_lost_to_float_mixture_rounding() {
         .unwrap();
     let old = engine.download_predictions(&residents).unwrap()[255] as f64;
     let mut child = uniform();
-    for head in 0..LOOKAHEAD_BYTES {
-        child.logits[head * BYTE_VALUES + 255].bias = 2e-7;
-    }
+    child.logits[255].bias = 2e-7;
     let children = engine.predict_members(&[child], false, &bytes, 16).unwrap();
     let next = engine.download_predictions(&children).unwrap()[255] as f64;
     let mixture = engine.mixture(residents).unwrap();
@@ -303,12 +415,10 @@ fn tiny_replacement_gain_is_not_lost_to_float_mixture_rounding() {
 fn categorical_softmax_handles_extreme_finite_logits_without_invalid_mass() {
     let mut engine = Engine::new().unwrap();
     let mut member = uniform();
-    for head in 0..LOOKAHEAD_BYTES {
-        member.logits[head * BYTE_VALUES + 17].bias = f32::MAX;
-        member.logits[head * BYTE_VALUES + 17].weight = f32::MAX;
-        member.logits[head * BYTE_VALUES + 18].bias = -f32::MAX;
-        member.graph.nodes[0].initial = 1.0;
-    }
+    member.logits[17].bias = f32::MAX;
+    member.logits[17].weight = f32::MAX;
+    member.logits[18].bias = -f32::MAX;
+    member.graph.nodes[0].initial = 1.0;
     let predictions = engine
         .predict_members(&[member], false, &[18, 17, 0], 3)
         .unwrap();

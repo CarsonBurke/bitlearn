@@ -352,7 +352,7 @@ mod cli {
                 .is_finite()
         );
         let mut obsolete = f.json("run/latest.json");
-        obsolete["schema"] = serde_json::json!(1);
+        obsolete["schema"] = serde_json::json!(2);
         fs::write(
             f.0.join("run/latest.json"),
             serde_json::to_vec(&obsolete).unwrap(),

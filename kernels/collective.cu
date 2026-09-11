@@ -3,7 +3,6 @@
 #include "graph_common.cuh"
 
 static constexpr int BYTE_VALUES = 256;
-static constexpr int LOOKAHEAD_BYTES = 4;
 
 // The public kernels launch 256 threads. Transpose their values into eight
 // strided warps so shuffle distances 16..1 reproduce the original block-tree
@@ -35,22 +34,30 @@ __device__ __forceinline__ double block_reduce(double value, double* work) {
     return __shfl_sync(0xffffffffu, value, 0);
 }
 
-// Strict UTF-8 scanning is driven only by source inputs, never scoring targets.
-// Invalid or truncated sequences consume one byte, including window fragments.
-__device__ __forceinline__ int codepoint_bytes(const uint8_t* input, uint64_t remaining) {
+// Source-only UTF-8 boundaries. A valid unfinished suffix remains withheld;
+// malformed bytes are complete singleton units, including orphan continuations.
+__device__ __forceinline__ int codepoint_bytes(
+    const uint8_t* input, uint64_t remaining, bool* complete
+) {
     const uint8_t a = input[0];
-    int n = a < 0x80 ? 1 : a >= 0xc2 && a <= 0xdf ? 2
+    const int n = a < 0x80 ? 1 : a >= 0xc2 && a <= 0xdf ? 2
         : a >= 0xe0 && a <= 0xef ? 3 : a >= 0xf0 && a <= 0xf4 ? 4 : 1;
-    if (uint64_t(n) > remaining) return 1;
-    for (int j = 1; j < n; ++j)
+    *complete = true;
+    for (int j = 1; j < n && uint64_t(j) < remaining; ++j)
         if (input[j] < 0x80 || input[j] > 0xbf) return 1;
-    if (n >= 3 && ((a == 0xe0 && input[1] < 0xa0) || (a == 0xed && input[1] >= 0xa0))) return 1;
-    if (n == 4 && ((a == 0xf0 && input[1] < 0x90) || (a == 0xf4 && input[1] >= 0x90))) return 1;
+    if (remaining > 1) {
+        if (n >= 3 && ((a == 0xe0 && input[1] < 0xa0) || (a == 0xed && input[1] >= 0xa0))) return 1;
+        if (n == 4 && ((a == 0xf0 && input[1] < 0x90) || (a == 0xf4 && input[1] >= 0x90))) return 1;
+    }
+    if (uint64_t(n) > remaining) {
+        *complete = false;
+        return int(remaining);
+    }
     return n;
 }
 
-// One block per fresh life. Future slots themselves hold the frozen queue:
-// commitments are written exactly once and survive intervening codepoints.
+// One block per fresh life. One shared readout predicts the next byte; neutral
+// ticks advance within a character before any of its actual bytes are revealed.
 extern "C" __global__ void collective_predict(
     const float* params, const int* sources, const int* lives,
     const float* logits, const int* logit_sources, const uint8_t* inputs,
@@ -71,29 +78,30 @@ extern "C" __global__ void collective_predict(
         state[i] = params[6 * (start + i) + 5];
     __syncthreads();
     uint64_t consumed = 0;
-    int first_head = 0;
-    uint64_t first_target = 0;
-    // Reuse only exactly equal logit vectors or exponential arguments. This
-    // never skips recurrence or authority reads, and caches reset each life.
+    const int index = head_start + threadIdx.x;
+    // Exact softmax reuse is local to this shared readout and fresh life.
     double previous_logit = NAN;
     double previous_argument = NAN;
     double previous_exp = 0.0;
     double previous_total = NAN;
     float previous_probability = 0.0f;
-    int previous_index = -1;
-    float previous_source = 0.0f;
-    for (;;) {
-        for (int head = first_head; head < LOOKAHEAD_BYTES; ++head) {
-            const uint64_t target = first_target + head - first_head;
-            if (target >= byte_count) break;
-            const int index = head_start + head * BYTE_VALUES + threadIdx.x;
+    while (consumed < byte_count) {
+        bool complete;
+        const int d = codepoint_bytes(inputs + consumed, byte_count - consumed, &complete);
+        for (int byte = 0; byte < d; ++byte) {
+            if (byte > 0) {
+                for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                    const int node = start + i;
+                    next[i] = graph_tick(params + 6 * node, sources[2 * node],
+                        sources[2 * node + 1], state, 0.5f, i);
+                }
+                // Every warp reads the updated shared readout immediately.
+                __syncthreads();
+                float* old = state; state = next; next = old;
+            }
             const float source = graph_source(logit_sources[index], state, 0.5f);
-            const double logit = index == previous_index && source == previous_source
-                ? previous_logit
-                : double(logits[2 * index + 1])
-                    + double(logits[2 * index]) * (2.0 * double(source) - 1.0);
-            previous_index = index;
-            previous_source = source;
+            const double logit = double(logits[2 * index + 1])
+                + double(logits[2 * index]) * (2.0 * double(source) - 1.0);
             if (!__syncthreads_and(logit == previous_logit)) {
                 const double maximum = block_reduce<true>(logit, reduction);
                 const double argument = logit - maximum;
@@ -109,16 +117,18 @@ extern "C" __global__ void collective_predict(
                 previous_total = total;
             }
             previous_logit = logit;
+            const uint64_t target = consumed + byte;
             traces[(offset + target) * BYTE_VALUES + threadIdx.x] = previous_probability;
             if (threadIdx.x == 0) {
                 const float raw = evolved ? graph_source(authority, state, 0.5f) : 1.0f;
                 authorities[offset + target] = isfinite(raw) ? fminf(1.0f, fmaxf(0.0f, raw)) : NAN;
             }
+            // Readout consumers must finish before a later tick reuses state.
+            __syncthreads();
         }
-        // Diagnostics omit unused feedback; capture alone finishes the entire
-        // source life without changing any already-frozen forecast slot.
-        if (consumed == byte_count || (!capture && consumed + LOOKAHEAD_BYTES >= byte_count)) break;
-        const int d = codepoint_bytes(inputs + consumed, byte_count - consumed);
+        // An unfinished suffix is never revealed, even to terminal lifecycle state.
+        // Noncapture may skip only the final complete unit's unused feedback.
+        if (!complete || (!capture && consumed + d == byte_count)) break;
         for (int byte = 0; byte < d; ++byte) {
             const uint64_t position = consumed + byte;
             for (int bit = 7; bit >= 0; --bit) {
@@ -137,8 +147,6 @@ extern "C" __global__ void collective_predict(
             }
         }
         if (n <= 32) __syncthreads();
-        first_target = consumed + LOOKAHEAD_BYTES;
-        first_head = LOOKAHEAD_BYTES - d;
         consumed += d;
     }
     if (capture)
@@ -155,30 +163,38 @@ __device__ __forceinline__ double observed(const float* traces, uint64_t sample,
 // Positive prefix/suffix accumulation avoids subtracting nearly equal totals.
 extern "C" __global__ void collective_sum(
     const float* traces, const float* authorities, const uint8_t* bytes,
-    double* sums, double* residuals, uint64_t n_bytes, int rows, int evolved
+    double* sums, double* residuals, uint64_t n_bytes, int rows
 ) {
     const uint64_t matrix = uint64_t(rows) * n_bytes;
     for (uint64_t byte = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          byte < n_bytes; byte += uint64_t(gridDim.x) * blockDim.x) {
         double q = 0.0, a = 0.0;
+        double common = NAN;
+        bool identical = true;
         for (int row = 0; row < rows; ++row) {
             const uint64_t i = uint64_t(row) * n_bytes + byte;
-            if (evolved) { residuals[i] = q; residuals[matrix + i] = a; }
+            residuals[i] = q; residuals[matrix + i] = a;
             const double weight = authorities[i];
-            q += weight * observed(traces, i, bytes[byte]);
+            const double p = observed(traces, i, bytes[byte]);
+            if (weight != 0.0) {
+                if (a == 0.0) common = p;
+                else identical &= common == p;
+            }
+            q += weight * p;
             a += weight;
         }
         sums[byte] = q;
         sums[n_bytes + byte] = a;
-        if (evolved) {
-            q = 0.0; a = 0.0;
-            for (int row = rows - 1; row >= 0; --row) {
-                const uint64_t i = uint64_t(row) * n_bytes + byte;
-                residuals[i] += q; residuals[matrix + i] += a;
-                const double weight = authorities[i];
-                q += weight * observed(traces, i, bytes[byte]);
-                a += weight;
-            }
+        // Exact equality, not a tolerance: duplicate votes have no marginal
+        // effect even if their weighted numerator rounds during accumulation.
+        sums[2 * n_bytes + byte] = identical ? common : NAN;
+        q = 0.0; a = 0.0;
+        for (int row = rows - 1; row >= 0; --row) {
+            const uint64_t i = uint64_t(row) * n_bytes + byte;
+            residuals[i] += q; residuals[matrix + i] += a;
+            const double weight = authorities[i];
+            q += weight * observed(traces, i, bytes[byte]);
+            a += weight;
         }
     }
 }
@@ -196,34 +212,46 @@ __device__ __forceinline__ double log_ratio(double newer, double older) {
     return fabs(delta) <= 0.5 * older ? log1p(delta / older) : log(newer) - log(older);
 }
 
-// Baseline-anchored additive attribution, aggregated before any host-side
-// positive-income filter. log1p keeps the uniform limit accurate on both sides.
-extern "C" __global__ void collective_credits(
+// Exact leave-one-out loss minus guild loss, averaged over the whole context.
+// Reuse positive residual sums: subtracting a dominant vote from guild totals
+// would erase the remaining authority and incorrectly substitute uniform8.
+extern "C" __global__ void collective_advantages(
     const float* traces, const float* authorities, const double* sums,
-    const uint8_t* bytes, double* partials, uint64_t n_bytes
+    const double* residuals, const uint8_t* bytes, double* partials,
+    uint64_t n_bytes, int rows
 ) {
     const uint64_t row = uint64_t(blockIdx.y) * n_bytes;
     const uint64_t begin = uint64_t(blockIdx.x) * 1024;
     constexpr double uniform = 1.0 / BYTE_VALUES;
     constexpr double ln2 = 0.693147180559945309417232121458176568;
-    double credit = 0.0;
+    double advantage = 0.0;
     for (uint64_t byte = begin + threadIdx.x; byte < n_bytes && byte < begin + 1024; byte += 256) {
         const double authority = authorities[row + byte];
-        const double total = sums[n_bytes + byte];
-        if (authority == 0.0 || total == 0.0) continue;
-        const double probability = sums[byte] / total;
-        const double relative = (probability - uniform) / uniform;
-        const double slope = relative == 0.0 ? 1.0 / (uniform * ln2)
-            : (fabs(relative) <= 0.5 ? log1p(relative) : log(probability / uniform))
-                / (uniform * relative * ln2);
-        credit += (authority / total) * (observed(traces, row + byte, bytes[byte]) - uniform) * slope;
+        if (authority == 0.0) continue;
+        const double p = observed(traces, row + byte, bytes[byte]);
+        const double remaining_a = residuals[uint64_t(rows) * n_bytes + row + byte];
+        double change;
+        if (remaining_a == 0.0) {
+            change = log_ratio(p, uniform);
+        } else {
+            if (p == sums[2 * n_bytes + byte]) continue;
+            const double remaining_p = residuals[row + byte] / remaining_a;
+            const double total_a = remaining_a + authority;
+            const double delta = (authority / total_a) * (p - remaining_p);
+            // log1p preserves weak but real effects; the fallback handles a
+            // near-total probability collapse without rounding its ratio to -1.
+            const double guild_p = (residuals[row + byte] + authority * p) / total_a;
+            change = delta == 0.0 ? 0.0 : fabs(delta) <= 0.5 * remaining_p
+                ? log1p(delta / remaining_p) : log_ratio(guild_p, remaining_p);
+        }
+        advantage += change / ln2;
     }
-    write_partial(credit, partials, uint64_t(blockIdx.y) * gridDim.x + blockIdx.x);
+    write_partial(advantage, partials, uint64_t(blockIdx.y) * gridDim.x + blockIdx.x);
 }
 
 static constexpr int LIFE_NODES = 32;
-static constexpr int LIFE_SENSORS = 8;
-static constexpr int LIFE_HEADS = 9;
+static constexpr int LIFE_SENSORS = 6;
+static constexpr int LIFE_HEADS = 7;
 
 // Lifecycle ABI: [0,32) controller index, >=32 terminal predictor index;
 // -2/-3/-4 constants as graph_common, -5-sensor_index external sensors.
@@ -254,7 +282,7 @@ extern "C" __global__ void collective_life(
     __shared__ float state[LIFE_NODES], next[LIFE_NODES];
     const float* row_inputs = inputs + row * (LIFE_NODES + LIFE_SENSORS);
     const float* sensors = row_inputs + LIFE_NODES;
-    // Dormant sources are resolved to neutral on the host, never dereferenced.
+    // Uncaptured sources are resolved to neutral on the host, never dereferenced.
     const float* predictor = terminal + (body < 0 ? 0 : uint64_t(body) * terminal_stride);
     state[lane] = row_inputs[lane];
     __syncwarp();
@@ -276,9 +304,9 @@ extern "C" __global__ void collective_life(
         const double source = life_source(head_sources[index], next, sensors, predictor);
         const double raw = double(heads[2 * index + 1])
             + double(heads[2 * index]) * (2.0 * source - 1.0);
-        actions[index] = lane == 6 || lane == 7
+        actions[index] = lane == 4 || lane == 5
             ? fmax(raw, 0.0) + log1p(exp(-fabs(raw)))
-            : (lane == 1 || lane == 3 ? 64.0 : 1.0) * life_sigmoid(raw);
+            : (lane == 0 ? 0.5 : 0.0) + (lane == 1 ? 64.0 : 1.0) * life_sigmoid(raw);
     }
 }
 

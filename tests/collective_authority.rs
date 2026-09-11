@@ -1,7 +1,7 @@
 //! CUDA correctness fixtures only, never training seeds or learning evidence.
 #![cfg(feature = "cuda")]
 use bitlearn::emergence::collective_cuda::Engine;
-use bitlearn::emergence::collective_genome::{ByteLogit, Member, BYTE_VALUES, LOOKAHEAD_BYTES};
+use bitlearn::emergence::collective_genome::{ByteLogit, Member, BYTE_VALUES};
 use bitlearn::emergence::graph::{Graph, Node, Source};
 
 // Two byte outcomes with near-zero remaining mass; biases name probabilities,
@@ -20,11 +20,11 @@ fn member(p: f32, a: f32) -> Member {
             next_id: 8,
         },
         authority: 7,
-        logits: (0..LOOKAHEAD_BYTES * BYTE_VALUES)
+        logits: (0..BYTE_VALUES)
             .map(|i| ByteLogit {
                 source: 7,
                 weight: 0.0,
-                bias: match i % BYTE_VALUES {
+                bias: match i {
                     255 => p.ln(),
                     0 => (1.0 - p).ln(),
                     _ => -40.0,
@@ -182,9 +182,7 @@ fn equality_checks_unobserved_categories_not_just_realized_probability() {
     let mut engine = Engine::new().unwrap();
     let a = member(0.75, 1.0);
     let mut b = a.clone();
-    for head in 0..LOOKAHEAD_BYTES {
-        b.logits.swap(head * BYTE_VALUES, head * BYTE_VALUES + 1);
-    }
+    b.logits.swap(0, 1);
     let predictions = engine
         .predict_members(&[a, b], false, &[0xff; 5], 5)
         .unwrap();
@@ -212,9 +210,7 @@ fn scoring_targets_cannot_drive_predictions_authorities_or_utf8_boundaries() {
     let mut m = member(0.5, 0.5);
     m.graph.nodes[0].sources = [Source::PreviousInput, Source::Half];
     m.graph.nodes[0].q = [0.0, 0.0, 1.0, 1.0];
-    for logit in m.logits.iter_mut().skip(255).step_by(BYTE_VALUES) {
-        logit.weight = 2.0;
-    }
+    m.logits[255].weight = 2.0;
     let inputs = "Aé€𐍈end!".as_bytes();
     let a = engine
         .predict_inputs(
@@ -253,12 +249,10 @@ fn equality_checks_the_final_byte_after_a_long_equal_prefix() {
     let mut m = member(0.5, 0.5);
     m.graph.nodes[0].sources = [Source::PreviousInput, Source::Half];
     m.graph.nodes[0].q = [0.0, 0.0, 1.0, 1.0];
-    for logit in m.logits.iter_mut().skip(255).step_by(BYTE_VALUES) {
-        logit.weight = 2.0;
-    }
+    m.logits[255].weight = 2.0;
     let inputs = vec![0; 1029];
     let mut changed = inputs.clone();
-    changed[1024] = 1;
+    changed[1027] = 1;
     let a = engine
         .predict_inputs(&[m.clone()], false, &inputs, &inputs, inputs.len(), 0)
         .unwrap();
