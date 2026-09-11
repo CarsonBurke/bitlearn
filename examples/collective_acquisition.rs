@@ -1,6 +1,7 @@
 //! Frozen CUDA-only collective acquisition diagnostic. Queue through mlq:
 //! cargo run --release --example collective_acquisition -- --run-dir PATH [PATH ...]
-//! --output NEW.json --verify. With no run directory, --verify runs fixtures only.
+//! --development HELD_OUT --output NEW.json --verify. With no run directory,
+//! --verify runs fixtures only and does not require a development source.
 //! Analytic fixture members are never exported or supplied to an evolutionary run.
 #[cfg(not(feature = "cuda"))]
 fn main() -> anyhow::Result<()> {
@@ -44,6 +45,9 @@ mod diagnostic {
     struct Args {
         #[arg(long, num_args = 1..)]
         run_dir: Vec<PathBuf>,
+        /// Explicit held-out source for offline diagnostics; required with --run-dir.
+        #[arg(long)]
+        development: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
         /// Run isolated analytic fixtures (also mandatory before saved-run diagnostics).
@@ -569,8 +573,8 @@ mod diagnostic {
         json!({"mean":mean,"se":se,"n":n})
     }
 
-    fn diagnose(engine: &mut Engine, run_dir: &Path) -> Result<Value> {
-        let checkpoint = run_dir.join("champion.json");
+    fn diagnose(engine: &mut Engine, run_dir: &Path, development_path: &Path) -> Result<Value> {
+        let checkpoint = run_dir.join("latest.json");
         let checkpoint_bytes =
             fs::read(&checkpoint).with_context(|| format!("reading {}", checkpoint.display()))?;
         let saved = read_snapshot(&checkpoint)?;
@@ -591,19 +595,23 @@ mod diagnostic {
             working <= (args.gpu_memory_bytes / 16 * 15) as u128,
             "saved GPU budget cannot hold one full categorical diagnostic life"
         );
-        let saved_bpb = saved
-            .development_bpb
-            .context("champion has no saved development score")?;
-        ensure!(saved_bpb.is_finite(), "nonfinite saved development score");
         let train = source(&saved.train)?;
-        let development = source(&saved.development)?;
+        let development = fs::read(development_path).with_context(|| {
+            format!("reading development source {}", development_path.display())
+        })?;
+        ensure!(!development.is_empty(), "empty development corpus");
+        std::str::from_utf8(&development).context("development corpus must be UTF-8")?;
+        let development_identity = SourceIdentity {
+            path: development_path.canonicalize()?,
+            bytes: development.len(),
+            sha256: hash(&development),
+        };
         ensure!(
-            saved.train.sha256 != saved.development.sha256
-                && saved.train.path.canonicalize()? != saved.development.path.canonicalize()?,
+            saved.train.sha256 != development_identity.sha256
+                && saved.train.path != development_identity.path,
             "training and development identities overlap"
         );
         drop(train);
-        ensure!(!development.is_empty(), "empty development corpus");
         // One saved life per batch bounds weighted leave-one-out storage; the
         // final short life is included with its real byte count, not equal weight.
         let mut full_bits = 0.0;
@@ -622,11 +630,6 @@ mod diagnostic {
             full_bits += engine.loss(&mixture)? * life.len() as f64;
         }
         let full_normal = full_bits / development.len() as f64;
-        close(
-            full_normal,
-            saved_bpb,
-            "saved production collective development score",
-        )?;
         let available = development.len() / WINDOW;
         let count = WINDOWS.min(available);
         ensure!(
@@ -727,7 +730,7 @@ mod diagnostic {
         }
         ensure!(
             fs::read(&checkpoint)? == checkpoint_bytes,
-            "champion changed during diagnostic; rerun on a stable saved run"
+            "checkpoint changed during diagnostic; rerun on a stable saved run"
         );
         Ok(json!({
             "run_dir":run_dir.canonicalize()?, "checkpoint":checkpoint.canonicalize()?,
@@ -739,10 +742,9 @@ mod diagnostic {
             "awake_predictor_logical_memory_bytes":population.iter().map(Member::memory_bytes).sum::<usize>(),
             "authority":args.authority, "saved_args":args,
             "saved_source_provenance":saved.provenance,
-            "train":saved.train, "development":saved.development,
-            "full_development_replay":{
-                "saved_bpb":saved_bpb, "normal_bpb":full_normal, "normal_minus_saved_bpb":full_normal-saved_bpb,
-                "absolute_tolerance":TOLERANCE, "scored_bytes":development.len(),
+            "train":saved.train, "development":development_identity,
+            "full_development_evaluation":{
+                "normal_bpb":full_normal, "scored_bytes":development.len(),
                 "window_bytes":args.window_bytes, "final_life_bytes":(development.len()-1)%args.window_bytes+1,
                 "includes_short_final_life":true, "authority_from_saved_args":true,
                 "backend":"normal production Engine::predict_members/mixture/loss",
@@ -778,21 +780,31 @@ mod diagnostic {
             !args.output.exists(),
             "output must be a NEW file; existing artifacts are never overwritten"
         );
+        ensure!(
+            args.run_dir.is_empty() || args.development.is_some(),
+            "provide --development for saved-run diagnostics"
+        );
         let mut engine = Engine::new()?;
         let fixture_results = fixtures(&mut engine)?;
         let mut runs = Vec::with_capacity(args.run_dir.len());
         for run_dir in &args.run_dir {
-            runs.push(diagnose(&mut engine, run_dir)?);
+            runs.push(diagnose(
+                &mut engine,
+                run_dir,
+                args.development
+                    .as_deref()
+                    .context("missing --development")?,
+            )?);
         }
         let executable = std::env::current_exe()?;
         let report = json!({
-            "schema":3, "diagnostic":"frozen_collective_prefix_acquisition",
+            "schema":4, "diagnostic":"frozen_collective_prefix_acquisition",
             "checkpoint_schema":SCHEMA,
             "protocol":"categorical_four_byte_fifo_completed_codepoint_feedback",
             "lookahead_bytes":LOOKAHEAD_BYTES,
             "byte_values":BYTE_VALUES,
             "timing":"initial four 256-way forecasts and byte authorities read initial graph state without ticks; consume d frozen forecasts for each complete codepoint, reveal all d input bytes MSB-first, retain 4-d forecasts exactly, append horizon heads 4-d..3; invalid/truncated fragments are single-byte units",
-            "split":"development, already used to choose a whole-ecology champion with a frozen living guild",
+            "split":"explicit held-out development source, distinct from training by path and content hash; latest state is not selected by this diagnostic",
             "selection":"none in diagnostic: frozen genomes and controllers; no lifecycle tick, selection, mutation or evolutionary update",
             "intervention":"only prefix source input differs; identical initial state and true query source bytes/targets; each prefix bit is intervened on; codepoint boundaries follow input, never targets; commitments prevent own-character leakage; query evidence may first affect forecasts one to four bytes beyond the query boundary depending on a crossing codepoint; prefix targets are never scored",
             "authority":"saved args.authority determines normal collective mixing; evolved life-local readouts remain frozen-genotype dynamics, not diagnostic weight fitting",
@@ -801,11 +813,11 @@ mod diagnostic {
             "limitations":[
                 "Fast adaptation to the common query can erase a useful prefix effect before or within the first 64-byte average: null early or late contrasts are false-negative-prone, not proof of absent learning.",
                 "No prefix boundary byte is matched. Prefix-dependent frozen forecasts can affect the first four query bytes; codepoints crossing the intervention boundary affect replenishment timing. Mismatch may alter boundary segmentation; late differences can retain those transient state effects.",
-                "Development was used to select this champion. This is neither untouched-test generalization nor an independent causal comparison of training arms.",
-                "SE is descriptive sample SD/sqrt(n) over paired disjoint windows, not calibrated inferential uncertainty: text dependence, one training seed, cyclic donor reuse and development selection are not accounted for.",
+                "This is an offline development diagnostic, not an independent causal comparison of training arms; distinct source identity does not establish untouched-test provenance.",
+                "SE is descriptive sample SD/sqrt(n) over paired disjoint windows, not calibrated inferential uncertainty: text dependence, one training seed, cyclic donor reuse and repeated diagnostic use are not accounted for.",
                 "Finite corpus may provide fewer than 64 windows; incomplete tails enter full replay but not the fixed-size intervention.",
                 "Natural mismatched prefixes can accidentally resemble the correct prefix; exact identical-prefix cases are recorded, not removed after observing outcomes.",
-                "Replay executes this diagnostic binary and records saved provenance separately; matching a score does not imply identical source or binary identity.",
+                "Evaluation executes this diagnostic binary and records saved provenance separately; source and binary identities may differ from the training executable.",
             ],
             "compiled_sources":compiled_sources(),
             "binary":{"path":executable,"sha256":hash(&fs::read(&executable)?),"argv":std::env::args().collect::<Vec<_>>()},

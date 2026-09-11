@@ -28,14 +28,14 @@ enum Command {
         #[arg(long)]
         additional_rounds: Option<u64>,
     },
-    /// Replay a frozen collective population; final test requires explicit opt-in.
+    /// Evaluate a frozen collective checkpoint on explicitly supplied held-out data.
     CollectiveEval {
+        /// State checkpoint: latest.json or initial.json.
         #[arg(long)]
         checkpoint: PathBuf,
+        /// Nonempty raw UTF-8 source distinct from training in both path and content.
         #[arg(long)]
         data: PathBuf,
-        #[arg(long)]
-        fresh_test: bool,
     },
     /// Run an unseeded, CUDA-only controlled emergence experiment.
     Emerge(bitlearn::emergence::runner::RunArgs),

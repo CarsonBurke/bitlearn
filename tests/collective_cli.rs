@@ -7,6 +7,7 @@ use bitlearn::emergence::{
     collective_life::EcologicalGenome,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -39,17 +40,20 @@ impl Fixture {
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("train.txt"),
             "Training experience includes Aé€𐍈 and independent predictive lives. This is not learning evidence.\n".repeat(4)).unwrap();
+        Self(dir)
+    }
+
+    fn held_out(&self) {
         // Full lives and a strongly contrasting short tail make equal-life
         // averaging observably wrong in the analytic scoring fixture below.
         let mut development = vec![b'A'; 192];
         development.extend_from_slice(b"ZZZ");
-        fs::write(dir.join("dev.txt"), development).unwrap();
+        fs::write(self.0.join("dev.txt"), development).unwrap();
         fs::write(
-            dir.join("test.txt"),
-            b"Only an explicitly authorized new source is a final test.",
+            self.0.join("test.txt"),
+            b"A separate explicitly supplied held-out diagnostic source.",
         )
         .unwrap();
-        Self(dir)
     }
 
     fn command(&self, args: &[&str]) -> Output {
@@ -65,8 +69,6 @@ impl Fixture {
             "collective",
             "--train",
             "train.txt",
-            "--development",
-            "dev.txt",
             "--run-dir",
             name,
             "--initial-population",
@@ -85,11 +87,10 @@ impl Fixture {
             "600000",
             "--rounds",
             rounds,
-            "--development-every",
-            "1",
             "--time-limit-seconds",
             "0",
         ]));
+        assert!(!self.0.join(name).join("champion.json").exists());
     }
 
     fn resume(&self, name: &str, rounds: &str) {
@@ -100,6 +101,7 @@ impl Fixture {
             "--additional-rounds",
             rounds,
         ]));
+        assert!(!self.0.join(name).join("champion.json").exists());
     }
 
     fn json(&self, name: &str) -> Value {
@@ -118,7 +120,6 @@ impl Fixture {
         [
             "initial.json",
             "latest.json",
-            "champion.json",
             "manifest.json",
             "metrics.jsonl",
             "events.jsonl",
@@ -157,18 +158,14 @@ impl Fixture {
         self.save(&name, &recovery);
     }
 
-    fn eval(&self, checkpoint: &str, data: &str, fresh: bool) -> Output {
-        let mut args = vec![
+    fn eval(&self, checkpoint: &str, data: &str) -> Output {
+        self.command(&[
             "collective-eval",
             "--checkpoint",
             checkpoint,
             "--data",
             data,
-        ];
-        if fresh {
-            args.push("--fresh-test");
-        }
-        self.command(&args)
+        ])
     }
 }
 impl Drop for Fixture {
@@ -212,8 +209,13 @@ fn continuous_and_resumed_rounds_preserve_ecology_genetics_controllers_and_event
         f.birth_fixture(name);
     }
     let start = f.json("continuous/latest.json");
+    // No development file was present during either new run. Unrelated files
+    // may appear, change, or disappear without entering resume authentication.
+    fs::write(f.0.join("dev.txt"), b"unrelated offline diagnostic source").unwrap();
     f.resume("continuous", "6");
+    fs::write(f.0.join("dev.txt"), b"changed offline source").unwrap();
     f.resume("resumed", "2");
+    fs::remove_file(f.0.join("dev.txt")).unwrap();
     f.resume("resumed", "4");
     let continuous = f.json("continuous/latest.json");
     let resumed = f.json("resumed/latest.json");
@@ -227,14 +229,11 @@ fn continuous_and_resumed_rounds_preserve_ecology_genetics_controllers_and_event
             > start["ecology"]["next_id"].as_u64().unwrap(),
         "the fixture must actually exercise reproduction"
     );
-    assert_eq!(
-        continuous["champion"]["ecology"],
-        resumed["champion"]["ecology"]
-    );
-    assert_eq!(
-        continuous["champion"]["development_bpb"],
-        resumed["champion"]["development_bpb"]
-    );
+    for snapshot in [&continuous, &resumed] {
+        assert!(snapshot.get("champion").is_none());
+        assert!(snapshot.get("development").is_none());
+        assert!(snapshot.get("development_bpb").is_none());
+    }
     assert_eq!(
         fs::read(f.0.join("continuous/events.jsonl")).unwrap(),
         fs::read(f.0.join("resumed/events.jsonl")).unwrap()
@@ -284,12 +283,11 @@ fn continuous_and_resumed_rounds_preserve_ecology_genetics_controllers_and_event
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq with BITLEARN_REQUIRE_CUDA=1"]
-fn recovery_truncates_uncommitted_suffixes_and_repairs_champion_export() {
+fn recovery_truncates_uncommitted_suffixes_without_exporting_a_champion() {
     queued_cuda();
     let f = Fixture::new();
     f.run("run", "2");
     let before = f.json("run/latest.json");
-    let champion = before["champion"].clone();
     let metrics = fs::read(f.0.join("run/metrics.jsonl")).unwrap();
     let events = fs::read(f.0.join("run/events.jsonl")).unwrap();
     for file in ["metrics.jsonl", "events.jsonl"] {
@@ -300,9 +298,8 @@ fn recovery_truncates_uncommitted_suffixes_and_repairs_champion_export() {
             .write_all(b"{\"kind\":\"uncommitted\"}\n{\"partial\":")
             .unwrap();
     }
-    fs::remove_file(f.0.join("run/champion.json")).unwrap();
     success(f.command(&["collective-resume", "--run-dir", "run"]));
-    assert_eq!(f.json("run/champion.json"), champion);
+    assert!(!f.0.join("run/champion.json").exists());
     let after = f.json("run/latest.json");
     assert_eq!(before["ecology"], after["ecology"]);
     assert_eq!(fs::read(f.0.join("run/events.jsonl")).unwrap(), events);
@@ -314,7 +311,8 @@ fn recovery_truncates_uncommitted_suffixes_and_repairs_champion_export() {
         repaired.len() as u64
     );
     assert_eq!(after["events_len"].as_u64().unwrap(), events.len() as u64);
-    success(f.eval("run/champion.json", "dev.txt", false));
+    f.held_out();
+    success(f.eval("run/latest.json", "dev.txt"));
 
     // A missing committed byte must fail closed, not bless a damaged journal.
     OpenOptions::new()
@@ -340,11 +338,12 @@ fn incompatible_snapshots_and_changed_sources_fail_without_committing() {
     queued_cuda();
     let f = Fixture::new();
     f.run("run", "1");
+    f.held_out();
     let original = f.json("run/latest.json");
     for field in ["schema", "provenance", "state"] {
         let mut modified = original.clone();
         match field {
-            "schema" => modified["schema"] = json!(5),
+            "schema" => modified["schema"] = json!(6),
             "provenance" => {
                 // Reauthenticate to isolate implementation mismatch from digest rejection.
                 let mut snapshot: Snapshot = serde_json::from_value(modified.clone()).unwrap();
@@ -364,71 +363,84 @@ fn incompatible_snapshots_and_changed_sources_fail_without_committing() {
             "--additional-rounds",
             "1",
         ]));
-        failed(f.eval("run/latest.json", "dev.txt", false));
+        failed(f.eval("run/latest.json", "dev.txt"));
         assert_eq!(before, f.bytes("run"));
     }
     f.save("run/latest.json", &original);
-    for source in ["train.txt", "dev.txt"] {
-        let bytes = fs::read(f.0.join(source)).unwrap();
-        let mut changed = bytes.clone();
-        changed[0] = if changed[0] == b'X' { b'Y' } else { b'X' };
-        fs::write(f.0.join(source), changed).unwrap();
-        let before = f.bytes("run");
-        failed(f.command(&[
-            "collective-resume",
-            "--run-dir",
-            "run",
-            "--additional-rounds",
-            "1",
-        ]));
-        if source == "dev.txt" {
-            failed(f.eval("run/champion.json", "dev.txt", false));
-        }
-        assert_eq!(before, f.bytes("run"));
-        fs::write(f.0.join(source), bytes).unwrap();
-    }
+    let bytes = fs::read(f.0.join("train.txt")).unwrap();
+    let mut changed = bytes.clone();
+    changed[0] = if changed[0] == b'X' { b'Y' } else { b'X' };
+    fs::write(f.0.join("train.txt"), changed).unwrap();
+    let before = f.bytes("run");
+    failed(f.command(&[
+        "collective-resume",
+        "--run-dir",
+        "run",
+        "--additional-rounds",
+        "1",
+    ]));
+    assert_eq!(before, f.bytes("run"));
 }
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq with BITLEARN_REQUIRE_CUDA=1"]
-fn evaluation_is_read_only_and_final_test_requires_a_distinct_explicit_source() {
+fn evaluation_requires_explicit_held_out_data_and_leaves_all_run_state_immutable() {
     queued_cuda();
     let f = Fixture::new();
     f.run("run", "1");
+    f.held_out();
     let before = f.bytes("run");
-    let snapshot = f.json("run/champion.json");
-    let result = decoded(f.eval("run/champion.json", "dev.txt", false));
-    close(
-        result["collective_bpb"].as_f64().unwrap(),
-        snapshot["development_bpb"].as_f64().unwrap(),
-    );
-    assert_eq!(result["state_sha256"], snapshot["state_sha256"]);
-    failed(f.eval("run/champion.json", "test.txt", false));
-    for data in ["train.txt", "dev.txt"] {
-        failed(f.eval("run/champion.json", data, true));
-        fs::copy(f.0.join(data), f.0.join("alias.txt")).unwrap();
-        failed(f.eval("run/champion.json", "alias.txt", true));
+    failed(f.command(&["collective-eval", "--checkpoint", "run/latest.json"]));
+    fs::write(f.0.join("empty.txt"), []).unwrap();
+    fs::copy(f.0.join("train.txt"), f.0.join("alias.txt")).unwrap();
+    for checkpoint in ["run/latest.json", "run/initial.json"] {
+        for data in ["train.txt", "alias.txt", "empty.txt"] {
+            failed(f.eval(checkpoint, data));
+        }
+        let snapshot = f.json(checkpoint);
+        for data in ["dev.txt", "test.txt"] {
+            let result = decoded(f.eval(checkpoint, data));
+            let bytes = fs::read(f.0.join(data)).unwrap();
+            assert_eq!(result["scored_bytes"], bytes.len());
+            assert_eq!(result["round"], snapshot["ecology"]["round"]);
+            assert_eq!(result["state_sha256"], snapshot["state_sha256"]);
+            assert_eq!(
+                result["source"]["path"],
+                json!(f.0.join(data).canonicalize().unwrap())
+            );
+            assert_eq!(result["source"]["bytes"], bytes.len());
+            assert_eq!(
+                result["source"]["sha256"],
+                format!("{:x}", Sha256::digest(&bytes))
+            );
+            assert!(result["collective_bpb"].as_f64().unwrap().is_finite());
+        }
     }
-    let fresh = decoded(f.eval("run/champion.json", "test.txt", true));
-    assert_eq!(
-        fresh["scored_bytes"],
-        fs::metadata(f.0.join("test.txt")).unwrap().len()
-    );
-    assert_eq!(fresh["round"], snapshot["ecology"]["round"]);
+    // Reject the recorded training path independently of its current contents.
+    fs::write(
+        f.0.join("train.txt"),
+        b"different bytes at the training path",
+    )
+    .unwrap();
+    failed(f.eval("run/latest.json", "train.txt"));
+    fs::remove_file(f.0.join("train.txt")).unwrap();
+    success(f.eval("run/latest.json", "test.txt"));
     assert_eq!(
         before,
         f.bytes("run"),
         "evaluation must not update any durable run state"
     );
+    assert!(!f.0.join("run/champion.json").exists());
 }
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq with BITLEARN_REQUIRE_CUDA=1"]
-fn full_development_uses_byte_weighting_including_short_life_and_chunk_tail() {
+fn held_out_evaluation_uses_byte_weighting_including_short_life_and_chunk_tail() {
     queued_cuda();
     let f = Fixture::new();
     f.run("run", "1");
-    let mut snapshot = read_snapshot(&f.0.join("run/champion.json")).unwrap();
+    f.held_out();
+    let mut snapshot = read_snapshot(&f.0.join("run/latest.json")).unwrap();
     for organism in &mut snapshot.ecology.organisms {
         for (index, logit) in organism.genome.predictor.logits.iter_mut().enumerate() {
             logit.weight = 0.0;
@@ -448,7 +460,6 @@ fn full_development_uses_byte_weighting_including_short_life_and_chunk_tail() {
             0.0
         };
     }
-    snapshot.development_bpb = None;
     snapshot.refresh_hash().unwrap();
     f.save("weighted.json", &serde_json::to_value(&snapshot).unwrap());
     let bytes = fs::read(f.0.join("dev.txt")).unwrap();
@@ -483,7 +494,7 @@ fn full_development_uses_byte_weighting_including_short_life_and_chunk_tail() {
         "fixture must distinguish byte weighting from equal-life averaging"
     );
     let before = fs::read(f.0.join("weighted.json")).unwrap();
-    let result = decoded(f.eval("weighted.json", "dev.txt", false));
+    let result = decoded(f.eval("weighted.json", "dev.txt"));
     close(result["collective_bpb"].as_f64().unwrap(), expected);
     assert_eq!(result["scored_bytes"], bytes.len());
     assert_eq!(fs::read(f.0.join("weighted.json")).unwrap(), before);
@@ -492,7 +503,7 @@ fn full_development_uses_byte_weighting_including_short_life_and_chunk_tail() {
     snapshot.refresh_hash().unwrap();
     f.save("empty.json", &serde_json::to_value(&snapshot).unwrap());
     let before = fs::read(f.0.join("empty.json")).unwrap();
-    let empty = decoded(f.eval("empty.json", "dev.txt", false));
+    let empty = decoded(f.eval("empty.json", "dev.txt"));
     close(empty["collective_bpb"].as_f64().unwrap(), 8.0);
     assert_eq!(fs::read(f.0.join("empty.json")).unwrap(), before);
 }
@@ -510,8 +521,6 @@ fn nested_run_directories_are_created_without_reusing_existing_runs() {
         "collective",
         "--train",
         "train.txt",
-        "--development",
-        "dev.txt",
         "--window-bytes",
         "16",
         "--run-dir",
@@ -522,11 +531,12 @@ fn nested_run_directories_are_created_without_reusing_existing_runs() {
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq with BITLEARN_REQUIRE_CUDA=1"]
-fn independent_extinction_has_no_rescue_and_retains_the_champion() {
+fn independent_extinction_has_no_rescue_and_preserves_initial_state() {
     queued_cuda();
     let f = Fixture::new();
     f.run("run", "1");
-    let champion = f.json("run/champion.json");
+    f.held_out();
+    let initial = fs::read(f.0.join("run/initial.json")).unwrap();
     let mut recovery = f.json("run/latest.json");
     let mut snapshot = read_snapshot(&f.0.join("run/latest.json")).unwrap();
     let population = snapshot.ecology.organisms.len() as u64;
@@ -554,16 +564,16 @@ fn independent_extinction_has_no_rescue_and_retains_the_champion() {
         prior_deaths + population
     );
     assert_eq!(
-        champion,
-        f.json("run/champion.json"),
-        "extinction must retain the pre-extinction champion, not replace it with an empty guild"
+        initial,
+        fs::read(f.0.join("run/initial.json")).unwrap(),
+        "extinction must not rewrite the initial state"
     );
     let events = fs::read(f.0.join("run/events.jsonl")).unwrap();
     f.resume("run", "5");
     assert_eq!(f.json("run/latest.json")["ecology"], latest["ecology"]);
-    assert_eq!(f.json("run/champion.json"), champion);
+    assert!(!f.0.join("run/champion.json").exists());
     assert_eq!(fs::read(f.0.join("run/events.jsonl")).unwrap(), events);
-    let empty = decoded(f.eval("run/latest.json", "dev.txt", false));
+    let empty = decoded(f.eval("run/latest.json", "dev.txt"));
     close(empty["collective_bpb"].as_f64().unwrap(), 8.0);
-    success(f.eval("run/champion.json", "dev.txt", false));
+    success(f.eval("run/initial.json", "dev.txt"));
 }

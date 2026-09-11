@@ -136,18 +136,18 @@ Maturity/cooldown blocks and realized parent/victim ranks are logged.
 cargo build --release
 mlq submit --name bitlearn-collective --max-parallel-runs 1 --time-limit 12m --cwd "$PWD" -- \
   target/release/bitlearn collective \
-  --train train.utf8 --development development.utf8 \
+  --train train.utf8 \
   --run-dir runs/collective-example --time-limit-seconds 570
 ```
 
-Both inputs must be distinct raw UTF-8 files. Training needs one complete
-context; development is scored in full, including its short final life.
-The run directory must be new. `--rounds` defaults to 10,000; development runs
-initially and every five completed rounds, not automatically at the round
-limit. Extinction retains the **pre-extinction** champion: terminal uniform
-8-bpb evaluation cannot replace it with an empty population.
-`--patience` counts development evaluations without improvement and defaults
-to disabled. The native time limit discards an incomplete transaction.
+Training takes one raw UTF-8 file containing at least one complete context.
+Each encounter samples a context shared by the living competitors; predictive
+advantage on that encounter drives reproduction and mortality. **There is no
+development evaluation, validation gate, champion selection or patience in the
+evolution loop.** Organisms need not encounter the entire environment.
+The run directory must be new. `--rounds` defaults to 10,000; the only automatic
+stops are the round target, native time limit and extinction, without reseeding.
+The native time limit discards an incomplete transaction.
 
 `collective-resume --run-dir runs/collective-example` resumes the saved target;
 `--additional-rounds N` sets a target N rounds beyond the committed round.
@@ -155,12 +155,12 @@ Ages, reproduction history, controller state, predictive advantages/ranks, IDs
 and namespaced RNG progression survive resume. Predictive states still reset
 per context. A finished resume repairs exports without advancing life.
 
-Checkpoints use **schema 6**. `initial.json`, `latest.json`, and `champion.json`
-contain complete ecological snapshots; the recovery file embeds the authoritative
-champion and committed `metrics.jsonl`/`events.jsonl` offsets. Resume truncates
-uncommitted suffixes and rebuilds champion/TensorBoard exports. Full snapshot
-digests and source/dependency/PTX provenance reject incompatible replay.
-JSON preserves exact floating-point state. **Schema-4/5 runs remain untouched
+Checkpoints use **schema 7**. `initial.json` preserves the founding population;
+`latest.json` stores the current complete ecology and committed
+`metrics.jsonl`/`events.jsonl` offsets, not a population chosen by a held-out score.
+Resume truncates uncommitted suffixes and rebuilds TensorBoard exports. Full
+snapshot digests and source/dependency/PTX provenance reject incompatible replay.
+JSON preserves exact floating-point state. **Schema-4/5/6 runs remain untouched
 and require their original frozen executables; no conversion exists.**
 
 Randomness is isolated by seed, round, stable organism ID and action domain.
@@ -171,15 +171,18 @@ settings; wall-clock completion and timing counters are not deterministic.
 ```bash
 mlq submit --name bitlearn-collective-replay --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
   target/release/bitlearn collective-eval \
-  --checkpoint runs/collective-example/champion.json --data development.utf8
+  --checkpoint runs/collective-example/latest.json --data development.utf8
 ```
 
-Frozen evaluation reports the entire living guild's bpb and actual scored
-bytes. It resets predictive state per life but **does not tick controllers,
-perform selection, reproduce, or alter checkpoints**.
+Held-out evaluation is a **separate, explicitly requested experiment**, not a
+stage of evolution. It scores the entire supplied nonempty raw UTF-8 file,
+including short tails with byte weighting, and reports its path, byte count and
+digest alongside the frozen population's bpb and snapshot digest. The source
+must differ from training in both canonical path and content hash.
+Evaluation resets predictive state per life but **does not tick controllers,
+perform selection, reproduce, or alter checkpoints**. It can score `initial.json`
+or `latest.json` without the original training file being present.
 An empty guild is the uniform 8-bpb predictor, not an automatic rescue.
-`--fresh-test` explicitly permits a separately supplied file and rejects
-training/development identities.
 
 For a frozen acquisition diagnostic, build the matching
 `collective_acquisition` example and queue it separately:
@@ -188,11 +191,12 @@ For a frozen acquisition diagnostic, build the matching
 cargo build --release --example collective_acquisition
 mlq submit --name bitlearn-collective-acquisition --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
   target/release/examples/collective_acquisition \
-  --run-dir runs/collective-example --output runs/collective-example-acquisition.json
+  --run-dir runs/collective-example --development development.utf8 \
+  --output runs/collective-example-acquisition.json
 ```
 
-It replays the complete development score, then compares correct, neutral and
-mismatched 4 KiB prefixes on 64 disjoint lives. Neutral intervention masks every
+It scores the current saved population on the supplied development file, then
+compares correct, neutral and mismatched 4 KiB prefixes on 64 disjoint lives. Neutral intervention masks every
 prefix source bit while retaining input codepoint boundaries; subsequent query
 inputs/targets are matched. When a codepoint crosses the prefix boundary,
 query evidence can affect appended forecasts 1–4 bytes into the query.
@@ -201,13 +205,14 @@ from the late comparison.
 Useful persistent state is not automatically a learned algorithm, and fast
 within-query adaptation can escape this diagnostic.
 
-`metrics.jsonl` and TensorBoard's `collective/*`, `ecology/*`, `resources/*`,
-`actions/*`, `credits/*` and `timing/*` expose predictive scores, paid versus
-scheduled activity, reserves/runway, population/age, births/deaths, blocked
-attempts, prices, conservation residuals and mean decoded controls.
-`events.jsonl` records stable parent/child identities, event times, reasons,
-assembly, endowments and mutation counts. More diversity or longer life is not
-success by itself: the experiment must demonstrate useful descendant progress.
+`metrics.jsonl` and TensorBoard's `collective/*`, `ecology/*`, `turnover/*`,
+`actions/*`, `advantage/*` and `timing/*` expose sampled training loss,
+population/age, births/deaths, parent/victim ranks, blocked attempts and mean
+decoded controls. `events.jsonl` records stable parent/child identities, event
+times, reasons, predictive advantage/rank and mutation counts.
+Training loss varies with sampled context difficulty; it is not a held-out
+progress curve. Separate frozen evaluations measure generalization without
+feeding their results back into the ecology.
 
 The ensemble is not free: K64×32 nodes perform 2,048 updates per revealed input
 bit, plus 256 logits/softmax per forecast byte per member. `--work-per-bit`
@@ -221,14 +226,15 @@ and bounds full-guild/development working sets; CUDA context storage is
 separate. Full development is chunked without changing independent-life
 boundaries or byte weighting. Traces and policy execution stay on CUDA.
 
-The current benchmark replays authenticated schema-6 snapshots, terminal
-prediction/leave-one-out advantages, every controller, and full development:
+The current benchmark replays authenticated schema-7 initial/latest snapshots,
+terminal prediction/leave-one-out advantages, every controller, and separately
+supplied full development:
 
 ```bash
 cargo build --release --example collective_bench
 mlq submit --name bitlearn-ecology-bench --max-parallel-runs 1 --time-limit 6m --cwd "$PWD" -- \
   target/release/examples/collective_bench \
-  --run-dir runs/collective-example --corpus train.utf8 \
+  --run-dir runs/collective-example --corpus train.utf8 --development development.utf8 \
   --reps 3 --output /tmp/ecology-bench.json
 ```
 
@@ -269,7 +275,7 @@ was essentially unchanged. These are stage timings, not a measured whole-run
 speedup; source packing, allocation and the named scoring reductions are included.
 That schema-4 benchmark used 289 candidate rows and 64 × 14 independent
 8-KiB development lives. Reproduction requires its frozen before/after
-executables and benchmark source, not the current schema-6 command.
+executables and benchmark source, not the current schema-7 command.
 The archived `--compare` check required identical workloads and results. Evidence:
 [`runs/categorical_performance_20260911T000745Z/softmax-cache.json`](runs/categorical_performance_20260911T000745Z/softmax-cache.json),
 paired with `initial-baseline.json` in that directory.

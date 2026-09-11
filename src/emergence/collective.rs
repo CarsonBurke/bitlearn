@@ -1,5 +1,5 @@
 //! Free births and prediction-driven turnover under a population quota.
-//! Development observes a frozen guild; it never advances ecological state.
+//! Held-out evaluation is a separate read-only experiment on a frozen guild.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,7 @@ use super::collective_ecology::{Ecology, EcologyConfig};
 use super::collective_life::{EcologicalGenome, MAX_LIFE_NODES};
 use super::runner::SourceIdentity;
 
-pub const SCHEMA: u32 = 6;
+pub const SCHEMA: u32 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,9 +26,6 @@ pub struct RunArgs {
     /// Raw UTF-8 training file; predictive selection uses this split only.
     #[arg(long)]
     pub train: PathBuf,
-    /// Distinct raw UTF-8 development file, scored in its entirety.
-    #[arg(long)]
-    pub development: PathBuf,
     /// Must not already exist. Checkpoints include all ecological state.
     #[arg(long)]
     pub run_dir: PathBuf,
@@ -58,16 +55,11 @@ pub struct RunArgs {
     pub seed: u64,
     #[arg(long, default_value_t = 10_000)]
     pub rounds: u64,
-    #[arg(long, default_value_t = 5)]
-    pub development_every: u64,
     /// Per-invocation native wall limit; zero disables it.
     #[arg(long, default_value_t = 570.0)]
     pub time_limit_seconds: f64,
     #[arg(long, default_value_t = 30.0)]
     pub checkpoint_seconds: f64,
-    /// Development evaluations without improvement; zero disables stopping.
-    #[arg(long, default_value_t = 0)]
-    pub patience: u64,
 }
 
 impl RunArgs {
@@ -126,9 +118,7 @@ impl RunArgs {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            !self.train.as_os_str().is_empty()
-                && !self.development.as_os_str().is_empty()
-                && !self.run_dir.as_os_str().is_empty(),
+            !self.train.as_os_str().is_empty() && !self.run_dir.as_os_str().is_empty(),
             "source and run paths must be nonempty"
         );
         ensure!(
@@ -158,10 +148,6 @@ impl RunArgs {
         ensure!(
             self.rounds > 0 && self.rounds <= u32::MAX as u64,
             "rounds must be in 1..=u32::MAX for independent RNG domains"
-        );
-        ensure!(
-            self.development_every > 0,
-            "development_every must be positive"
         );
         ensure!(
             self.time_limit_seconds.is_finite() && self.time_limit_seconds >= 0.0,
@@ -218,8 +204,9 @@ pub fn provenance() -> Provenance {
     Provenance {
         package_version: env!("CARGO_PKG_VERSION").into(),
         source_sha256: format!("{:x}", hash.finalize()),
-        backend: "cuda categorical-4; frozen forecasts; resource ecology; recurrent lifecycle"
-            .into(),
+        backend:
+            "cuda categorical-4; sampled training competition; quota ecology; recurrent lifecycle"
+                .into(),
         epsilon_bits: crate::config::DEFAULT_EPS.to_bits(),
     }
 }
@@ -229,11 +216,9 @@ pub struct Snapshot {
     pub schema: u32,
     pub args: RunArgs,
     pub train: SourceIdentity,
-    pub development: SourceIdentity,
     pub ecology: Ecology,
-    pub development_bpb: Option<f64>,
     pub provenance: Provenance,
-    /// Digest of configuration, data identities, complete ecology and score.
+    /// Digest of configuration, training identity, complete ecology and provenance.
     pub state_sha256: String,
 }
 
@@ -245,9 +230,7 @@ impl Snapshot {
                 self.schema,
                 &self.args,
                 &self.train,
-                &self.development,
                 &self.ecology,
-                self.development_bpb,
                 &self.provenance,
             ))?)
         ))
@@ -262,7 +245,7 @@ impl Snapshot {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.schema == SCHEMA,
-            "unsupported collective schema {}; expected {SCHEMA}",
+            "unsupported collective schema {}; expected {SCHEMA}; old runs require their frozen executable",
             self.schema
         );
         self.args.validate()?;
@@ -280,22 +263,12 @@ impl Snapshot {
             "ecological round exceeds configured target"
         );
         ensure!(
-            self.development_bpb
-                .is_none_or(|v| v.is_finite() && v >= 0.0),
-            "invalid stored development loss"
+            self.args.train == self.train.path,
+            "configured training path disagrees with recorded identity"
         );
         ensure!(
-            self.args.train == self.train.path && self.args.development == self.development.path,
-            "configured data paths disagree with recorded identities"
-        );
-        ensure!(
-            self.train.bytes >= self.args.window_bytes && self.development.bytes > 0,
-            "recorded sources are too short"
-        );
-        ensure!(
-            self.train.path != self.development.path
-                && self.train.sha256 != self.development.sha256,
-            "training and development must be distinct sources"
+            self.train.bytes >= self.args.window_bytes,
+            "recorded training source is too short"
         );
         Ok(())
     }
@@ -334,14 +307,14 @@ pub fn resume(run_dir: &Path, additional_rounds: Option<u64>) -> Result<()> {
     }
 }
 
-pub fn evaluate(checkpoint: &Path, data: &Path, fresh_test: bool) -> Result<()> {
+pub fn evaluate(checkpoint: &Path, data: &Path) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        runtime::evaluate(checkpoint, data, fresh_test)
+        runtime::evaluate(checkpoint, data)
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (checkpoint, data, fresh_test);
+        let _ = (checkpoint, data);
         anyhow::bail!("collective ecology requires CUDA")
     }
 }
@@ -374,8 +347,6 @@ mod runtime {
         predictor_node_updates: u64,
         forecast_distributions: u64,
         lifecycle_ticks: u64,
-        development_evaluations: u64,
-        development_bytes: u64,
         births: u64,
         competitive_deaths: u64,
         independent_deaths: u64,
@@ -428,11 +399,9 @@ mod runtime {
     struct Recovery {
         #[serde(flatten)]
         snapshot: Snapshot,
-        champion: Option<Snapshot>,
         counters: Counters,
         metrics_len: u64,
         events_len: u64,
-        development_without_improvement: u64,
         stop_reason: Option<String>,
     }
 
@@ -472,39 +441,24 @@ mod runtime {
         state.metrics_len = metrics.metadata()?.len();
         state.events_len = events.metadata()?.len();
         atomic_json(&state.snapshot.args.run_dir.join("latest.json"), state)?;
-        // Embedded champion is authoritative; this export is repairable on resume.
-        if let Some(champion) = &state.champion {
-            atomic_json(&state.snapshot.args.run_dir.join("champion.json"), champion)?;
-        }
         Ok(())
     }
 
-    fn sources(args: &RunArgs) -> Result<(Vec<u8>, Vec<u8>, SourceIdentity, SourceIdentity)> {
+    fn training_source(args: &RunArgs) -> Result<(Vec<u8>, SourceIdentity)> {
         let train = load_source(&args.train)?;
-        let development = load_source(&args.development)?;
         ensure!(
-            train.len() >= args.window_bytes && !development.is_empty(),
-            "training needs one complete context and development must be nonempty"
+            train.len() >= args.window_bytes,
+            "training needs one complete context"
         );
-        let t = identity(&args.train, &train)?;
-        let d = identity(&args.development, &development)?;
-        ensure!(
-            t.path != d.path && t.sha256 != d.sha256,
-            "training and development must be distinct sources"
-        );
-        Ok((train, development, t, d))
+        let source = identity(&args.train, &train)?;
+        Ok((train, source))
     }
 
     fn expired(start: Instant, args: &RunArgs) -> bool {
         args.time_limit_seconds > 0.0 && start.elapsed().as_secs_f64() >= args.time_limit_seconds
     }
 
-    fn score(
-        engine: &mut Engine,
-        snapshot: &Snapshot,
-        bytes: &[u8],
-        deadline: Option<Instant>,
-    ) -> Result<Option<f64>> {
+    fn score(engine: &mut Engine, snapshot: &Snapshot, bytes: &[u8]) -> Result<f64> {
         ensure!(!bytes.is_empty(), "cannot score empty data");
         let bodies: Vec<_> = snapshot
             .ecology
@@ -513,14 +467,11 @@ mod runtime {
             .map(|o| &o.genome.predictor)
             .collect();
         if bodies.is_empty() {
-            return Ok(Some(8.0));
+            return Ok(8.0);
         }
         let chunk_bytes = snapshot.args.evaluation_chunk_bytes(bodies.len())?;
         let mut total_bits = 0.0;
         for chunk in bytes.chunks(chunk_bytes) {
-            if deadline.is_some_and(|start| expired(start, &snapshot.args)) {
-                return Ok(None);
-            }
             let predictions = engine.predict_borrowed(
                 &bodies,
                 snapshot.args.evolved_authority(),
@@ -529,32 +480,13 @@ mod runtime {
             )?;
             let mixture = engine.mixture(predictions)?;
             total_bits += engine.loss(&mixture)? * chunk.len() as f64;
-            if deadline.is_some_and(|start| expired(start, &snapshot.args)) {
-                return Ok(None);
-            }
         }
         let bpb = total_bits / bytes.len() as f64;
         ensure!(
             bpb.is_finite() && bpb >= 0.0,
             "non-finite collective evaluation"
         );
-        Ok(Some(bpb))
-    }
-
-    fn choose_champion(state: &mut Recovery, bpb: f64) -> Result<()> {
-        state.snapshot.development_bpb = Some(bpb);
-        if state
-            .champion
-            .as_ref()
-            .is_none_or(|c| bpb < c.development_bpb.expect("validated champion"))
-        {
-            state.snapshot.refresh_hash()?;
-            state.champion = Some(state.snapshot.clone());
-            state.development_without_improvement = 0;
-        } else {
-            state.development_without_improvement += 1;
-        }
-        Ok(())
+        Ok(bpb)
     }
 
     fn summary(ecology: &Ecology, args: &RunArgs) -> Value {
@@ -573,14 +505,8 @@ mod runtime {
 
     fn log_tb(tb: &mut TbLogger, value: &Value) -> Result<()> {
         let step = value.get("round").and_then(Value::as_u64).unwrap_or(0) as i64;
-        for key in [
-            "collective_train_bpb",
-            "collective_development_bpb",
-            "champion_development_bpb",
-        ] {
-            if let Some(v) = value.get(key).and_then(Value::as_f64) {
-                tb.add_scalar(&format!("collective/{key}"), v, step)?;
-            }
+        if let Some(v) = value.get("collective_train_bpb").and_then(Value::as_f64) {
+            tb.add_scalar("collective/collective_train_bpb", v, step)?;
         }
         for group in ["ecology", "turnover", "actions", "timing", "advantage"] {
             if let Some(fields) = value.get(group).and_then(Value::as_object) {
@@ -645,7 +571,6 @@ mod runtime {
         engine: &mut Engine,
         state: &Recovery,
         train: &[u8],
-        development: &[u8],
         start: Instant,
     ) -> Result<Option<(Snapshot, RoundOutcome, Counters, Value)>> {
         let args = &state.snapshot.args;
@@ -700,34 +625,19 @@ mod runtime {
             return Ok(None);
         }
         let outcome = ecology.finish(&cfg, plan, selection, &outputs, args.seed)?;
-        let mut next = Snapshot {
+        let next = Snapshot {
             ecology,
-            development_bpb: None,
             state_sha256: String::new(),
             schema: SCHEMA,
             args: args.clone(),
             train: state.snapshot.train.clone(),
-            development: state.snapshot.development.clone(),
             provenance: state.snapshot.provenance.clone(),
         };
-        let development_start = Instant::now();
-        let evaluate =
-            next.ecology.round % args.development_every == 0 || next.ecology.organisms.is_empty();
-        if evaluate {
-            let Some(bpb) = score(engine, &next, development, Some(start))? else {
-                return Ok(None);
-            };
-            next.development_bpb = Some(bpb);
-        }
         if expired(start, args) {
             return Ok(None);
         }
         let mut counters = state.counters.clone();
         counters.add_round(&outcome, window.len(), nodes, outputs.len());
-        if evaluate {
-            counters.development_evaluations += 1;
-            counters.development_bytes += development.len() as u64;
-        }
         counters.validate(&next.ecology)?;
         let mut rank_sums = [0.0; 3];
         let mut event_counts = [0usize; 3];
@@ -748,7 +658,6 @@ mod runtime {
             "kind": "round", "round": next.ecology.round,
             "training_window_offset": offset, "training_window_bytes": window.len(),
             "collective_train_bpb": train_bpb,
-            "collective_development_bpb": next.development_bpb,
             "ecology": summary(&next.ecology, args),
             "turnover": {
                 "evaluated": outcome.active,
@@ -769,8 +678,7 @@ mod runtime {
                 "negative": advantages.iter().filter(|v| **v < 0.0).count(),
             },
             "actions": action_summary(&outputs),
-            "timing": {"prediction_seconds": prediction_seconds, "controller_seconds": controller_seconds,
-                "development_seconds": development_start.elapsed().as_secs_f64()},
+            "timing": {"prediction_seconds": prediction_seconds, "controller_seconds": controller_seconds},
         });
         Ok(Some((next, outcome, counters, record)))
     }
@@ -778,7 +686,6 @@ mod runtime {
     fn evolve(
         mut state: Recovery,
         train: Vec<u8>,
-        development: Vec<u8>,
         mut engine: Engine,
         resuming: bool,
     ) -> Result<()> {
@@ -797,10 +704,8 @@ mod runtime {
         )?;
         let mut tb = rebuild_tb(&args)?;
         if resuming
-            && state.champion.is_some()
             && (state.snapshot.ecology.organisms.is_empty()
-                || state.snapshot.ecology.round >= args.rounds
-                || (args.patience > 0 && state.development_without_improvement >= args.patience))
+                || state.snapshot.ecology.round >= args.rounds)
         {
             checkpoint(&mut state, &metrics, &events)?;
             println!(
@@ -808,7 +713,6 @@ mod runtime {
                 serde_json::to_string(&json!({
                     "round":state.snapshot.ecology.round, "stop_reason":state.stop_reason,
                     "population":state.snapshot.ecology.organisms.len(),
-                    "champion_development_bpb":state.champion.as_ref().and_then(|s| s.development_bpb),
                     "checkpoint":args.run_dir.join("latest.json"), "resumed_rounds":0
                 }))?
             );
@@ -830,42 +734,17 @@ mod runtime {
             )?;
             atomic_json(&args.run_dir.join("initial.json"), &state.snapshot)?;
         }
-        // Commit a resumable initial state before an expensive first evaluation.
+        // Commit a resumable initial state before the first sampled training round.
         checkpoint(&mut state, &metrics, &events)?;
-        if state.champion.is_none() {
-            if let Some(bpb) = score(&mut engine, &state.snapshot, &development, Some(start))? {
-                state.counters.development_evaluations += 1;
-                state.counters.development_bytes += development.len() as u64;
-                choose_champion(&mut state, bpb)?;
-                let record = json!({"kind":"development", "round":state.snapshot.ecology.round,
-                    "collective_development_bpb":bpb, "champion_development_bpb":bpb,
-                    "ecology":summary(&state.snapshot.ecology, &args)});
-                line(&mut metrics, &record)?;
-                log_tb(&mut tb, &record)?;
-                if state.snapshot.ecology.round == 0 {
-                    atomic_json(&args.run_dir.join("initial.json"), &state.snapshot)?;
-                }
-                checkpoint(&mut state, &metrics, &events)?;
-            } else {
-                state.stop_reason = Some("time_limit".into());
-            }
-        }
         let mut last_checkpoint = Instant::now();
         let result: Result<()> = (|| {
             loop {
-                if state.stop_reason.is_some() {
-                    break;
-                }
                 let reason = if state.snapshot.ecology.organisms.is_empty() {
                     Some("extinction")
                 } else if state.snapshot.ecology.round >= args.rounds {
                     Some("rounds")
                 } else if expired(start, &args) {
                     Some("time_limit")
-                } else if args.patience > 0
-                    && state.development_without_improvement >= args.patience
-                {
-                    Some("development_patience")
                 } else {
                     None
                 };
@@ -874,23 +753,16 @@ mod runtime {
                     break;
                 }
                 let Some((snapshot, outcome, counters, mut record)) =
-                    advance(&mut engine, &state, &train, &development, start)?
+                    advance(&mut engine, &state, &train, start)?
                 else {
                     state.counters.interrupted_rounds += 1;
                     state.stop_reason = Some("time_limit".into());
                     break;
                 };
-                // No authoritative state changes until inference and full development finish.
+                // No authoritative state changes until the sampled training round finishes.
                 state.snapshot = snapshot;
                 state.counters = counters;
                 state.counters.elapsed_seconds = elapsed_before + start.elapsed().as_secs_f64();
-                if !state.snapshot.ecology.organisms.is_empty() {
-                    if let Some(bpb) = state.snapshot.development_bpb {
-                        choose_champion(&mut state, bpb)?;
-                    }
-                }
-                record["champion_development_bpb"] =
-                    json!(state.champion.as_ref().and_then(|c| c.development_bpb));
                 record["counters"] = serde_json::to_value(&state.counters)?;
                 for event in &outcome.events {
                     line(
@@ -926,14 +798,13 @@ mod runtime {
             "{}",
             serde_json::to_string(&json!({"round":state.snapshot.ecology.round,
             "stop_reason":state.stop_reason, "population":state.snapshot.ecology.organisms.len(),
-            "champion_development_bpb":state.champion.as_ref().and_then(|s| s.development_bpb),
             "checkpoint":args.run_dir.join("latest.json")}))?
         );
         Ok(())
     }
 
     pub(super) fn run(mut args: RunArgs) -> Result<()> {
-        let (train_bytes, development_bytes, train, development) = sources(&args)?;
+        let (train_bytes, train) = training_source(&args)?;
         // Prove device availability before creating a run; never silently use CPU.
         let engine = Engine::new().context("collective ecology requires working CUDA")?;
         if let Some(parent) = args.run_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -942,7 +813,6 @@ mod runtime {
         fs::create_dir(&args.run_dir).context("run directory must not already exist")?;
         args.run_dir = args.run_dir.canonicalize()?;
         args.train = train.path.clone();
-        args.development = development.path.clone();
         let _lock = lock_run(&args.run_dir)?;
         let genomes = (0..args.initial_population)
             .map(|i| {
@@ -965,32 +835,27 @@ mod runtime {
             schema: SCHEMA,
             args,
             train,
-            development,
             ecology,
-            development_bpb: None,
             provenance: provenance(),
             state_sha256: String::new(),
         };
         snapshot.refresh_hash()?;
         let manifest = json!({"schema":SCHEMA, "args":snapshot.args,
-            "train":snapshot.train, "development":snapshot.development,
+            "train":snapshot.train,
             "provenance":snapshot.provenance,
             "selection":"free birth; guild-relative leave-one-out advantage; bounded rank-biased reproduction and mortality; no quality admission",
-            "evaluation":"full development, frozen living guild, independent predictive lives",
+            "evaluation":"separate read-only experiment on explicitly supplied held-out data",
             "created_unix":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()});
         atomic_json(&snapshot.args.run_dir.join("manifest.json"), &manifest)?;
         evolve(
             Recovery {
                 snapshot,
-                champion: None,
                 counters,
                 metrics_len: 0,
                 events_len: 0,
-                development_without_improvement: 0,
                 stop_reason: None,
             },
             train_bytes,
-            development_bytes,
             engine,
             false,
         )
@@ -1008,30 +873,7 @@ mod runtime {
         );
         state.snapshot.validate()?;
         state.counters.validate(&state.snapshot.ecology)?;
-        if let Some(champion) = &state.champion {
-            champion.validate()?;
-            ensure!(
-                champion.development_bpb.is_some(),
-                "champion lacks development score"
-            );
-            ensure!(
-                champion.ecology.round <= state.snapshot.ecology.round,
-                "champion is from a future round"
-            );
-            ensure!(
-                champion.train.sha256 == state.snapshot.train.sha256
-                    && champion.development.sha256 == state.snapshot.development.sha256,
-                "champion data identities differ from live ecology"
-            );
-            let mut champion_args = champion.args.clone();
-            champion_args.rounds = state.snapshot.args.rounds;
-            champion_args.run_dir = state.snapshot.args.run_dir.clone();
-            ensure!(
-                champion_args == state.snapshot.args,
-                "champion experimental configuration differs from live ecology"
-            );
-        }
-        state.snapshot.args.run_dir = run_dir.clone();
+        state.snapshot.args.run_dir = run_dir;
         if let Some(additional) = additional_rounds {
             ensure!(additional > 0, "additional_rounds must be positive");
             state.snapshot.args.rounds = state
@@ -1042,45 +884,29 @@ mod runtime {
                 .context("round target overflow")?;
         }
         state.snapshot.args.validate()?;
-        let (train, development, t, d) = sources(&state.snapshot.args)?;
+        let (train, source) = training_source(&state.snapshot.args)?;
         ensure!(
-            t.sha256 == state.snapshot.train.sha256
-                && t.bytes == state.snapshot.train.bytes
-                && d.sha256 == state.snapshot.development.sha256
-                && d.bytes == state.snapshot.development.bytes,
-            "training/development source changed; refusing resume"
+            source.path == state.snapshot.train.path
+                && source.sha256 == state.snapshot.train.sha256
+                && source.bytes == state.snapshot.train.bytes,
+            "training source changed; refusing resume"
         );
-        if let Some(champion) = &mut state.champion {
-            champion.args.run_dir = run_dir;
-            champion.refresh_hash()?;
-        }
         state.snapshot.refresh_hash()?;
         let engine = Engine::new().context("collective ecology requires working CUDA")?;
-        evolve(state, train, development, engine, true)
+        evolve(state, train, engine, true)
     }
 
-    pub(super) fn evaluate(checkpoint: &Path, data: &Path, fresh_test: bool) -> Result<()> {
+    pub(super) fn evaluate(checkpoint: &Path, data: &Path) -> Result<()> {
         let snapshot = read_snapshot(checkpoint)?;
         let bytes = load_source(data)?;
+        ensure!(!bytes.is_empty(), "held-out data must be nonempty");
         let source = identity(data, &bytes)?;
-        if !fresh_test {
-            ensure!(
-                source.path == snapshot.development.path
-                    && source.sha256 == snapshot.development.sha256
-                    && source.bytes == snapshot.development.bytes,
-                "without --fresh-test only the recorded development source may be replayed"
-            );
-        } else {
-            ensure!(
-                source.sha256 != snapshot.train.sha256
-                    && source.sha256 != snapshot.development.sha256
-                    && source.path != snapshot.train.path
-                    && source.path != snapshot.development.path,
-                "fresh test must differ from training and development"
-            );
-        }
+        ensure!(
+            source.path != snapshot.train.path && source.sha256 != snapshot.train.sha256,
+            "held-out data must differ from training in both path and content"
+        );
         let mut engine = Engine::new().context("collective evaluation requires working CUDA")?;
-        let bpb = score(&mut engine, &snapshot, &bytes, None)?.expect("unlimited scoring");
+        let bpb = score(&mut engine, &snapshot, &bytes)?;
         println!(
             "{}",
             serde_json::to_string(&json!({"schema":SCHEMA,
@@ -1088,7 +914,7 @@ mod runtime {
             "population":snapshot.ecology.organisms.len(),
             "round":snapshot.ecology.round, "state_sha256":snapshot.state_sha256,
             "provenance":snapshot.provenance, "read_only":true,
-            "ecology_advanced":false, "fresh_test":fresh_test}))?
+            "ecology_advanced":false}))?
         );
         Ok(())
     }

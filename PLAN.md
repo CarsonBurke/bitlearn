@@ -108,8 +108,8 @@ accuracy-admission gate**. Below quota, births fill vacancies; at quota each
 birth displaces a sampled evaluated incumbent. Better predictive contributors
 reproduce more often and are less likely to be victims. A temporarily inferior
 descendant enters without first improving the mixture, and survives to its
-first predictive trial. Development selects the saved whole-guild champion,
-not individual reproductive acts.
+first predictive trial. Only sampled training competition determines reproduction
+and survival; held-out evaluation is a separate experiment, never a champion selector.
 
 Selection uses the whole-context guild-relative marginal:
 
@@ -126,7 +126,7 @@ Predictive parameters and guild membership remain frozen inside each life.
 Probabilities, not logits or losses, are pooled. Loss is
 `sum_bytes -log2(P(actual byte))/scored_bytes`, without another factor of eight.
 
-**Prediction contract (schema 6; categorical semantics retained).** Each horizon has 256 inherited logits,
+**Prediction contract (schema 7; categorical semantics retained).** Each horizon has 256 inherited logits,
 `bias + weight * (2 * source_state - 1)`, with real-valued weight/bias and a stable
 graph-node source ID. Deleted sources read 0.5. All 1,024 logits start from
 corpus-blind near-uniform random parameters and remain mutation targets.
@@ -222,22 +222,27 @@ sources are neutral and never-allocated IDs invalid. Genetic soft parameters
 and ecological sensors lie in [0,1]. Recurrent state is finite f32 without
 clipping; valid rounding excursions above 1 survive ticks/checkpoints.
 
-**Evaluation and recovery.** Each staged round is
+**Training-only evolution and recovery.** Each staged round is
 `prepare -> terminal predictions -> predictive advantages/ranks -> CUDA controls
--> events -> full development if due -> commit`. Incomplete rounds are discarded.
-Extinction terminates without reseeding and retains the pre-extinction champion;
-its terminal empty-guild 8-bpb score is reported but cannot replace that champion.
-Development initially and every five rounds scores the entire recorded file,
-with independent predictive lives and byte-weighted short tails/chunks.
-It freezes the living guild and never advances controllers or selection.
-An empty guild is the uniform 8-bpb compressor. Patience defaults to disabled;
-when enabled it counts development evaluations without champion improvement.
-An untouched final-test source requires explicit opt-in and distinct identities.
+-> events -> commit`. Incomplete rounds are discarded. Competitors encounter
+the same sampled training context; they need not see the entire environment.
+There is no development stage, validation gate, champion selection or patience.
+Only the configured round target, native wall limit or extinction stops evolution.
+Extinction commits the empty current population without reseeding.
 
-Schema-6 initial/latest/champion snapshots record the complete ecology and
-configuration/data/source/dependency/PTX digests. The recovery file embeds the
-authoritative champion and journal offsets; fsynced JSON rename is the commit
-point. Resume truncates incomplete metrics/events and rebuilds derived exports.
+Held-out scoring is a separate read-only `collective-eval --checkpoint --data`
+experiment on an initial/latest snapshot. It scores the entire explicitly
+supplied nonempty UTF-8 file with independent predictive lives and byte-weighted
+short tails/chunks, without ticking controllers or advancing selection.
+Canonical path and content hash must both differ from recorded training.
+The source identity and snapshot digest accompany the result; no score feeds
+back into evolution. An empty guild is the uniform 8-bpb compressor.
+
+Schema-7 initial/latest snapshots record the complete ecology and
+configuration/training/source/dependency/PTX digests. The recovery file stores
+the current population and journal offsets, not a selected champion; fsynced
+JSON rename is the commit point. Resume truncates incomplete metrics/events
+and rebuilds derived TensorBoard exports.
 Lossless JSON float decoding preserves evaluated advantages and event times exactly.
 Round/organism/action RNG namespaces are independent of diagnostics and staging.
 `--additional-rounds N` continues N rounds beyond the committed round; terminal
@@ -266,10 +271,23 @@ modes, and the three mixture planes cost 24 bytes/corpus byte.
 No full prediction matrix is downloaded by the training runtime.
 Metrics/events expose evaluated population, all seven controls, advantages,
 birth/death counts, parent/victim predictive ranks and the population ledger.
-`examples/collective_bench.rs` measures authenticated schema-6 terminal/advantage,
-controller and full-development workloads, without training or mutation.
+`examples/collective_bench.rs` measures authenticated schema-7 terminal/advantage,
+controller and explicitly supplied full-development workloads, without training
+or mutation. Offline acquisition diagnostics likewise take an explicit
+development source and use the latest population.
 
-**Schema-6 verification.** Queued release job 6216 (`max-parallel-runs=1`,
+**Schema-7 verification.** Queued release job 6274 (`max-parallel-runs=1`,
+ten-minute hard limit) passed all **343 tests**, none failed or ignored.
+The seven real-CUDA CLI scenarios cover train-only startup, deterministic
+resume despite missing/changed unrelated development files, journal recovery,
+no champion export, extinction without rescue, source/provenance rejection,
+and separate immutable whole-file byte-weighted held-out evaluation.
+CUDA-disabled all-targets compilation, both offline diagnostic builds and
+actual CLI help checks passed. Two independent read-only reviews found no
+concrete issues. Kernels and ecological selection are unchanged.
+These checks establish the cutover, not a measured full-run speedup or learning gain.
+
+**Historical schema-6 verification.** Queued release job 6216 (`max-parallel-runs=1`,
 eight-minute hard limit) passed all **343 tests**, none failed or ignored.
 Coverage includes predictive-rank reproductive/mortality advantage, compulsory
 mortality at controller extremes, free births of negative contributors,

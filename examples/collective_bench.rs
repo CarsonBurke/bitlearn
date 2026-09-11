@@ -1,6 +1,6 @@
-//! Frozen schema-6 quota ecology CUDA workload; queue through mlq, never a training run.
+//! Frozen schema-7 quota ecology CUDA workload; queue through mlq, never a training run.
 //! cargo run --release --example collective_bench -- --run-dir RUN --corpus TRAIN
-//!     --reps 5 --output ecology-bench.json
+//!     --development HELD_OUT --reps 5 --output ecology-bench.json
 #[cfg(not(feature = "cuda"))]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("collective_bench requires CUDA; no CPU inference fallback exists")
@@ -35,6 +35,9 @@ mod benchmark {
         /// Original training source, authenticated against every snapshot.
         #[arg(long)]
         corpus: PathBuf,
+        /// Explicit held-out source for this offline diagnostic, never training selection.
+        #[arg(long)]
+        development: PathBuf,
         #[arg(long, default_value_t = 5)]
         reps: usize,
         #[arg(long, default_value_t = 1)]
@@ -169,12 +172,6 @@ mod benchmark {
         }
         let development_bpb = bits / development.len() as f64;
         let development_seconds = start.elapsed().as_secs_f64();
-        if let Some(saved) = snapshot.development_bpb {
-            ensure!(
-                (saved - development_bpb).abs() <= 1e-9,
-                "frozen development replay changed"
-            );
-        }
         Ok((
             [prediction_seconds, controller_seconds, development_seconds],
             json!({
@@ -199,18 +196,28 @@ mod benchmark {
             .checked_add(args.warmup)
             .context("repetition overflow")?;
         let corpus = fs::read(&args.corpus)?;
+        let development = fs::read(&args.development)?;
+        ensure!(!development.is_empty(), "empty development corpus");
+        std::str::from_utf8(&development).context("development corpus must be UTF-8")?;
+        let development_identity = SourceIdentity {
+            path: args.development.canonicalize()?,
+            bytes: development.len(),
+            sha256: hash(&development),
+        };
         let mut engine =
             Engine::new().context("benchmark requires working CUDA; queue through mlq")?;
         let mut reports = Vec::new();
         let mut matched_window = None;
-        let mut matched_development = None;
-        for name in ["initial", "latest", "champion"] {
+        for name in ["initial", "latest"] {
             let checkpoint = args.run_dir.join(format!("{name}.json"));
             let checkpoint_bytes = fs::read(&checkpoint)?;
             let snapshot = read_snapshot(&checkpoint)?;
             authenticate(&corpus, &snapshot.train)?;
-            let development = fs::read(&snapshot.development.path)?;
-            authenticate(&development, &snapshot.development)?;
+            ensure!(
+                development_identity.path != snapshot.train.path
+                    && development_identity.sha256 != snapshot.train.sha256,
+                "training and development identities overlap"
+            );
             let end = args
                 .offset
                 .checked_add(snapshot.args.window_bytes)
@@ -223,14 +230,6 @@ mod benchmark {
                 ensure!(expected == &window_hash, "checkpoint windows differ");
             } else {
                 matched_window = Some(window_hash.clone());
-            }
-            if let Some(expected) = &matched_development {
-                ensure!(
-                    expected == &snapshot.development.sha256,
-                    "development sources differ"
-                );
-            } else {
-                matched_development = Some(snapshot.development.sha256.clone());
             }
             let mut reference = None;
             let mut samples = Vec::with_capacity(args.reps);
@@ -252,7 +251,7 @@ mod benchmark {
             reports.push(json!({
                 "checkpoint":name,
                 "workload":{"snapshot_sha256":hash(&checkpoint_bytes), "state_sha256":snapshot.state_sha256,
-                    "round":snapshot.ecology.round, "train":snapshot.train, "development":snapshot.development,
+                    "round":snapshot.ecology.round, "train":snapshot.train, "development":development_identity,
                     "window_offset":args.offset,"window_bytes":window.len(),"window_sha256":window_hash},
                 "correctness":reference,
                 "timing":{"stages":["terminal_prediction_mixture_loss_advantages", "all_controllers", "full_development"],
