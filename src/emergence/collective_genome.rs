@@ -198,6 +198,18 @@ impl Member {
         masked_prefix_bytes: usize,
         evolved_authority: bool,
     ) -> Result<CategoricalTrace> {
+        self.reference_inputs_with_terminal(inputs, masked_prefix_bytes, evolved_authority)
+            .map(|(trace, _)| trace)
+    }
+
+    /// The same frozen forecasts plus state after every source byte, including
+    /// feedback from the final completed codepoint. Correctness reference only.
+    pub fn reference_inputs_with_terminal(
+        &self,
+        inputs: &[u8],
+        masked_prefix_bytes: usize,
+        evolved_authority: bool,
+    ) -> Result<(CategoricalTrace, Vec<f32>)> {
         self.validate(usize::MAX)?;
         let probability_count = inputs
             .len()
@@ -279,7 +291,7 @@ impl Member {
             }
             position += width;
         }
-        Ok(trace)
+        Ok((trace, state))
     }
 
     fn commit(

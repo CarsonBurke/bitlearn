@@ -19,14 +19,14 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Evolve a fixed-slot population by its collective predictive contribution (CUDA only).
+    /// Run resource-funded collective ecology with state-dependent lives (CUDA only).
     Collective(bitlearn::emergence::collective::RunArgs),
-    /// Resume a collective population, optionally extending its generation target.
+    /// Resume the complete ecology, optionally extending its round target.
     CollectiveResume {
         #[arg(long)]
         run_dir: PathBuf,
         #[arg(long)]
-        additional_generations: Option<usize>,
+        additional_rounds: Option<u64>,
     },
     /// Replay a frozen collective population; final test requires explicit opt-in.
     CollectiveEval {

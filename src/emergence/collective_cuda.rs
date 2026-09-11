@@ -20,6 +20,9 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 
 use super::collective_genome::{Member, BYTE_VALUES, LOOKAHEAD_BYTES};
+use super::collective_life::{
+    LifeActions, LifeGenome, LifeOutput, LifeSource, CONTROL_COUNT, MAX_LIFE_NODES, SENSOR_COUNT,
+};
 use super::graph::Source;
 use crate::config::DEFAULT_EPS;
 
@@ -33,6 +36,8 @@ const FUNCTIONS: &[&str] = &[
     "collective_gather",
     "collective_fingerprints",
     "collective_equal",
+    "collective_credits",
+    "collective_life",
 ];
 
 struct Runtime {
@@ -126,6 +131,15 @@ impl Predictions {
     }
 }
 
+/// Final predictive state is deliberately not part of clonable/gatherable forecasts.
+/// Rows retain stable node identities so lifecycle sources never assume dense IDs.
+pub struct TerminalStates {
+    device: CudaSlice<f32>,
+    stride: usize,
+    node_ids: Vec<Vec<u64>>,
+    next_ids: Vec<u64>,
+}
+
 pub struct Mixture {
     predictions: Predictions,
     sums: CudaSlice<f64>,
@@ -141,6 +155,9 @@ impl Mixture {
     }
     pub fn n_bytes(&self) -> usize {
         self.predictions.n_bytes()
+    }
+    pub fn predictions(&self) -> &Predictions {
+        &self.predictions
     }
 }
 
@@ -168,6 +185,9 @@ pub struct Engine {
     h_logit_sources: Vec<i32>,
     h_lives: Vec<i32>,
     h_comparisons: Vec<i32>,
+    life_inputs: Option<CudaSlice<f32>>,
+    life_states: Option<CudaSlice<f32>>,
+    h_life_inputs: Vec<f32>,
 }
 
 fn grow<T: DeviceRepr + ValidAsZeroBits>(
@@ -225,6 +245,9 @@ impl Engine {
             h_logit_sources: Vec::new(),
             h_lives: Vec::new(),
             h_comparisons: Vec::new(),
+            life_inputs: None,
+            life_states: None,
+            h_life_inputs: Vec::new(),
         })
     }
 
@@ -260,18 +283,65 @@ impl Engine {
             targets,
             window_bytes,
             neutral_prefix_bytes,
+            false,
         )
+        .map(|(predictions, _)| predictions)
     }
 
-    fn predict_impl(
+    /// Borrowed multi-life scoring without terminal-state feedback or genotype copies.
+    pub fn predict_borrowed(
         &mut self,
-        members: &[Member],
+        members: &[&Member],
+        evolved: bool,
+        bytes: &[u8],
+        window_bytes: usize,
+    ) -> Result<Predictions> {
+        self.predict_impl(members, evolved, bytes, bytes, window_bytes, 0, false)
+            .map(|(predictions, _)| predictions)
+    }
+
+    /// One fresh predictive life per borrowed member, with all input feedback
+    /// consumed after its frozen forecasts have been committed.
+    pub fn predict_terminal(
+        &mut self,
+        members: &[&Member],
+        evolved: bool,
+        bytes: &[u8],
+    ) -> Result<(Predictions, TerminalStates)> {
+        let (predictions, terminal) =
+            self.predict_impl(members, evolved, bytes, bytes, bytes.len(), 0, true)?;
+        Ok((
+            predictions,
+            terminal.expect("capture allocates terminal state"),
+        ))
+    }
+
+    pub fn download_terminal(&self, terminal: &TerminalStates) -> Result<Vec<Vec<f32>>> {
+        let values = self.runtime.dev.dtoh_sync_copy(&terminal.device)?;
+        ensure!(
+            values.iter().all(|x| x.is_finite()),
+            "collective CUDA produced invalid terminal state"
+        );
+        Ok(terminal
+            .node_ids
+            .iter()
+            .enumerate()
+            .map(|(row, ids)| {
+                values[row * terminal.stride..row * terminal.stride + ids.len()].to_vec()
+            })
+            .collect())
+    }
+
+    fn predict_impl<M: std::borrow::Borrow<Member>>(
+        &mut self,
+        members: &[M],
         evolved: bool,
         inputs: &[u8],
         targets: &[u8],
         window_bytes: usize,
         neutral_prefix_bytes: usize,
-    ) -> Result<Predictions> {
+        capture: bool,
+    ) -> Result<(Predictions, Option<TerminalStates>)> {
         let rows = members.len();
         ensure!(
             rows > 0,
@@ -312,7 +382,7 @@ impl Engine {
         let total = members
             .iter()
             .try_fold(0usize, |sum, member| {
-                sum.checked_add(member.graph.node_count())
+                sum.checked_add(member.borrow().graph.node_count())
             })
             .ok_or_else(|| anyhow!("collective node count overflow"))?;
         ensure!(
@@ -321,7 +391,7 @@ impl Engine {
         );
         let longest = members
             .iter()
-            .map(|member| member.graph.node_count())
+            .map(|member| member.borrow().graph.node_count())
             .max()
             .unwrap_or(0);
         let shared = longest
@@ -355,6 +425,7 @@ impl Engine {
         self.h_logit_sources.clear();
         self.h_lives.clear();
         for (row, member) in members.iter().enumerate() {
+            let member = member.borrow();
             let graph = &member.graph;
             member.validate(i32::MAX as usize)?;
             let head_start = self.h_logit_sources.len() as i32;
@@ -465,6 +536,17 @@ impl Engine {
             unsafe { dev.alloc::<f32>(trace_count) }.context("allocating categorical traces")?;
         let mut authorities =
             unsafe { dev.alloc::<f32>(sample_count) }.context("allocating authority traces")?;
+        // Noncapture reuses staging as a dummy pointer and never touches it.
+        let mut terminal_device = if capture {
+            let count = rows
+                .checked_mul(longest)
+                .filter(|&count| count.checked_mul(std::mem::size_of::<f32>()).is_some())
+                .ok_or_else(|| anyhow!("terminal state size overflow"))?;
+            Some(dev.alloc_zeros::<f32>(count)?)
+        } else {
+            grow(dev, &mut self.life_states, 1)?;
+            None
+        };
         let function = dev
             .get_func(MODULE, "collective_predict")
             .ok_or_else(|| anyhow!("missing collective predict kernel"))?;
@@ -488,18 +570,286 @@ impl Engine {
                     neutral_prefix_bytes as u64,
                     evolved as i32,
                     DEFAULT_EPS,
+                    terminal_device
+                        .as_mut()
+                        .unwrap_or_else(|| self.life_states.as_mut().unwrap()),
+                    longest as u64,
+                    capture as i32,
                 ),
             )
         }
         .context("launching collective graph predictions")?;
-        Ok(Predictions {
-            traces,
-            authorities,
-            evolved,
-            corpus,
-            rows,
-            row_ids: fresh_row_ids(rows)?.collect(),
-        })
+        let terminal = capture.then(|| TerminalStates {
+            device: terminal_device.expect("capture allocates terminal state"),
+            stride: longest,
+            node_ids: members
+                .iter()
+                .map(|m| m.borrow().graph.nodes.iter().map(|node| node.id).collect())
+                .collect(),
+            next_ids: members.iter().map(|m| m.borrow().graph.next_id).collect(),
+        });
+        Ok((
+            Predictions {
+                traces,
+                authorities,
+                evolved,
+                corpus,
+                rows,
+                row_ids: fresh_row_ids(rows)?.collect(),
+            },
+            terminal,
+        ))
+    }
+
+    /// CUDA-only recurrent lifecycle tick and action decoding. Dormant predictor
+    /// sources are neutral; callers validate their full ecological genomes.
+    pub fn life_actions(
+        &mut self,
+        lifes: &[&LifeGenome],
+        states: &[&[f32]],
+        sensors: &[[f32; SENSOR_COUNT]],
+        terminal: Option<&TerminalStates>,
+        body_rows: &[Option<usize>],
+    ) -> Result<Vec<LifeOutput>> {
+        let rows = lifes.len();
+        ensure!(
+            states.len() == rows && sensors.len() == rows && body_rows.len() == rows,
+            "lifecycle input row counts differ"
+        );
+        ensure!(
+            rows <= self.runtime.max_grid_x && rows <= i32::MAX as usize / (6 * MAX_LIFE_NODES),
+            "lifecycle batch exceeds CUDA indexing or grid range"
+        );
+        ensure!(
+            MAX_LIFE_NODES == 32
+                && SENSOR_COUNT == 8
+                && CONTROL_COUNT == 9
+                && MAX_LIFE_NODES <= self.runtime.max_threads
+                && 2 * MAX_LIFE_NODES * std::mem::size_of::<f32>() <= self.runtime.max_shared_bytes,
+            "lifecycle CUDA ABI or launch limits differ"
+        );
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+        self.h_params.clear();
+        self.h_sources.clear();
+        self.h_logits.clear();
+        self.h_logit_sources.clear();
+        self.h_lives.clear();
+        self.h_life_inputs.clear();
+        for (row, life) in lifes.iter().enumerate() {
+            life.validate_without_predictor()?;
+            ensure!(
+                states[row].len() == life.nodes.len()
+                    && states[row].iter().all(|x| x.is_finite())
+                    && sensors[row]
+                        .iter()
+                        .all(|x| x.is_finite() && (0.0..=1.0).contains(x)),
+                "invalid lifecycle state shape or nonfinite/out-of-range observation"
+            );
+            let body = if let Some(index) = body_rows[row] {
+                let terminal = terminal
+                    .ok_or_else(|| anyhow!("awake lifecycle row requires terminal states"))?;
+                ensure!(
+                    index < terminal.node_ids.len() && index <= i32::MAX as usize,
+                    "lifecycle terminal row out of range"
+                );
+                Some((index, terminal))
+            } else {
+                None
+            };
+            let indices: std::collections::HashMap<_, _> = life
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(index, node)| (node.id, index as i32))
+                .collect();
+            let predictor_indices: std::collections::HashMap<_, _> = body
+                .into_iter()
+                .flat_map(|(index, terminal)| terminal.node_ids[index].iter().enumerate())
+                .map(|(index, &id)| (id, index))
+                .collect();
+            let resolve = |source: LifeSource| -> Result<i32> {
+                Ok(match source {
+                    LifeSource::Node(id) => *indices.get(&id).unwrap_or(&-3),
+                    LifeSource::Predictor(id) => {
+                        if let Some((row, terminal)) = body {
+                            ensure!(
+                                id < terminal.next_ids[row],
+                                "lifecycle predictor ID was never allocated"
+                            );
+                            match predictor_indices.get(&id) {
+                                Some(&index) => {
+                                    i32::try_from(index.checked_add(MAX_LIFE_NODES).ok_or_else(
+                                        || anyhow!("lifecycle predictor index overflow"),
+                                    )?)
+                                    .context("lifecycle predictor exceeds CUDA indexing range")?
+                                }
+                                None => -3,
+                            }
+                        } else {
+                            -3
+                        }
+                    }
+                    LifeSource::Sensor(sensor) => -5 - sensor.index() as i32,
+                    LifeSource::Zero => -2,
+                    LifeSource::Half => -3,
+                    LifeSource::One => -4,
+                })
+            };
+            for node in &life.nodes {
+                self.h_params.extend_from_slice(&node.q);
+                self.h_params
+                    .extend_from_slice(&[node.lambda, node.initial]);
+                self.h_sources
+                    .extend_from_slice(&[resolve(node.sources[0])?, resolve(node.sources[1])?]);
+            }
+            self.h_params.resize((row + 1) * MAX_LIFE_NODES * 6, 0.0);
+            self.h_sources.resize((row + 1) * MAX_LIFE_NODES * 2, -3);
+            for head in &life.heads {
+                self.h_logits.extend_from_slice(&[head.weight, head.bias]);
+                self.h_logit_sources.push(resolve(head.source)?);
+            }
+            self.h_lives.extend_from_slice(&[
+                life.nodes.len() as i32,
+                body.map_or(-1, |(index, _)| index as i32),
+            ]);
+            self.h_life_inputs.extend_from_slice(states[row]);
+            self.h_life_inputs
+                .resize(row * (MAX_LIFE_NODES + SENSOR_COUNT) + MAX_LIFE_NODES, 0.5);
+            self.h_life_inputs.extend_from_slice(&sensors[row]);
+        }
+        let dev = &self.runtime.dev;
+        grow(dev, &mut self.params, self.h_params.len())?;
+        grow(dev, &mut self.sources, self.h_sources.len())?;
+        grow(dev, &mut self.logits, self.h_logits.len())?;
+        grow(dev, &mut self.logit_sources, self.h_logit_sources.len())?;
+        grow(dev, &mut self.lives, self.h_lives.len())?;
+        grow(dev, &mut self.life_inputs, self.h_life_inputs.len())?;
+        grow(dev, &mut self.life_states, rows * MAX_LIFE_NODES)?;
+        grow(dev, &mut self.results, rows * CONTROL_COUNT)?;
+        dev.htod_sync_copy_into(
+            &self.h_params,
+            &mut self
+                .params
+                .as_mut()
+                .unwrap()
+                .slice_mut(..self.h_params.len()),
+        )?;
+        dev.htod_sync_copy_into(
+            &self.h_sources,
+            &mut self
+                .sources
+                .as_mut()
+                .unwrap()
+                .slice_mut(..self.h_sources.len()),
+        )?;
+        dev.htod_sync_copy_into(
+            &self.h_logits,
+            &mut self
+                .logits
+                .as_mut()
+                .unwrap()
+                .slice_mut(..self.h_logits.len()),
+        )?;
+        dev.htod_sync_copy_into(
+            &self.h_logit_sources,
+            &mut self
+                .logit_sources
+                .as_mut()
+                .unwrap()
+                .slice_mut(..self.h_logit_sources.len()),
+        )?;
+        dev.htod_sync_copy_into(
+            &self.h_lives,
+            &mut self.lives.as_mut().unwrap().slice_mut(..self.h_lives.len()),
+        )?;
+        dev.htod_sync_copy_into(
+            &self.h_life_inputs,
+            &mut self
+                .life_inputs
+                .as_mut()
+                .unwrap()
+                .slice_mut(..self.h_life_inputs.len()),
+        )?;
+        let function = dev
+            .get_func(MODULE, "collective_life")
+            .ok_or_else(|| anyhow!("missing collective lifecycle kernel"))?;
+        unsafe {
+            function.launch(
+                LaunchConfig {
+                    grid_dim: (rows as u32, 1, 1),
+                    block_dim: (MAX_LIFE_NODES as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (
+                    self.params.as_ref().unwrap(),
+                    self.sources.as_ref().unwrap(),
+                    self.logits.as_ref().unwrap(),
+                    self.logit_sources.as_ref().unwrap(),
+                    self.lives.as_ref().unwrap(),
+                    self.life_inputs.as_ref().unwrap(),
+                    terminal.map_or(self.life_inputs.as_ref().unwrap(), |t| &t.device),
+                    terminal.map_or(0, |t| t.stride as u64),
+                    self.life_states.as_mut().unwrap(),
+                    self.results.as_mut().unwrap(),
+                ),
+            )
+        }
+        .context("executing recurrent lifecycle controllers")?;
+        let next = dev.dtoh_sync_copy(
+            &self
+                .life_states
+                .as_ref()
+                .unwrap()
+                .slice(..rows * MAX_LIFE_NODES),
+        )?;
+        let actions =
+            dev.dtoh_sync_copy(&self.results.as_ref().unwrap().slice(..rows * CONTROL_COUNT))?;
+        (0..rows)
+            .map(|row| {
+                let state = next
+                    [row * MAX_LIFE_NODES..row * MAX_LIFE_NODES + lifes[row].nodes.len()]
+                    .to_vec();
+                ensure!(
+                    state.iter().all(|x| x.is_finite()),
+                    "CUDA lifecycle produced invalid recurrent state"
+                );
+                let actions = LifeActions::from_values(
+                    actions[row * CONTROL_COUNT..(row + 1) * CONTROL_COUNT]
+                        .try_into()
+                        .unwrap(),
+                );
+                actions.validate()?;
+                Ok(LifeOutput { state, actions })
+            })
+            .collect()
+    }
+
+    /// Full-context baseline-anchored per-row credits, reduced entirely on device.
+    pub fn compression_credits(&mut self, mixture: &Mixture) -> Result<Vec<f64>> {
+        let predictions = &mixture.predictions;
+        let (tiles, launch) = self.prepare_reduction(predictions.n_bytes(), predictions.len())?;
+        let function = self
+            .runtime
+            .dev
+            .get_func(MODULE, "collective_credits")
+            .ok_or_else(|| anyhow!("missing collective credit kernel"))?;
+        unsafe {
+            function.launch(
+                launch,
+                (
+                    &predictions.traces,
+                    &predictions.authorities,
+                    &mixture.sums,
+                    &predictions.corpus.device,
+                    self.partials.as_mut().unwrap(),
+                    predictions.n_bytes() as u64,
+                ),
+            )
+        }
+        .context("attributing collective compression credits")?;
+        self.finish_reduction(tiles, predictions.len(), predictions.n_bytes())
     }
 
     fn byte_launch(&self, n_bytes: usize) -> LaunchConfig {

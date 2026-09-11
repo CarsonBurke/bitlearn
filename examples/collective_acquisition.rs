@@ -18,14 +18,14 @@ mod diagnostic {
     use bitlearn::{
         config::DEFAULT_EPS,
         emergence::{
-            collective::{LOOKAHEAD_BYTES, SCHEMA},
+            collective::{read_snapshot, SCHEMA},
             collective_cuda::Engine,
-            collective_genome::{ByteLogit, Member, BYTE_VALUES},
+            collective_genome::{ByteLogit, Member, BYTE_VALUES, LOOKAHEAD_BYTES},
             graph::{Graph, Node, Source},
+            runner::SourceIdentity,
         },
     };
     use clap::Parser;
-    use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::{
@@ -51,49 +51,6 @@ mod diagnostic {
         verify: bool,
     }
 
-    #[derive(Clone, Copy, Deserialize, Serialize)]
-    #[serde(rename_all = "snake_case")]
-    enum Authority {
-        Uniform,
-        Evolved,
-    }
-
-    impl Authority {
-        fn evolved(self) -> bool {
-            matches!(self, Self::Evolved)
-        }
-    }
-
-    #[derive(Deserialize, Serialize)]
-    struct Identity {
-        path: PathBuf,
-        bytes: usize,
-        sha256: String,
-    }
-
-    #[derive(Deserialize)]
-    struct SavedArgs {
-        authority: Authority,
-        window_bytes: usize,
-        residents: usize,
-        work_per_bit: usize,
-        memory_bytes: usize,
-        gpu_memory_bytes: u64,
-    }
-
-    #[derive(Deserialize)]
-    struct Snapshot {
-        schema: u32,
-        args: Value,
-        train: Identity,
-        development: Identity,
-        generation: usize,
-        population: Vec<Member>,
-        population_sha256: String,
-        development_bpb: Option<f64>,
-        provenance: Value,
-    }
-
     fn hash(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
     }
@@ -106,7 +63,7 @@ mod diagnostic {
         Ok(())
     }
 
-    fn source(identity: &Identity) -> Result<Vec<u8>> {
+    fn source(identity: &SourceIdentity) -> Result<Vec<u8>> {
         let bytes = fs::read(&identity.path)
             .with_context(|| format!("reading provenance source {}", identity.path.display()))?;
         ensure!(
@@ -205,6 +162,9 @@ mod diagnostic {
         targets: &[u8],
         neutral_prefix: usize,
     ) -> Result<[f64; 3]> {
+        if population.is_empty() {
+            return Ok([8.0; 3]);
+        }
         let predictions =
             engine.predict_inputs(population, evolved, inputs, targets, WINDOW, neutral_prefix)?;
         let mixture = engine.mixture(predictions)?;
@@ -613,43 +573,25 @@ mod diagnostic {
         let checkpoint = run_dir.join("champion.json");
         let checkpoint_bytes =
             fs::read(&checkpoint).with_context(|| format!("reading {}", checkpoint.display()))?;
-        let value: Value = serde_json::from_slice(&checkpoint_bytes)?;
-        ensure!(
-            value.get("schema").and_then(Value::as_u64) == Some(SCHEMA as u64),
-            "unsupported collective checkpoint protocol; expected categorical schema {SCHEMA}"
-        );
-        let saved: Snapshot = serde_json::from_value(value)?;
-        let args: SavedArgs = serde_json::from_value(saved.args.clone())?;
-        ensure!(
-            args.window_bytes > 0 && args.residents > 0,
-            "invalid saved life length or capacity"
-        );
+        let saved = read_snapshot(&checkpoint)?;
+        let args = &saved.args;
+        // Participation is checkpoint phenotype, not a fresh controller decision.
+        let population: Vec<Member> = saved
+            .ecology
+            .organisms
+            .iter()
+            .filter(|organism| organism.awake)
+            .map(|organism| organism.genome.predictor.clone())
+            .collect();
         let largest_life = args.window_bytes.max(WINDOW) as u128;
-        let working = largest_life * args.residents as u128 * ((BYTE_VALUES as u128 + 1) * 4 + 16)
-            + largest_life * 16
-            + args.residents as u128 * args.memory_bytes as u128 * 2;
+        let working =
+            largest_life * population.len() as u128 * ((BYTE_VALUES as u128 + 1) * 4 + 16)
+                + largest_life * 16
+                + population.len() as u128 * args.memory_bytes as u128 * 2;
         ensure!(
             working <= (args.gpu_memory_bytes / 16 * 15) as u128,
             "saved GPU budget cannot hold one full categorical diagnostic life"
         );
-        ensure!(
-            saved.population.len() == args.residents,
-            "incomplete saved collective"
-        );
-        ensure!(
-            hash(&serde_json::to_vec(&saved.population)?) == saved.population_sha256,
-            "saved population hash mismatch"
-        );
-        for member in &saved.population {
-            member.validate(
-                args.work_per_bit
-                    .min(Member::max_nodes_for_memory(args.memory_bytes)),
-            )?;
-            ensure!(
-                member.memory_bytes() <= args.memory_bytes,
-                "member exceeds saved memory cap"
-            );
-        }
         let saved_bpb = saved
             .development_bpb
             .context("champion has no saved development score")?;
@@ -667,9 +609,13 @@ mod diagnostic {
         // final short life is included with its real byte count, not equal weight.
         let mut full_bits = 0.0;
         for life in development.chunks(args.window_bytes) {
+            if population.is_empty() {
+                full_bits += 8.0 * life.len() as f64;
+                continue;
+            }
             let pred = engine.predict_members(
-                &saved.population,
-                args.authority.evolved(),
+                &population,
+                args.evolved_authority(),
                 life,
                 args.window_bytes,
             )?;
@@ -706,24 +652,24 @@ mod diagnostic {
             );
             let correct = query_scores(
                 engine,
-                &saved.population,
-                args.authority.evolved(),
+                &population,
+                args.evolved_authority(),
                 true_bytes,
                 true_bytes,
                 0,
             )?;
             let neutral = query_scores(
                 engine,
-                &saved.population,
-                args.authority.evolved(),
+                &population,
+                args.evolved_authority(),
                 true_bytes,
                 true_bytes,
                 PREFIX,
             )?;
             let mismatch = query_scores(
                 engine,
-                &saved.population,
-                args.authority.evolved(),
+                &population,
+                args.evolved_authority(),
                 &mismatched,
                 true_bytes,
                 0,
@@ -787,11 +733,12 @@ mod diagnostic {
         Ok(json!({
             "run_dir":run_dir.canonicalize()?, "checkpoint":checkpoint.canonicalize()?,
             "checkpoint_sha256":hash(&checkpoint_bytes), "checkpoint_schema":saved.schema,
-            "generation":saved.generation, "population_sha256":saved.population_sha256,
-            "population_members":saved.population.len(),
-            "population_nodes":saved.population.iter().map(Member::node_count).sum::<usize>(),
-            "population_logical_memory_bytes":saved.population.iter().map(Member::memory_bytes).sum::<usize>(),
-            "authority":args.authority, "saved_args":saved.args,
+            "round":saved.ecology.round, "state_sha256":saved.state_sha256,
+            "population_members":saved.ecology.organisms.len(), "awake_members":population.len(),
+            "awake_predictor_sha256":hash(&serde_json::to_vec(&population)?),
+            "awake_predictor_nodes":population.iter().map(Member::node_count).sum::<usize>(),
+            "awake_predictor_logical_memory_bytes":population.iter().map(Member::memory_bytes).sum::<usize>(),
+            "authority":args.authority, "saved_args":args,
             "saved_source_provenance":saved.provenance,
             "train":saved.train, "development":saved.development,
             "full_development_replay":{
@@ -846,8 +793,8 @@ mod diagnostic {
             "lookahead_bytes":LOOKAHEAD_BYTES,
             "byte_values":BYTE_VALUES,
             "timing":"initial four 256-way forecasts and byte authorities read initial graph state without ticks; consume d frozen forecasts for each complete codepoint, reveal all d input bytes MSB-first, retain 4-d forecasts exactly, append horizon heads 4-d..3; invalid/truncated fragments are single-byte units",
-            "split":"development, already used for whole-population champion selection",
-            "selection":"none in diagnostic: no germline, membership, readout, authority, or weight optimization; no evolutionary update",
+            "split":"development, already used to choose a whole-ecology champion with a frozen awake guild",
+            "selection":"none in diagnostic: frozen awake mask, genomes, controllers and balances; no lifecycle tick, funding, mutation or evolutionary update",
             "intervention":"only prefix source input differs; identical initial state and true query source bytes/targets; each prefix bit is intervened on; codepoint boundaries follow input, never targets; commitments prevent own-character leakage; query evidence may first affect forecasts one to four bytes beyond the query boundary depending on a crossing codepoint; prefix targets are never scored",
             "authority":"saved args.authority determines normal collective mixing; evolved life-local readouts remain frozen-genotype dynamics, not diagnostic weight fitting",
             "benefit_sign":"positive neutral-minus-correct or mismatch-minus-correct means correct prefix helps",

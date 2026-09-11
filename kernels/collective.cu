@@ -55,7 +55,8 @@ extern "C" __global__ void collective_predict(
     const float* params, const int* sources, const int* lives,
     const float* logits, const int* logit_sources, const uint8_t* inputs,
     float* traces, float* authorities, uint64_t n_bytes,
-    uint64_t neutral_prefix_bytes, int evolved, double eps
+    uint64_t neutral_prefix_bytes, int evolved, double eps,
+    float* terminal, uint64_t terminal_stride, int capture
 ) {
     const int* life = lives + 7 * blockIdx.x;
     const int start = life[0], n = life[1], head_start = life[2], authority = life[6];
@@ -114,8 +115,9 @@ extern "C" __global__ void collective_predict(
                 authorities[offset + target] = isfinite(raw) ? fminf(1.0f, fmaxf(0.0f, raw)) : NAN;
             }
         }
-        // Nothing after this point can affect a forecast in this life.
-        if (consumed + LOOKAHEAD_BYTES >= byte_count) break;
+        // Diagnostics omit unused feedback; capture alone finishes the entire
+        // source life without changing any already-frozen forecast slot.
+        if (consumed == byte_count || (!capture && consumed + LOOKAHEAD_BYTES >= byte_count)) break;
         const int d = codepoint_bytes(inputs + consumed, byte_count - consumed);
         for (int byte = 0; byte < d; ++byte) {
             const uint64_t position = consumed + byte;
@@ -139,6 +141,9 @@ extern "C" __global__ void collective_predict(
         first_head = LOOKAHEAD_BYTES - d;
         consumed += d;
     }
+    if (capture)
+        for (int i = threadIdx.x; i < n; i += blockDim.x)
+            terminal[uint64_t(life[5]) * terminal_stride + i] = state[i];
 }
 
 __device__ __forceinline__ double observed(const float* traces, uint64_t sample, uint8_t byte) {
@@ -189,6 +194,92 @@ __device__ __forceinline__ double log_ratio(double newer, double older) {
     const double delta = newer - older;
     // Do not let rounded delta/older become -1 on dominant-vote removal.
     return fabs(delta) <= 0.5 * older ? log1p(delta / older) : log(newer) - log(older);
+}
+
+// Baseline-anchored additive attribution, aggregated before any host-side
+// positive-income filter. log1p keeps the uniform limit accurate on both sides.
+extern "C" __global__ void collective_credits(
+    const float* traces, const float* authorities, const double* sums,
+    const uint8_t* bytes, double* partials, uint64_t n_bytes
+) {
+    const uint64_t row = uint64_t(blockIdx.y) * n_bytes;
+    const uint64_t begin = uint64_t(blockIdx.x) * 1024;
+    constexpr double uniform = 1.0 / BYTE_VALUES;
+    constexpr double ln2 = 0.693147180559945309417232121458176568;
+    double credit = 0.0;
+    for (uint64_t byte = begin + threadIdx.x; byte < n_bytes && byte < begin + 1024; byte += 256) {
+        const double authority = authorities[row + byte];
+        const double total = sums[n_bytes + byte];
+        if (authority == 0.0 || total == 0.0) continue;
+        const double probability = sums[byte] / total;
+        const double relative = (probability - uniform) / uniform;
+        const double slope = relative == 0.0 ? 1.0 / (uniform * ln2)
+            : (fabs(relative) <= 0.5 ? log1p(relative) : log(probability / uniform))
+                / (uniform * relative * ln2);
+        credit += (authority / total) * (observed(traces, row + byte, bytes[byte]) - uniform) * slope;
+    }
+    write_partial(credit, partials, uint64_t(blockIdx.y) * gridDim.x + blockIdx.x);
+}
+
+static constexpr int LIFE_NODES = 32;
+static constexpr int LIFE_SENSORS = 8;
+static constexpr int LIFE_HEADS = 9;
+
+// Lifecycle ABI: [0,32) controller index, >=32 terminal predictor index;
+// -2/-3/-4 constants as graph_common, -5-sensor_index external sensors.
+__device__ __forceinline__ float life_source(
+    int source, const float* state, const float* sensors, const float* predictor
+) {
+    if (source >= LIFE_NODES) return predictor[source - LIFE_NODES];
+    if (source >= 0) return state[source];
+    if (source <= -5) return sensors[-5 - source];
+    return graph_source(source, state, 0.5f);
+}
+
+__device__ __forceinline__ double life_sigmoid(double x) {
+    const double z = exp(-fabs(x));
+    return x >= 0.0 ? 1.0 / (1.0 + z) : z / (1.0 + z);
+}
+
+// One complete warp per controller; every source reads old state, while heads
+// read only the synchronously updated state. All policy decoding stays here.
+extern "C" __global__ void collective_life(
+    const float* params, const int* sources, const float* heads,
+    const int* head_sources, const int* rows, const float* inputs,
+    const float* terminal, uint64_t terminal_stride,
+    float* output_state, double* actions
+) {
+    const uint64_t row = blockIdx.x;
+    const int lane = threadIdx.x, n = rows[2 * row], body = rows[2 * row + 1];
+    __shared__ float state[LIFE_NODES], next[LIFE_NODES];
+    const float* row_inputs = inputs + row * (LIFE_NODES + LIFE_SENSORS);
+    const float* sensors = row_inputs + LIFE_NODES;
+    // Dormant sources are resolved to neutral on the host, never dereferenced.
+    const float* predictor = terminal + (body < 0 ? 0 : uint64_t(body) * terminal_stride);
+    state[lane] = row_inputs[lane];
+    __syncwarp();
+    if (lane < n) {
+        const uint64_t index = row * LIFE_NODES + lane;
+        const float* q = params + 6 * index;
+        const float u = life_source(sources[2 * index], state, sensors, predictor);
+        const float v = life_source(sources[2 * index + 1], state, sensors, predictor);
+        const float f = (1.0f - u) * (1.0f - v) * q[0]
+            + (1.0f - u) * v * q[1]
+            + u * (1.0f - v) * q[2]
+            + u * v * q[3];
+        next[lane] = (1.0f - q[4]) * state[lane] + q[4] * f;
+        output_state[index] = next[lane];
+    }
+    __syncwarp();
+    if (lane < LIFE_HEADS) {
+        const uint64_t index = row * LIFE_HEADS + lane;
+        const double source = life_source(head_sources[index], next, sensors, predictor);
+        const double raw = double(heads[2 * index + 1])
+            + double(heads[2 * index]) * (2.0 * source - 1.0);
+        actions[index] = lane == 6 || lane == 7
+            ? fmax(raw, 0.0) + log1p(exp(-fabs(raw)))
+            : (lane == 1 || lane == 3 ? 64.0 : 1.0) * life_sigmoid(raw);
+    }
 }
 
 extern "C" __global__ void collective_gains(
