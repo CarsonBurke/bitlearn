@@ -88,9 +88,10 @@ or activity rewards. Geographic locality alone delays takeover when organisms
 face the same opportunities and one consistently dominates. A useful coexistence
 mechanism instead needs population-dependent predictive contribution.
 
-`collective` (`src/emergence/collective.rs`, `collective_cuda.rs`) makes a fixed
-capacity K of random soft-logic graphs the compressor. Each member has four
-256-way categorical byte heads and an authority readout a from its own graph:
+`collective` (`collective.rs`, `collective_ecology.rs`, `collective_life.rs`,
+`collective_cuda.rs`) makes an overlapping, resource-funded population the
+compressor. Each predictor has four 256-way categorical byte heads and an
+authority readout from its own recurrent graph:
 
 `P_t(y) = sum_i a_i,t p_i,t(y) / sum_i a_i,t`.
 
@@ -102,16 +103,30 @@ authority allele drawn on an isolated RNG stream. Both mutate that allele;
 uniform mode ignores it. The mutation-locus rule is paired, not the subsequent
 selection trajectory.
 
-An outer-evolutionary child c competing for victim j receives the exact finite
-replacement gain `G = sum_t log2(P_after(y_t)/P_before(y_t)) / scored_bytes`.
-Both weighted numerator and denominator change. Positive gain means collective
-compression improves. Parameters and membership remain frozen inside each life.
-State and forecasts reset at life boundaries, including a final short life.
-Categorical probabilities, not logits or losses, are mixed. Loss is
-`sum_bytes -log2(P(actual byte)) / scored_bytes`: there is no extra factor of eight.
-There is no host-managed within-life weight optimization.
+There is **no candidate/victim replacement tournament or accuracy-admission
+gate**. A persistent organism pays for work/storage, receives income from
+collective prediction, and can invest its reserves in descendants. A temporarily
+inferior descendant can survive and reproduce without first improving the mixture.
+Development still selects a saved whole-ecology champion, not reproductive acts.
 
-**Prediction contract (schema 4).** Each horizon has 256 inherited logits,
+For each actual byte, let `U=1/256`, `w_i=a_i/sum(a)`, and `P=sum(w_i*p_i)`.
+Baseline-anchored additive attribution is
+
+`credit_i = mean_bytes[w_i*(p_i-U)*log2(P/U)/(P-U)]`.
+
+The continuous slope at `P=U` is `1/(U*ln(2))`; all-abstain credits are zero.
+Credits sum to `8-collective_bpb`. Aggregate a whole context before taking
+positive parts, then distribute at most `resource_supply` proportionally to
+positive credits. If none are positive, supply is unclaimed. Identical useful
+predictors share credit rather than each receiving a new resource grant.
+This is supplied environmental attribution, not exact Shapley value, raw
+`bpb/compute`, per-byte positive clipping, or a gradient update. Costs are separate.
+
+Predictive parameters and guild membership remain frozen inside each life.
+Probabilities, not logits or losses, are pooled. Loss is
+`sum_bytes -log2(P(actual byte))/scored_bytes`, without another factor of eight.
+
+**Prediction contract (schema 5; categorical semantics retained).** Each horizon has 256 inherited logits,
 `bias + weight * (2 * source_state - 1)`, with real-valued weight/bias and a stable
 graph-node source ID. Deleted sources read 0.5. All 1,024 logits start from
 corpus-blind near-uniform random parameters and remain mutation targets.
@@ -143,60 +158,145 @@ Four categorical marginals are not a joint distribution over a character or
 four-byte block, nor a guarantee of valid UTF-8 generation. Grapheme clusters
 can span multiple code points.
 
-All forecast bytes pay NLL, including the initial four. CUDA omits trailing
-feedback and forecasts that cannot affect an in-life prediction. Older
-collective schemas are rejected before checkpoint replay/resume/acquisition;
-there is no conversion or legacy timing switch. Preserve original executables
-for historical measurements. Standalone `emerge` and native `evolve` retain
-their original physics.
+All forecast bytes pay NLL, including the initial four. Training terminal capture
+consumes **all** revealed input bits, including trailing feedback that cannot
+alter a forecast, so the controller can observe the completed context.
+Ordinary frozen scoring still omits unused trailing work. This does not change
+categorical predictions. Old schemas require their original executables;
+there is no conversion or legacy selection/timing switch. Native `evolve` and
+standalone `emerge` retain their existing physics.
 
-**Search contract.** K is configurable, default 64, separate from
-16,384 mutation proposals and an upper bound of 2,048 rows per staging batch. Cached rebalancing first
-considers copies of the frozen residents. Mutation parents are then frozen from
-the resulting population; parent and victim slots are independently uniform.
-Innovation newborns cannot parent later innovations in the same generation.
-Neither phase uses a standalone fitness multiplier.
+**Lifecycle contract.** Defaults are 64 founders, 1,024 maximum organisms,
+32 predictor nodes, 8 lifecycle nodes, 8-KiB contexts, fixed supply 64, and
+founder endowments of eight own awake-round costs. Supply does not scale
+automatically with initial population. The maximum population is a safety ceiling,
+not a replacement quota; no incumbent is evicted to admit a child.
 
-One shared proposal life screens candidates in bounded batches. Each victim
-retains four distinct observed contribution traces, with randomized latent
-representatives. On-device fingerprints only filter comparisons: exact equality
-or a conservative all-input reachable-computation proof confirms grouping.
-Only the latter permits reusing predictions on a different life. Four fresh,
-mutually disjoint training lives confirm retained candidates, with independent
-state resets. Each phase uses randomized victim order and recomputes gains
-against the updated mixture. Strictly positive aggregate confirmation gain alone
-decides positive births; proposal gain is a screening score, not another veto.
-Stale gains are never independently committed in parallel.
+At each round start, pay upkeep before seeing the sampled training context.
+Requested-awake organisms that cannot afford inference fall back to paid
+dormancy. Inability to pay dormant upkeep causes starvation before inference.
+Dormant organisms neither join the mixture nor earn income. There is no free
+rescue, automatic reseeding, elite exemption or fixed lifespan.
 
-The shortlist is an efficiency approximation, not an exhaustive search over all
-candidate/replacement combinations. Confirmation reduces proposal-window
-selection bias but is itself selection data. Development selects a saved
-whole-population champion, never reproductive decisions. Every final-test claim
-requires a separately supplied source and explicit opt-in. Positive replacement
-gains are not thresholded at 0.002 bpb; any experiment-level stopping threshold
-has a different role.
+After income, CUDA ticks a mutable recurrent lifecycle graph once per surviving
+organism. It observes predictor terminal state and normalized reserves, age,
+time since last reproduction, income, cost, crowding, offspring count and paid
+activity. Resources use `x/(x+own_awake_cost)`; age/time/count use `x/(1+x)`.
+Predictor observations are neutral when dormant. No per-bit loss, gradient or
+correctness signal enters either graph.
 
-**Physics and costs.** Probability pooling, including the optional authority
-rule, is supplied composition—not an organism-discovered collaboration protocol.
-Each graph retains independent life-local writable state; no task-solving
-algorithm, pretrained values, external router or inner optimizer is supplied.
-Initial K64×32 nodes means 2,048 graph updates per revealed input bit, **plus**
-256 logits/softmax per forecast byte per member. `--work-per-bit` bounds only
-recurrent node updates; categorical output cost is counted separately.
-Raw collective bpb does not include population transmission cost; inherited
-bytes and total inference resources must be reported separately. Comparison
-with a single predictor must match total cost. Conditional complementarity
-can be calibration or fixed prediction, not necessarily distinct learned algorithms.
+Nine inherited source/weight/offset heads decode activity, birth rate,
+offspring investment, mutation dose, structural probability, programmed death,
+maturity, cooldown and birth-phase offset. Probability heads use sigmoid;
+birth rate and mutation dose use `64*sigmoid`; maturity/cooldown use softplus.
+The maximum lifecycle size is 32 nodes. These bounds and the nine-output
+interface are supplied physics, not claims of prior-free evolution.
+Initial raw offsets have +/-0.25 jitter around activity .95, birth rate .25,
+investment .5, mutation dose 2, structural probability .02, death probability
+.001, maturity/cooldown 1 and phase .5, with random sources/weights. Conditional
+decisions are computed by inherited recurrent state, not fixed host thresholds.
 
-Each full categorical trace and byte authority uses 1,028 bytes per
-member/corpus byte: K64 on 8 KiB costs 514 MiB; an uncapped 2,048-row proposal
-batch would consume 16.0625 GiB before other allocations. A persisted
-`--gpu-memory-bytes` budget (default 16 GiB) sizes proposal/evaluation batches,
-reserving cache/staging space. Confirmation handles one victim's shortlist at
-a time. Mixture numerators retain only actual-byte probabilities, but exact
-identity and fingerprints retain all 256 categories, including unobserved ones.
-Counters distinguish actual in-life forecasts, categorical logits, graph
-updates, trace-storage bytes and logical row-byte work.
+Birth times follow exponential interarrivals after the phase offset, with at
+most 64 attempts per parent per round. Eligibility uses actual maturity and
+cooldown at the event time. Programmed-death probability produces a sampled
+within-round death time. Events are chronologically ordered; death wins exact
+ties. Dead parents cannot reproduce later. Newborns first act next round.
+The final activity draw selects next round's requested awake mask.
+
+An organism offers `investment*current_balance`. A preflight requires the
+maximum assembly bound plus theoretical minimum one-life work before constructing
+a child. Actual assembly is charged even when the constructed child cannot
+receive its own awake-cost minimum. The remaining offered budget transfers
+from parent to child, never from an external subsidy. Admission has **no
+predictive-quality test**. Body and lifecycle loci/structure mutate together;
+parents' genomes remain unchanged. Offspring reset genome-derived controller
+state and receive fresh age/reproduction history, not parental phenotype.
+
+Balances, ages, offspring counts, last reproduction, awake state and controller
+memory persist between training contexts; predictive states do not. Source IDs
+are stable within separate body/controller namespaces; previously deleted
+sources are neutral, never-allocated IDs are invalid. Genetic soft parameters
+and ecological sensors are bounded in [0,1]. Recurrent state is finite f32
+without clipping: unfused interpolation can exceed 1 by rounding, so such a
+valid machine result must survive its next tick and checkpoint unchanged.
+
+**Evaluation and recovery.** Each staged round is
+`prepare -> terminal predictions -> income -> CUDA controls -> events -> full
+development if due -> commit`. An incomplete round is discarded.
+Extinction terminates without reseeding and retains the pre-extinction champion;
+its terminal empty-guild 8-bpb score is reported but cannot replace that champion.
+Development initially and every five rounds scores the entire recorded file,
+with independent predictive lives and byte-weighted short tails/chunks.
+It freezes the saved awake mask and never advances controllers or finances.
+An empty guild is the uniform 8-bpb compressor. Patience defaults to disabled;
+when enabled it counts development evaluations without champion improvement.
+An untouched final-test source requires explicit opt-in and distinct identities.
+
+Schema-5 initial/latest/champion snapshots record the complete ecology and
+configuration/data/source/dependency/PTX digests. The recovery file embeds the
+authoritative champion and journal offsets; fsynced JSON rename is the commit
+point. Resume truncates incomplete metrics/events and rebuilds derived exports.
+Lossless JSON float decoding preserves f64 balances and times exactly.
+Round/organism/action RNG namespaces are independent of diagnostics and staging.
+`--additional-rounds N` continues N rounds beyond the committed round; terminal
+no-op resume only repairs exports. Older frozen runs are not modified.
+
+**Physics and costs.** Set `R=8192*(256+8*32)=4,194,304`. For `W` context bytes,
+`N` predictor nodes, `H` lifecycle nodes and `M` logical complete-organism bytes:
+
+`awake_cost = (W*(256+8*N)+M+H)/R`, `dormant_cost=(M+H)/R`.
+
+Assembly costs `(max(parent_M,child_M)+8*mutation_events)/R`. The preflight
+assembly bound is `(memory_bytes+8*64)/R`; minimum possible predictive work
+is `W*(256+8)/R`. Income, maintenance, assembly, discarded death balances and
+transferred endowments have per-round and cumulative conservation checks.
+Backend caching does not discount these semantic prices.
+
+Pooling and authority are supplied composition, not an organism-invented
+collaboration protocol. K64x32 initially costs 2,048 recurrent updates per
+revealed bit, plus 256 logits/softmax per forecast byte/member. `--work-per-bit`
+caps predictor nodes; `--memory-bytes` includes lifecycle machinery, with the
+maximum controller reserved when deriving the body cap. Raw bpb excludes
+population transmission. Complementarity can be calibration rather than
+learning; longer survival is not evidence that exploration became productive.
+
+Categorical traces cost 1,028 bytes/member/corpus byte: K64 on 8 KiB is 514 MiB.
+The 16-GiB default working-set budget bounds the maximum awake guild and aligned
+development chunks, with staging reserve; the CUDA context is separate.
+No full prediction matrix is downloaded by the training runtime.
+Metrics/events expose resources, ages/runway, activity, nine controls,
+birth/death/funding details and attribution/conservation residuals.
+`examples/collective_bench.rs` measures authenticated schema-5 terminal/credit,
+controller and full-development workloads, without training or mutation.
+
+**Schema-5 implementation verification.** Queued job 6166 (`max-parallel-runs=1`,
+six-minute hard timeout) passed all 336 release tests, with none failed or
+ignored. This includes exact ecological resume/event histories, funded
+descendants, preserved parental genomes, source/provenance rejection,
+read-only byte-weighted evaluation, nested run paths, extinction/champion
+retention, and CPU/CUDA terminal/controller/credit fixtures. Seven lifecycle
+CUDA fixtures passed race-checking with zero hazards/errors/warnings.
+CUDA-disabled all-targets compilation passed separately.
+
+One production-shape correctness transaction used 64 organisms, 32-node
+predictors, 8-node controllers and 8-KiB contexts. Frozen latest-state replay
+matched exactly over all 4,008,800 development bytes. The benchmark's three
+synchronized repeats after one warmup, on the initial snapshot, measured
+87.35 ms for terminal prediction/mixture/loss/credit, 1.60 ms for all 64
+controllers, and 5.505 s for full development. These exclude host event
+processing/checkpoint work and are not a cross-version speedup claim.
+Saved-run acquisition diagnostics and their independent analytic fixtures
+also passed. The initial random population remained near 8 bpb: no learning,
+better compression, or valley-crossing result is claimed.
+
+Independent review corrections included lossless f64 checkpoint decoding,
+finite (not unit-clipped) dynamic-state validation, nested directory creation,
+and preserving pre-extinction champions. The implementation and benchmark
+executables are frozen alongside the local evidence:
+`runs/resource_ecology_verification_20260911T034747Z/summary.json`,
+`benchmark.json`, `acquisition.json`, and `frozen-executables.json`.
+
+### Historical measurements under retired collective selection
 
 **Categorical runtime optimization.** The first full-size schema-4 run
 (`runs/collective_categorical_20260910T225510Z`) reached development bpb
@@ -214,7 +314,7 @@ for 289 candidate rows including replacement-gain scoring, and 2.27× for
 candidate throughput was unchanged. Full-vector/authority fingerprints and
 f64 loss/gain bits matched the baseline. This is measured stage throughput,
 not a whole-run speedup or an acquisition claim. Reproduce with
-`examples/collective_bench.rs`; evidence is
+the frozen schema-4 benchmark source/executables; evidence is
 [`runs/categorical_performance_20260911T000745Z/softmax-cache.json`](runs/categorical_performance_20260911T000745Z/softmax-cache.json)
 against `initial-baseline.json` in the same directory.
 

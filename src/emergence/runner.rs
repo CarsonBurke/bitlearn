@@ -455,10 +455,10 @@ impl Population {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct SourceIdentity {
-    pub(super) path: PathBuf,
-    pub(super) bytes: usize,
-    pub(super) sha256: String,
+pub struct SourceIdentity {
+    pub path: PathBuf,
+    pub bytes: usize,
+    pub sha256: String,
 }
 pub(super) fn identity(path: &Path, bytes: &[u8]) -> Result<SourceIdentity> {
     Ok(SourceIdentity {

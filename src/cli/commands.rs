@@ -17,8 +17,8 @@ pub(super) fn run(command: Command) -> Result<()> {
         Command::Collective(args) => bitlearn::emergence::collective::run(args)?,
         Command::CollectiveResume {
             run_dir,
-            additional_generations,
-        } => bitlearn::emergence::collective::resume(&run_dir, additional_generations)?,
+            additional_rounds,
+        } => bitlearn::emergence::collective::resume(&run_dir, additional_rounds)?,
         Command::CollectiveEval {
             checkpoint,
             data,
