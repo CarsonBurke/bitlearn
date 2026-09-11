@@ -90,7 +90,7 @@ mechanism instead needs population-dependent predictive contribution.
 
 `collective` (`collective.rs`, `collective_ecology.rs`, `collective_life.rs`,
 `collective_cuda.rs`) makes an overlapping, quota-limited population the
-compressor. Each predictor has four 256-way categorical byte heads and an
+compressor. Each predictor has one shared 256-way categorical byte readout and an
 authority readout from its own recurrent graph:
 
 `P_t(y) = sum_i a_i,t p_i,t(y) / sum_i a_i,t`.
@@ -126,45 +126,46 @@ Predictive parameters and guild membership remain frozen inside each life.
 Probabilities, not logits or losses, are pooled. Loss is
 `sum_bytes -log2(P(actual byte))/scored_bytes`, without another factor of eight.
 
-**Prediction contract (schema 7; categorical semantics retained).** Each horizon has 256 inherited logits,
+**Prediction contract (schema 8).** One shared readout has 256 inherited logits,
 `bias + weight * (2 * source_state - 1)`, with real-valued weight/bias and a stable
-graph-node source ID. Deleted sources read 0.5. All 1,024 logits start from
+graph-node source ID. Deleted sources read 0.5. All 256 logits start from
 corpus-blind near-uniform random parameters and remain mutation targets.
 Stable f64 softmax is mixed with total `DEFAULT_EPS=1e-6` uniform mass before
 f32 storage. This preserves support without independently clipping categories.
 
-Commit four complete byte distributions and their authorities from the initial
-graph state **before any input**. Once a complete d-byte UTF-8 code point is
-revealed, consume d committed distributions, process all d bytes MSB-first with
-one synchronous recurrent tick per input bit, preserve the remaining 4−d
-distributions/authorities exactly, and append heads `4−d..3` from the updated
-state. The old scalar readout with a fixed 32-bit input delay is retired.
-Every appended head may use the entire newly completed code point.
+The initial next-byte prediction reads inherited state, before any input.
+Within a d-byte UTF-8 character, each subsequent byte prediction follows one
+synchronous **neutral-input tick** and uses the same shared readout/authority.
+Only after all d predictions exist are the complete character's bytes revealed,
+MSB-first, with eight synchronous ticks per byte. The next character's first
+prediction immediately uses that updated state. There are no carried forecasts,
+separate horizon heads, invented observed bytes, or inter-character resets.
 
-Targets never drive graph dynamics or UTF-8 segmentation. The kernel scans
-source inputs only after that unit's forecasts are committed; valid code points
-are 1–4 bytes. Invalid/truncated bytes, including arbitrary window fragments,
-are single-byte units. Neutral-prefix controls mask input values, retaining
-source segmentation. A code point straddling the prefix boundary can expose
-query evidence 1–4 bytes into the query; late acquisition comparisons exclude
-the first 64 query bytes, well beyond all carried prefix forecasts.
+Targets never drive graph dynamics or segmentation. The harness scans source
+inputs to schedule feedback, but neither character values nor a length signal
+enter the organism before completion. Malformed bytes are singleton units.
+Valid truncated final prefixes stay pending: neutral continuation predictions
+occur, but none of their true bits reach predictive or terminal controller state.
+Neutral-prefix controls mask feedback values while retaining source segmentation.
+Query evidence becomes available after its containing character completes;
+acquisition comparisons separate the first 64 query bytes from later effects.
 
 The organism receives actual completed input, not its loss, correctness flag,
 gradient, or an automatic learning update. Within-life acquisition must be
 implemented by its own recurrent dynamics. Byte framing, categorical output
 normalization and the readout equation are explicitly supplied interface priors:
 the experiment no longer requires inventing a byte clock just to name a byte prior.
-Four categorical marginals are not a joint distribution over a character or
-four-byte block, nor a guarantee of valid UTF-8 generation. Grapheme clusters
-can span multiple code points.
+Unobserved-prefix byte marginals do not guarantee valid UTF-8 generation or
+provide an observed-prefix-conditioned joint character distribution. Grapheme
+clusters can span multiple code points.
 
-All forecast bytes pay NLL, including the initial four. Training terminal capture
-consumes **all** revealed input bits, including trailing feedback that cannot
-alter a forecast, so the controller can observe the completed context.
-Ordinary frozen scoring still omits unused trailing work. This does not change
-categorical predictions. Old schemas require their original executables;
-there is no conversion or legacy selection/timing switch. Native `evolve` and
-standalone `emerge` retain their existing physics.
+Every forecast byte pays NLL, including the initial prediction. Training terminal
+capture consumes all **complete-unit** feedback, even after the last prediction;
+pending prefixes remain withheld. Ordinary frozen scoring may omit unused final
+feedback without changing probabilities. Collective schema 8 rejects older
+snapshots with frozen-executable guidance, without conversion or timing switches.
+Native `evolve` is unchanged. Standalone `emerge` inference retains its schedule,
+but shared graph mutation changes require its checkpoint schema 2→3 cutover.
 
 **Lifecycle contract.** Defaults are 64 founders, a quota of 1,024 organisms,
 32 predictor nodes, eight lifecycle nodes and 8-KiB contexts. Every living
@@ -222,6 +223,23 @@ sources are neutral and never-allocated IDs invalid. Genetic soft parameters
 and ecological sensors lie in [0,1]. Recurrent state is finite f32 without
 clipping; valid rounding excursions above 1 survive ticks/checkpoints.
 
+**Emergent growth and sensory access.** Duplication copies exact parameters,
+initial state and inputs, then alternates matching consumers between original
+and copy. Ownership-aware predictor duplication includes recurrent edges,
+categorical/authority reads and lifecycle predictor taps; lifecycle duplication
+includes recurrent edges and control heads. Equal-valued copies preserve all
+predictions/actions before subsequent specialization. With too few consumers,
+one copy can remain unused. Monotone IDs never revive dangling references.
+Deletion remains neutral-on-dangling, not an exact inverse of connected growth.
+
+Source mutation selects kind before address: uniform internal/input/constant
+for predictors; uniform internal/predictor/sensor/constant for controllers;
+uniform addresses within the selected kind. Thus graph growth cannot dilute the
+probability of choosing an input kind. The inherited tagged source encodes kind
+and address; there is no extra meta-controller, compulsory sensory edge,
+input-sensitivity bonus, or supplied learning circuit. These fixed mutation
+priors are explicit, not a claim of prior-free evolution.
+
 **Training-only evolution and recovery.** Each staged round is
 `prepare -> terminal predictions -> predictive advantages/ranks -> CUDA controls
 -> events -> commit`. Incomplete rounds are discarded. Competitors encounter
@@ -238,7 +256,7 @@ Canonical path and content hash must both differ from recorded training.
 The source identity and snapshot digest accompany the result; no score feeds
 back into evolution. An empty guild is the uniform 8-bpb compressor.
 
-Schema-7 initial/latest snapshots record the complete ecology and
+Schema-8 initial/latest snapshots record the complete ecology and
 configuration/training/source/dependency/PTX digests. The recovery file stores
 the current population and journal offsets, not a selected champion; fsynced
 JSON rename is the commit point. Resume truncates incomplete metrics/events
@@ -256,12 +274,17 @@ deaths and live stable IDs. `--resource-supply` and `--initial-reserve` are
 removed, not reinterpreted.
 
 Pooling and authority are supplied composition, not an organism-invented
-collaboration protocol. K64x32 initially costs 2,048 recurrent updates per
-revealed bit, plus 256 logits/softmax per forecast byte/member. `--work-per-bit`
-caps predictor nodes; `--memory-bytes` includes lifecycle machinery, with the
-maximum controller reserved when deriving the body cap. Raw bpb excludes
-population transmission. Complementarity can be calibration rather than
-learning; longer survival is not evidence that exploration became productive.
+collaboration protocol. K64x32 costs 2,048 recurrent updates per revealed bit,
+plus neutral continuation ticks and 256 logits/softmax per forecast byte/member.
+`--work-per-bit` reserves a conservative nine-ticks-per-byte envelope, giving
+`floor(8*work_per_bit/9)` body nodes (**113** at the default 128); memory may
+reduce that further. Actual counters charge `8*revealed_bytes + continuation_ticks`
+per node. A pending prefix incurs prediction ticks, not unrevealed feedback.
+Predictor semantic memory is `4136 + 58*n_nodes` bytes: graph and double-buffered
+state plus 4,112 bytes of shared readout genes; there is no persistent FIFO.
+`--memory-bytes` reserves the maximum controller. Raw bpb excludes transmission.
+Complementarity can be calibration rather than learning; longer survival is not
+evidence that exploration became productive.
 
 Categorical traces cost 1,028 bytes/member/corpus byte: K64 on 8 KiB is 514 MiB.
 The 16-GiB default working-set budget bounds the population quota and aligned
@@ -271,12 +294,25 @@ modes, and the three mixture planes cost 24 bytes/corpus byte.
 No full prediction matrix is downloaded by the training runtime.
 Metrics/events expose evaluated population, all seven controls, advantages,
 birth/death counts, parent/victim predictive ranks and the population ledger.
-`examples/collective_bench.rs` measures authenticated schema-7 terminal/advantage,
+`examples/collective_bench.rs` measures authenticated schema-8 terminal/advantage,
 controller and explicitly supplied full-development workloads, without training
 or mutation. Offline acquisition diagnostics likewise take an explicit
 development source and use the latest population.
 
-**Schema-7 verification.** Queued release job 6274 (`max-parallel-runs=1`,
+**Schema-8 verification.** Queued release job 6287 passed **352 tests**, zero
+failed or ignored, including real CUDA, train-only CLI/resume, charged neutral
+ticks, independent character-delay/target-separation oracles, pending-prefix
+withholding, and connected duplication with later specialization. CUDA-disabled
+all-targets compilation and both offline diagnostic builds passed.
+Compute Sanitizer jobs 6288/6289 passed **12 terminal/lifecycle** and **9 predictor**
+fixtures with **zero hazards, errors or warnings**. Independent acquisition
+job 6290 passed its analytic shared-readout, masked-feedback, pending-terminal,
+authority, life-reset and prefix-state checks. All jobs used `max-parallel-runs=1`;
+hard limits were 12, 8, 8 and 5 minutes respectively. Two fresh independent
+read-only reviews found no concrete issues. These are implementation and causal
+invariant checks, not evidence of an evolved learning gain under the new substrate.
+
+**Historical schema-7 verification.** Queued release job 6274 (`max-parallel-runs=1`,
 ten-minute hard limit) passed all **343 tests**, none failed or ignored.
 The seven real-CUDA CLI scenarios cover train-only startup, deterministic
 resume despite missing/changed unrelated development files, journal recovery,

@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::collective_ecology::{Ecology, EcologyConfig};
+use super::collective_genome::BYTE_VALUES;
 use super::collective_life::{EcologicalGenome, MAX_LIFE_NODES};
 use super::runner::SourceIdentity;
 
-pub const SCHEMA: u32 = 7;
+pub const SCHEMA: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,7 +43,7 @@ pub struct RunArgs {
     pub life_initial_nodes: usize,
     #[arg(long, value_enum, default_value_t = AuthorityMode::Uniform)]
     pub authority: AuthorityMode,
-    /// Maximum recurrent predictor node updates per observed input bit.
+    /// Recurrent node-update budget per stream bit, including neutral prediction ticks.
     #[arg(long, default_value_t = 128)]
     pub work_per_bit: usize,
     /// Logical per-organism storage ceiling, including lifecycle machinery.
@@ -64,10 +65,10 @@ pub struct RunArgs {
 
 impl RunArgs {
     pub fn max_body_nodes(&self) -> usize {
-        self.work_per_bit
-            .min(EcologicalGenome::max_body_nodes_for_memory(
-                self.memory_bytes,
-            ))
+        // Eight feedback ticks plus at most one neutral prediction tick per byte.
+        (self.work_per_bit.saturating_mul(8) / 9).min(EcologicalGenome::max_body_nodes_for_memory(
+            self.memory_bytes,
+        ))
     }
 
     pub fn evolved_authority(&self) -> bool {
@@ -87,7 +88,10 @@ impl RunArgs {
     // grow on demand; this planner does not allocate the configured maximum.
     fn staging_bytes(&self) -> u128 {
         self.max_population as u128
-            * (12 * 1024 + 40 * self.max_body_nodes() as u128 + 40 * MAX_LIFE_NODES as u128 + 512)
+            * (12 * BYTE_VALUES as u128
+                + 40 * self.max_body_nodes() as u128
+                + 40 * MAX_LIFE_NODES as u128
+                + 512)
     }
 
     fn byte_working_set(&self, population: usize) -> u128 {
@@ -204,9 +208,8 @@ pub fn provenance() -> Provenance {
     Provenance {
         package_version: env!("CARGO_PKG_VERSION").into(),
         source_sha256: format!("{:x}", hash.finalize()),
-        backend:
-            "cuda categorical-4; sampled training competition; quota ecology; recurrent lifecycle"
-                .into(),
+        backend: "cuda shared next-byte; character-delayed feedback; training-only quota ecology"
+            .into(),
         epsilon_bits: crate::config::DEFAULT_EPS.to_bits(),
     }
 }
@@ -330,6 +333,7 @@ mod runtime {
 
     use super::super::collective_cuda::Engine;
     use super::super::collective_ecology::RoundOutcome;
+    use super::super::collective_genome::feedback_unit;
     use super::super::collective_life::{LifeOutput, CONTROL_COUNT};
     use super::super::runner::{atomic_json, identity, load_source, lock_run};
     use super::*;
@@ -380,13 +384,24 @@ mod runtime {
         fn add_round(
             &mut self,
             outcome: &RoundOutcome,
-            bytes: usize,
+            window: &[u8],
             nodes: u64,
             controllers: usize,
         ) {
+            let bytes = window.len();
+            let mut remaining = window;
+            let mut ticks = 0u64;
+            while !remaining.is_empty() {
+                let (width, complete) = feedback_unit(remaining);
+                ticks += (width - 1) as u64;
+                if complete {
+                    ticks += 8 * width as u64;
+                }
+                remaining = &remaining[width..];
+            }
             self.training_lives += outcome.active as u64;
             self.training_bytes += outcome.active as u64 * bytes as u64;
-            self.predictor_node_updates += nodes * bytes as u64 * 8;
+            self.predictor_node_updates += nodes * ticks;
             self.forecast_distributions += outcome.active as u64 * bytes as u64;
             self.lifecycle_ticks += controllers as u64;
             self.births += outcome.births as u64;
@@ -637,7 +652,7 @@ mod runtime {
             return Ok(None);
         }
         let mut counters = state.counters.clone();
-        counters.add_round(&outcome, window.len(), nodes, outputs.len());
+        counters.add_round(&outcome, window, nodes, outputs.len());
         counters.validate(&next.ecology)?;
         let mut rank_sums = [0.0; 3];
         let mut event_counts = [0usize; 3];

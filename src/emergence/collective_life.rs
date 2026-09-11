@@ -226,9 +226,14 @@ impl EcologicalGenome {
                     .mutate_field(rng, &self.predictor, field - body_fields);
             }
         }
-        self.predictor
-            .graph
-            .mutate_structure(rng, max_body_nodes, length_p);
+        if rng.gen_bool(length_p) {
+            let index = rng.gen_range(0..self.predictor.node_count());
+            if rng.gen_bool(0.5) {
+                self.duplicate_predictor_node(index, max_body_nodes);
+            } else {
+                self.predictor.graph.delete_node(index);
+            }
+        }
         if rng.gen_bool(length_p) {
             let index = rng.gen_range(0..self.life.nodes.len());
             if rng.gen_bool(0.5) {
@@ -240,6 +245,22 @@ impl EcologicalGenome {
         report.body_nodes_after = self.predictor.node_count();
         report.life_nodes_after = self.life.nodes.len();
         report
+    }
+
+    /// Split all predictor consumers, including controller inputs and heads.
+    pub fn duplicate_predictor_node(&mut self, index: usize, max_nodes: usize) -> bool {
+        let consumers = self
+            .life
+            .nodes
+            .iter_mut()
+            .flat_map(|node| &mut node.sources)
+            .chain(self.life.heads.iter_mut().map(|head| &mut head.source))
+            .filter_map(|source| match source {
+                LifeSource::Predictor(id) => Some(id),
+                _ => None,
+            });
+        self.predictor
+            .duplicate_node_with_consumers(index, max_nodes, consumers)
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -389,8 +410,8 @@ impl LifeGenome {
         Ok(())
     }
 
-    /// Duplicate without redirecting incoming edges, self-edges or heads. The
-    /// fresh identity cannot revive a dangling source from an earlier deletion.
+    /// Clone equal-valued dynamics and split recurrent and head consumers.
+    /// Monotone identities cannot revive a dangling source after deletion.
     pub fn duplicate_node(&mut self, index: usize) -> bool {
         if index >= self.nodes.len()
             || self.nodes.len() >= MAX_LIFE_NODES
@@ -399,9 +420,20 @@ impl LifeGenome {
             return false;
         }
         let mut copy = self.nodes[index].clone();
+        let mut split = super::graph::ConsumerSplit::new(copy.id, self.next_id);
         copy.id = self.next_id;
         self.next_id += 1;
         self.nodes.insert(index + 1, copy);
+        for source in self
+            .nodes
+            .iter_mut()
+            .flat_map(|node| &mut node.sources)
+            .chain(self.heads.iter_mut().map(|head| &mut head.source))
+        {
+            if let LifeSource::Node(id) = source {
+                split.redirect(id);
+            }
+        }
         true
     }
 
@@ -498,16 +530,17 @@ impl LifeGenome {
     }
 
     fn random_source(&self, rng: &mut impl Rng, predictor: &Member) -> LifeSource {
-        let life_end = self.nodes.len();
-        let body_end = life_end + predictor.node_count();
-        let sensor_end = body_end + SENSOR_COUNT;
-        match rng.gen_range(0..sensor_end + 3) {
-            i if i < life_end => LifeSource::Node(self.nodes[i].id),
-            i if i < body_end => LifeSource::Predictor(predictor.graph.nodes[i - life_end].id),
-            i if i < sensor_end => LifeSource::Sensor(SENSORS[i - body_end]),
-            i if i == sensor_end => LifeSource::Zero,
-            i if i == sensor_end + 1 => LifeSource::Half,
-            _ => LifeSource::One,
+        match rng.gen_range(0..4) {
+            0 => LifeSource::Node(self.nodes[rng.gen_range(0..self.nodes.len())].id),
+            1 => LifeSource::Predictor(
+                predictor.graph.nodes[rng.gen_range(0..predictor.node_count())].id,
+            ),
+            2 => LifeSource::Sensor(SENSORS[rng.gen_range(0..SENSOR_COUNT)]),
+            _ => match rng.gen_range(0..3) {
+                0 => LifeSource::Zero,
+                1 => LifeSource::Half,
+                _ => LifeSource::One,
+            },
         }
     }
 
@@ -679,7 +712,7 @@ mod tests {
         assert_eq!(deleted.actions.birth_weight, 1.0);
         assert_eq!(deleted.actions.mutation_events, 32.0);
         assert!(genome.life.duplicate_node(0));
-        assert!(genome.predictor.graph.duplicate_node(0, 2));
+        assert!(genome.duplicate_predictor_node(0, 2));
         assert_eq!(genome.life.nodes[1].id, 2);
         assert_eq!(genome.predictor.graph.nodes[1].id, 2);
         let duplicated = genome
@@ -766,23 +799,174 @@ mod tests {
     }
 
     #[test]
-    fn duplication_preserves_self_edges_and_inherited_state_without_redirecting_heads() {
-        let mut genome = genome();
-        genome.life.nodes[0].sources = [LifeSource::Node(0), LifeSource::Node(0)];
-        genome.life.nodes[0].initial = 0.125;
-        constant_heads(&mut genome.life, LifeSource::Node(0));
-        let memory = genome.memory_bytes();
-        let mut expected = genome.life.nodes[0].clone();
-        expected.id = genome.life.next_id;
-        assert!(genome.life.duplicate_node(0));
-        assert_eq!(genome.life.nodes[1], expected);
-        assert_eq!(genome.life.heads[0].source, LifeSource::Node(0));
-        assert_eq!(genome.life.initial_state()[1], 0.125);
-        assert_eq!(genome.memory_bytes(), memory + LIFE_NODE_BYTES);
-        assert!(genome.life.delete_node(1));
-        assert_eq!(genome.memory_bytes(), memory);
-        genome.life.next_id = u64::MAX;
-        assert!(!genome.life.duplicate_node(0));
+    fn duplication_preserves_recurrent_actions_and_connects_the_copy() {
+        let mut original = genome();
+        original.life.nodes[0].sources = [LifeSource::Node(0), LifeSource::Node(1)];
+        original.life.nodes[0].initial = 0.125;
+        original.life.nodes[1].sources = [LifeSource::Node(0); 2];
+        constant_heads(&mut original.life, LifeSource::Node(0));
+        let mut child = original.clone();
+        assert!(child.life.duplicate_node(0));
+        assert_eq!(
+            child.memory_bytes(),
+            original.memory_bytes() + LIFE_NODE_BYTES
+        );
+        let mut old_state = original.life.initial_state();
+        let mut new_state = child.life.initial_state();
+        for tick in 0..16 {
+            let sensors = [tick as f32 / 16.0; SENSOR_COUNT];
+            let old = original
+                .life
+                .reference_tick(&old_state, &sensors, &original.predictor, None)
+                .unwrap();
+            let new = child
+                .life
+                .reference_tick(&new_state, &sensors, &child.predictor, None)
+                .unwrap();
+            assert_eq!(old.actions.values(), new.actions.values());
+            assert_eq!(old.state[0], new.state[0]);
+            assert_eq!(old.state[0], new.state[1]);
+            assert_eq!(old.state[1], new.state[2]);
+            old_state = old.state;
+            new_state = new.state;
+        }
+        child.life.nodes[1].q = [1.0; 4];
+        child.life.nodes[1].lambda = 1.0;
+        let old = original
+            .life
+            .reference_tick(&old_state, &[0.0; SENSOR_COUNT], &original.predictor, None)
+            .unwrap();
+        let new = child
+            .life
+            .reference_tick(&new_state, &[0.0; SENSOR_COUNT], &child.predictor, None)
+            .unwrap();
+        assert_ne!(old.actions.values(), new.actions.values());
+        child.life.next_id = u64::MAX;
+        assert!(!child.life.duplicate_node(0));
+    }
+
+    #[test]
+    fn predictor_duplication_distributes_controller_taps_and_heads() {
+        let mut original = genome();
+        for node in &mut original.predictor.graph.nodes {
+            node.sources = [Source::PreviousInput, Source::Half];
+            node.q = [0.0, 0.0, 1.0, 1.0];
+            node.lambda = 1.0;
+        }
+        for node in &mut original.life.nodes {
+            node.sources = [LifeSource::Predictor(0); 2];
+            node.q = [0.0, 0.0, 1.0, 1.0];
+            node.lambda = 1.0;
+        }
+        constant_heads(&mut original.life, LifeSource::Predictor(0));
+        original.life.heads[0].source = LifeSource::Node(0);
+        let mut child = original.clone();
+        assert!(child.duplicate_predictor_node(0, 3));
+        let copy_id = child.predictor.graph.nodes[1].id;
+        assert!(child
+            .life
+            .nodes
+            .iter()
+            .flat_map(|node| node.sources)
+            .any(|source| source == LifeSource::Predictor(copy_id)));
+        assert!(child
+            .life
+            .heads
+            .iter()
+            .any(|head| head.source == LifeSource::Predictor(copy_id)));
+        let input = "a€𐍈z".as_bytes();
+        let (old_trace, old_body) = original
+            .predictor
+            .reference_inputs_with_terminal(input, 0, true)
+            .unwrap();
+        let (new_trace, new_body) = child
+            .predictor
+            .reference_inputs_with_terminal(input, 0, true)
+            .unwrap();
+        assert_eq!(old_trace, new_trace);
+        let old = original
+            .life
+            .reference_tick(
+                &original.life.initial_state(),
+                &[0.5; SENSOR_COUNT],
+                &original.predictor,
+                Some(&old_body),
+            )
+            .unwrap();
+        let new = child
+            .life
+            .reference_tick(
+                &child.life.initial_state(),
+                &[0.5; SENSOR_COUNT],
+                &child.predictor,
+                Some(&new_body),
+            )
+            .unwrap();
+        assert_eq!(old.state, new.state);
+        assert_eq!(old.actions.values(), new.actions.values());
+        child.predictor.graph.nodes[1].q = [1.0; 4];
+        let (_, new_body) = child
+            .predictor
+            .reference_inputs_with_terminal(input, 0, true)
+            .unwrap();
+        let changed = child
+            .life
+            .reference_tick(
+                &child.life.initial_state(),
+                &[0.5; SENSOR_COUNT],
+                &child.predictor,
+                Some(&new_body),
+            )
+            .unwrap();
+        assert_ne!(old.actions.values(), changed.actions.values());
+        // Exercise the enclosing mutation route, not just its direct API.
+        let mut duplicated = false;
+        for seed in 0..32 {
+            let mut mutated = original.clone();
+            mutated.mutate(&mut StdRng::seed_from_u64(seed), 3, 0.0, 1.0);
+            if mutated.predictor.node_count() == 3 {
+                let id = original.predictor.graph.next_id;
+                // All lifecycle taps name node zero, so only a clone of that
+                // node can redirect them. Ignore attempts duplicating node one.
+                if mutated.predictor.graph.nodes[1].id == id {
+                    assert!(mutated
+                        .life
+                        .heads
+                        .iter()
+                        .any(|head| head.source == LifeSource::Predictor(id)));
+                    duplicated = true;
+                }
+            }
+        }
+        assert!(duplicated);
+    }
+
+    #[test]
+    fn lifecycle_source_kinds_are_independent_of_both_graph_sizes() {
+        fn kind(source: LifeSource) -> i32 {
+            match source {
+                LifeSource::Node(_) => 0,
+                LifeSource::Predictor(_) => 1,
+                LifeSource::Sensor(_) => 2,
+                _ => 3,
+            }
+        }
+        let small = genome();
+        let large = EcologicalGenome::random(
+            &mut StdRng::seed_from_u64(51),
+            &mut StdRng::seed_from_u64(52),
+            1024,
+            MAX_LIFE_NODES,
+        );
+        for seed in 0..128 {
+            let expected = StdRng::seed_from_u64(seed).gen_range(0..4);
+            for sample in [&small, &large] {
+                let source = sample
+                    .life
+                    .random_source(&mut StdRng::seed_from_u64(seed), &sample.predictor);
+                assert_eq!(kind(source), expected);
+            }
+        }
     }
 
     #[test]
@@ -991,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_reference_observes_final_feedback_without_changing_frozen_forecasts() {
+    fn terminal_reference_observes_final_feedback_without_changing_predictions() {
         let mut genome = genome();
         let node = &mut genome.predictor.graph.nodes[0];
         node.sources = [Source::PreviousInput, Source::Half];

@@ -343,7 +343,7 @@ fn incompatible_snapshots_and_changed_sources_fail_without_committing() {
     for field in ["schema", "provenance", "state"] {
         let mut modified = original.clone();
         match field {
-            "schema" => modified["schema"] = json!(6),
+            "schema" => modified["schema"] = json!(7),
             "provenance" => {
                 // Reauthenticate to isolate implementation mismatch from digest rejection.
                 let mut snapshot: Snapshot = serde_json::from_value(modified.clone()).unwrap();
@@ -444,21 +444,13 @@ fn held_out_evaluation_uses_byte_weighting_including_short_life_and_chunk_tail()
     for organism in &mut snapshot.ecology.organisms {
         for (index, logit) in organism.genome.predictor.logits.iter_mut().enumerate() {
             logit.weight = 0.0;
-            logit.bias = if index % 256 == b'A' as usize {
-                3.0
-            } else {
-                0.0
-            };
+            logit.bias = if index == b'A' as usize { 3.0 } else { 0.0 };
         }
     }
     // Every living predictor must participate, including this conflicting one.
     let conflicting = &mut snapshot.ecology.organisms[0];
     for (index, logit) in conflicting.genome.predictor.logits.iter_mut().enumerate() {
-        logit.bias = if index % 256 == b'Z' as usize {
-            10.0
-        } else {
-            0.0
-        };
+        logit.bias = if index == b'Z' as usize { 10.0 } else { 0.0 };
     }
     snapshot.refresh_hash().unwrap();
     f.save("weighted.json", &serde_json::to_value(&snapshot).unwrap());
@@ -506,6 +498,30 @@ fn held_out_evaluation_uses_byte_weighting_including_short_life_and_chunk_tail()
     let empty = decoded(f.eval("empty.json", "dev.txt"));
     close(empty["collective_bpb"].as_f64().unwrap(), 8.0);
     assert_eq!(fs::read(f.0.join("empty.json")).unwrap(), before);
+}
+
+#[test]
+#[ignore = "requires real CUDA; run through mlq with BITLEARN_REQUIRE_CUDA=1"]
+fn recurrent_work_charges_continuation_prediction_ticks() {
+    queued_cuda();
+    let f = Fixture::new();
+    // Seven complete characters, sixteen bytes: nine neutral continuation ticks.
+    fs::write(f.0.join("train.txt"), "Aé€𐍈Bé€").unwrap();
+    f.run("run", "1");
+    let state = f.json("run/latest.json");
+    let nodes = 4 * 3;
+    assert_eq!(
+        state["counters"]["predictor_node_updates"],
+        nodes * (16 * 8 + 9)
+    );
+    assert_eq!(state["counters"]["forecast_distributions"], 4 * 16);
+    assert!(
+        state["counters"]["predictor_node_updates"]
+            .as_u64()
+            .unwrap()
+            <= 4 * 16 * 8 * 4,
+        "neutral prediction work must remain within the configured per-bit budget"
+    );
 }
 
 #[test]

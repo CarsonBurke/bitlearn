@@ -40,7 +40,7 @@ pub enum Objective {
     Charged,
 }
 
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 
 #[derive(Args, Clone, Debug, Serialize, Deserialize)]
 pub struct RunArgs {
@@ -666,7 +666,7 @@ pub fn resume(run_dir: &Path) -> Result<()> {
     let mut state: Recovery = serde_json::from_reader(File::open(run_dir.join("latest.json"))?)?;
     ensure!(
         state.schema == SCHEMA,
-        "unsupported recovery schema; old thin sensor semantics cannot be replayed by this build"
+        "unsupported recovery schema; old runs require their frozen executable"
     );
     state.args.run_dir = run_dir.canonicalize()?;
     let (train, development, t, d) = load_inputs(&state.args)?;
@@ -1067,7 +1067,7 @@ pub fn evaluate_test(checkpoint: &Path, test_data: &Path, fresh_test: bool) -> R
     let champion: Champion = serde_json::from_slice(&checkpoint_bytes)?;
     ensure!(
         champion.schema == SCHEMA,
-        "unsupported champion schema; old thin sensor semantics cannot be replayed by this build"
+        "unsupported champion schema; old runs require their frozen executable"
     );
     champion.args.validate()?;
     champion.organism.validate(&champion.args)?;

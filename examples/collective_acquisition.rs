@@ -21,7 +21,7 @@ mod diagnostic {
         emergence::{
             collective::{read_snapshot, SCHEMA},
             collective_cuda::Engine,
-            collective_genome::{ByteLogit, Member, BYTE_VALUES, LOOKAHEAD_BYTES},
+            collective_genome::{ByteLogit, Member, BYTE_VALUES},
             graph::{Graph, Node, Source},
             runner::SourceIdentity,
         },
@@ -127,15 +127,11 @@ mod diagnostic {
                 next_id: 100,
             },
             authority,
-            logits: (0..LOOKAHEAD_BYTES * BYTE_VALUES)
+            logits: (0..BYTE_VALUES)
                 .map(|index| ByteLogit {
                     source: output,
-                    weight: if index % BYTE_VALUES == 0 { 1.0 } else { 0.0 },
-                    bias: if index % BYTE_VALUES == 0 {
-                        (index / BYTE_VALUES) as f32 * 0.25
-                    } else {
-                        0.0
-                    },
+                    weight: if index == 0 { 1.0 } else { 0.0 },
+                    bias: 0.0,
                 })
                 .collect(),
         }
@@ -149,11 +145,7 @@ mod diagnostic {
         );
         for (index, logit) in result.logits.iter_mut().enumerate() {
             logit.weight = 0.0;
-            logit.bias = if index % BYTE_VALUES == 0 {
-                log_odds
-            } else {
-                0.0
-            };
+            logit.bias = if index == 0 { log_odds } else { 0.0 };
         }
         result
     }
@@ -190,14 +182,70 @@ mod diagnostic {
         Ok(scores)
     }
 
+    // Independent standard-library Unicode oracle, not the production parser.
+    // An incomplete but valid suffix remains pending, even at terminal capture.
+    fn unit(bytes: &[u8]) -> (usize, bool) {
+        for width in 1..=bytes.len().min(4) {
+            if let Ok(text) = std::str::from_utf8(&bytes[..width]) {
+                if text.chars().count() == 1 {
+                    return (width, true);
+                }
+            }
+        }
+        if bytes.len() < 4
+            && std::str::from_utf8(bytes)
+                .is_err_and(|error| error.valid_up_to() == 0 && error.error_len().is_none())
+        {
+            (bytes.len(), false)
+        } else {
+            (1, true)
+        }
+    }
+
+    fn schedule(bytes: &[u8], window: usize) -> Value {
+        let mut units = 0usize;
+        let mut pending_bytes = 0usize;
+        let mut neutral_ticks = 0usize;
+        for life in bytes.chunks(window) {
+            let mut position = 0;
+            while position < life.len() {
+                let (width, complete) = unit(&life[position..]);
+                units += 1;
+                neutral_ticks += width - 1;
+                pending_bytes += if complete { 0 } else { width };
+                position += width;
+            }
+        }
+        let feedback_ticks = 8 * (bytes.len() - pending_bytes);
+        json!({
+            "prediction_bytes":bytes.len(), "units":units, "pending_bytes":pending_bytes,
+            "neutral_prediction_ticks":neutral_ticks,
+            "full_capture_feedback_ticks":feedback_ticks,
+            "full_capture_ticks":feedback_ticks+neutral_ticks,
+            "nonterminal_optimization":"may omit feedback for each life's final complete unit only",
+        })
+    }
+
+    fn first_query_feedback_at(bytes: &[u8]) -> Option<usize> {
+        let mut position = 0;
+        while position < bytes.len() {
+            let (width, complete) = unit(&bytes[position..]);
+            position += width;
+            if position > PREFIX {
+                return complete.then_some(position);
+            }
+        }
+        None
+    }
+
     // Only these isolated specifications use analytic members. All dynamics
     // execute in the public production Engine; CPU arithmetic is analytic
     // expected-value scoring, not an alternative graph evaluator.
     fn fixtures(engine: &mut Engine) -> Result<Value> {
         // Closed-form expectations for these deliberately simple members; no
         // generic graph evaluator or production CPU fallback is used.
-        let distribution = |state: f32, head: usize| {
-            let exp = (2.0 * state as f64 - 1.0 + head as f64 * 0.25).exp();
+        let distribution = |state: f32| {
+            let exp = (2.0 * state as f64 - 1.0).exp();
             let mut p = vec![1.0 / (255.0 + exp); BYTE_VALUES];
             p[0] *= exp;
             for value in &mut p {
@@ -213,72 +261,183 @@ mod diagnostic {
             Ok(())
         };
         let immediate = member(vec![input_node(42)], 42, 42);
-        // Explicit valid units of widths 1,2,3,4, then ASCII. Their final bits
-        // alternate; head-specific logits expose incorrect carryover/replenish.
+        // Explicit complete units of widths 1,2,3,4, then ASCII.
+        // Distinct initial states and a one-tick lag expose synchronous timing.
         let inputs = [
             0x01, 0xc2, 0xa2, 0xe2, 0x82, 0xad, 0xf0, 0x9f, 0x98, 0x80, 0x01,
         ];
         let targets = vec![0u8; inputs.len()];
-        let widths = [1usize, 2, 3, 4, 1];
-        for masked_prefix in [0, 3] {
-            let pred = engine.predict_inputs(
-                std::slice::from_ref(&immediate),
-                true,
+        let cases: &[(&[u8], &[(usize, bool)])] = &[
+            (
                 &inputs,
-                &targets,
-                inputs.len(),
-                masked_prefix,
-            )?;
-            let probabilities = engine.download_predictions(&pred)?;
-            let authorities = engine.download_authorities(&pred)?;
-            ensure!(
-                probabilities.len() == inputs.len() * BYTE_VALUES
-                    && authorities.len() == inputs.len(),
-                "full categorical trace dimensions"
-            );
-            let mut fifo: Vec<_> = (0..LOOKAHEAD_BYTES)
-                .map(|head| (distribution(0.5, head), 0.5f32))
-                .collect();
+                &[(1, true), (2, true), (3, true), (4, true), (1, true)],
+            ),
+            (
+                &[0xff, 0x80, 0xe2, 0x82, 0x00, 0xc2],
+                &[
+                    (1, true),
+                    (1, true),
+                    (1, true),
+                    (1, true),
+                    (1, true),
+                    (1, false),
+                ],
+            ),
+            (&[0xe2, 0x82], &[(2, false)]),
+            (&[0xe3, 0x83], &[(2, false)]),
+            (&[0x01, 0xf0, 0x9f, 0x98], &[(1, true), (3, false)]),
+            (
+                &[0xc0, 0x80, 0xed, 0xa0, 0x80, 0xf4, 0x90, 0x80, 0x80],
+                &[(1, true); 9],
+            ),
+            (&[0xf4, 0x8f, 0xbf, 0xbf], &[(4, true)]),
+        ];
+        // Fixture-specific recurrence only: x follows input with leak lambda,
+        // y copies the OLD x each tick. No production CPU evaluator or parser.
+        let oracle = |source: &[u8], units: &[(usize, bool)], mask: usize, lambda: f32| {
+            let mut state = [0.25f32, 0.75f32];
+            let tick = |state: &mut [f32; 2], input: f32| {
+                *state = [(1.0 - lambda) * state[0] + lambda * input, state[0]];
+            };
+            let mut expected = Vec::with_capacity(source.len());
             let mut position = 0;
-            for width in widths {
+            for &(width, complete) in units {
                 for byte in 0..width {
-                    let offset = position + byte;
-                    let actual = &probabilities[offset * BYTE_VALUES..(offset + 1) * BYTE_VALUES];
-                    ensure!(
-                        actual.iter().all(|p| p.is_finite() && *p >= 0.0),
-                        "valid categorical probabilities"
-                    );
-                    probability_close(
-                        actual.iter().map(|&p| p as f64).sum(),
-                        1.0,
-                        "normalized softmax",
-                    )?;
-                    for (&actual, &expected) in actual.iter().zip(&fifo[byte].0) {
-                        probability_close(
-                            actual as f64,
-                            expected,
-                            "completed-codepoint frozen categorical head",
-                        )?;
+                    if byte != 0 {
+                        tick(&mut state, 0.5);
                     }
-                    close(
-                        authorities[offset] as f64,
-                        fifo[byte].1 as f64,
-                        "frozen byte authority",
-                    )?;
+                    expected.push(state);
+                }
+                if complete {
+                    for byte in position..position + width {
+                        for bit in (0..8).rev() {
+                            let input = if byte < mask {
+                                0.5
+                            } else {
+                                f32::from((source[byte] >> bit) & 1)
+                            };
+                            tick(&mut state, input);
+                        }
+                    }
                 }
                 position += width;
-                let state = if position <= masked_prefix {
-                    0.5
-                } else {
-                    f32::from(inputs[position - 1] & 1)
-                };
-                fifo.drain(..width);
-                fifo.extend(
-                    (LOOKAHEAD_BYTES - width..LOOKAHEAD_BYTES)
-                        .map(|head| (distribution(state, head), state)),
+            }
+            (expected, state)
+        };
+        let mut fixture_schedules = Vec::new();
+        for &(source, units) in cases {
+            let mut position = 0;
+            for &(width, complete) in units {
+                ensure!(
+                    unit(&source[position..]) == (width, complete),
+                    "independent unit oracle"
                 );
+                position += width;
+            }
+            ensure!(position == source.len(), "fixture unit coverage");
+            fixture_schedules
+                .push(json!({"input":source,"schedule":schedule(source, source.len())}));
+            for lambda in [1.0, 0.03125] {
+                let mut retained = input_node(42);
+                retained.lambda = lambda;
+                retained.initial = 0.25;
+                let mut lag = input_node(7);
+                lag.sources[0] = Source::Node(42);
+                lag.initial = 0.75;
+                let delayed = member(vec![retained, lag], 7, 42);
+                for masked_prefix in [0, 2, source.len()] {
+                    let targets = vec![0; source.len()];
+                    let pred = engine.predict_inputs(
+                        std::slice::from_ref(&delayed),
+                        true,
+                        source,
+                        &targets,
+                        source.len(),
+                        masked_prefix,
+                    )?;
+                    let probabilities = engine.download_predictions(&pred)?;
+                    let authorities = engine.download_authorities(&pred)?;
+                    ensure!(
+                        probabilities.len() == source.len() * BYTE_VALUES
+                            && authorities.len() == source.len(),
+                        "full categorical trace dimensions"
+                    );
+                    let (expected, _) = oracle(source, units, masked_prefix, lambda);
+                    for (byte, state) in expected.iter().enumerate() {
+                        let actual = &probabilities[byte * BYTE_VALUES..(byte + 1) * BYTE_VALUES];
+                        ensure!(
+                            actual.iter().all(|p| p.is_finite() && *p >= 0.0),
+                            "valid categorical probabilities"
+                        );
+                        probability_close(
+                            actual.iter().map(|&p| p as f64).sum(),
+                            1.0,
+                            "normalized softmax",
+                        )?;
+                        for (&actual, expected) in actual.iter().zip(distribution(state[1])) {
+                            probability_close(
+                                actual as f64,
+                                expected,
+                                "causal shared next-byte readout",
+                            )?;
+                        }
+                        probability_close(
+                            authorities[byte] as f64,
+                            state[0] as f64,
+                            "synchronous neutral ticks and delayed masked feedback",
+                        )?;
+                    }
+                }
+                let (captured, terminal) = engine.predict_terminal(&[&delayed], true, source)?;
+                let ordinary = engine.predict_members(
+                    std::slice::from_ref(&delayed),
+                    true,
+                    source,
+                    source.len(),
+                )?;
+                ensure!(
+                    engine.download_predictions(&captured)?
+                        == engine.download_predictions(&ordinary)?
+                        && engine.download_authorities(&captured)?
+                            == engine.download_authorities(&ordinary)?,
+                    "terminal capture changed predictions"
+                );
+                let actual = engine.download_terminal(&terminal)?;
+                let (_, expected) = oracle(source, units, 0, lambda);
+                ensure!(
+                    actual.len() == 1 && actual[0].len() == 2,
+                    "terminal state dimensions"
+                );
+                for (&actual, expected) in actual[0].iter().zip(expected) {
+                    probability_close(
+                        actual as f64,
+                        expected as f64,
+                        "terminal consumes final complete unit, never pending bytes",
+                    )?;
+                }
             }
         }
+
+        // A life boundary splits a would-be scalar. The prefix remains pending;
+        // the next life's orphan continuation is malformed and starts fresh.
+        let split = [0xe2, 0x82, 0xac, 0x01, 0xff];
+        let pred = engine.predict_members(std::slice::from_ref(&immediate), true, &split, 2)?;
+        let authorities = engine.download_authorities(&pred)?;
+        ensure!(
+            authorities == [0.5, 0.5, 0.5, 0.0, 0.5],
+            "pending suffix, orphan continuation, and short final life reset"
+        );
+        let probabilities = engine.download_predictions(&pred)?;
+        for (byte, state) in [0.5, 0.5, 0.5, 0.0, 0.5].into_iter().enumerate() {
+            for (&actual, expected) in probabilities[byte * BYTE_VALUES..(byte + 1) * BYTE_VALUES]
+                .iter()
+                .zip(distribution(state))
+            {
+                probability_close(actual as f64, expected, "window-local causal readout")?;
+            }
+        }
+        fixture_schedules
+            .push(json!({"input":split,"window_bytes":2,"schedule":schedule(&split, 2)}));
 
         // Changing only targets, including their UTF-8 segmentation, cannot
         // influence distributions or authority; only scored likelihood changes.
@@ -313,8 +472,8 @@ mod diagnostic {
             "targets must change loss"
         );
 
-        // A two-byte codepoint changed internally keeps every commitment through
-        // its own bytes intact, but changes replenished forecasts after completion.
+        // Changing a character cannot change any of its own predictions, but
+        // its feedback must affect the very next character's first prediction.
         let mut altered_inputs = inputs;
         altered_inputs[2] = 0xa3;
         let altered = engine.predict_inputs(
@@ -328,18 +487,18 @@ mod diagnostic {
         let altered_p = engine.download_predictions(&altered)?;
         let altered_a = engine.download_authorities(&altered)?;
         ensure!(
-            original_p[..5 * BYTE_VALUES] == altered_p[..5 * BYTE_VALUES]
-                && original_a[..5] == altered_a[..5],
-            "changed character modified already-frozen carryover"
+            original_p[..3 * BYTE_VALUES] == altered_p[..3 * BYTE_VALUES]
+                && original_a[..3] == altered_a[..3],
+            "changed character leaked into its own predictions"
         );
         ensure!(
-            original_p[5 * BYTE_VALUES..6 * BYTE_VALUES]
-                != altered_p[5 * BYTE_VALUES..6 * BYTE_VALUES]
-                && original_a[5] != altered_a[5],
-            "completed character did not replenish the available horizon heads"
+            original_p[3 * BYTE_VALUES..4 * BYTE_VALUES]
+                != altered_p[3 * BYTE_VALUES..4 * BYTE_VALUES]
+                && original_a[3] != altered_a[3],
+            "completed character did not immediately affect the next readout"
         );
 
-        // Invalid and truncated fragments are deterministic single-byte units.
+        // Malformed bytes reveal singly; the final valid prefix stays pending.
         let fragments = [0xff, 0x80, 0xe2, 0x82, 0x00, 0xc2];
         let pred = engine.predict_members(
             std::slice::from_ref(&immediate),
@@ -349,8 +508,8 @@ mod diagnostic {
         )?;
         let a = engine.download_authorities(&pred)?;
         ensure!(
-            a == [0.5, 0.5, 0.5, 0.5, 1.0, 0.0],
-            "invalid fragments must reveal one byte per unit"
+            a == [0.5, 1.0, 0.0, 0.0, 0.0, 0.0],
+            "malformed fragments must reveal one byte per unit"
         );
 
         // Masked source values cannot enter state even when they differ in every
@@ -396,8 +555,9 @@ mod diagnostic {
                 mask,
             )?;
             let mut state = 0.5f32;
-            let mut expected = vec![0.5f32; LOOKAHEAD_BYTES];
+            let mut expected = Vec::with_capacity(source.len());
             for (byte, &value) in source.iter().enumerate() {
+                expected.push(state);
                 for bit in (0..8).rev() {
                     let input = if byte < mask {
                         0.5
@@ -406,7 +566,6 @@ mod diagnostic {
                     };
                     state = (1.0 - 0.03125) * state + 0.03125 * input;
                 }
-                expected.push(state);
             }
             for (&actual, &expected) in engine.download_authorities(&pred)?.iter().zip(&expected) {
                 probability_close(
@@ -417,11 +576,11 @@ mod diagnostic {
             }
             persistent_traces.push(engine.download_authorities(&pred)?);
         }
-        for byte in 5..zeros.len() {
+        for byte in 2..zeros.len() {
             ensure!(
                 persistent_traces[0][byte] < persistent_traces[1][byte]
                     && persistent_traces[1][byte] < persistent_traces[2][byte],
-                "prefix-dependent retained state must survive beyond frozen prefix carryover"
+                "prefix-dependent retained state must survive later character feedback"
             );
         }
 
@@ -487,10 +646,8 @@ mod diagnostic {
         // an active component. At zero authority private values are irrelevant.
         let mut left = constant(0.0, 1.0);
         let mut right = left.clone();
-        for head in 0..LOOKAHEAD_BYTES {
-            left.logits[head * BYTE_VALUES + 1].bias = 0.5;
-            right.logits[head * BYTE_VALUES + 2].bias = 0.5;
-        }
+        left.logits[1].bias = 0.5;
+        right.logits[2].bias = 0.5;
         let traces = engine.predict_members(&[left, right], true, &zeros, 5)?;
         ensure!(
             !engine.equal_rows(&traces, &traces, &[0], &[1])?[0],
@@ -547,14 +704,19 @@ mod diagnostic {
             "empty range rejected"
         );
         Ok(json!({
-            "passed":true, "lookahead_bytes":LOOKAHEAD_BYTES, "byte_values":BYTE_VALUES,
+            "passed":true, "byte_values":BYTE_VALUES, "readouts":1,
             "full_normalized_categorical_distributions":true,
             "completed_codepoint_widths":[1,2,3,4],
-            "exact_frozen_carryover_and_authority":true,
-            "invalid_and_truncated_single_byte_units":true,
+            "causal_shared_readout_and_authority":true,
+            "synchronous_neutral_ticks_and_msb_first_feedback":true,
+            "malformed_single_byte_units":true,
+            "pending_prefix_never_revealed_including_terminal":true,
+            "terminal_capture_preserves_predictions":true,
+            "window_local_pending_prefix_and_short_life_reset":true,
+            "fixture_schedules":fixture_schedules,
             "target_independent_dynamics_and_parsing":true,
             "masked_bits_never_injected":true,
-            "persistent_state_after_prefix_carryover":true,
+            "persistent_state_after_later_character_feedback":true,
             "categorical_arithmetic_mixture":true,
             "uniform_all_one_all_abstain_and_tiny_authority":true,
             "full_vector_equality_including_abstention":true,
@@ -684,6 +846,17 @@ mod diagnostic {
                 json!(donor_offset),
             );
             row.insert("window_sha256".into(), json!(hash(true_bytes)));
+            row.insert(
+                "correct_and_neutral_schedule".into(),
+                schedule(true_bytes, WINDOW),
+            );
+            row.insert("mismatch_schedule".into(), schedule(&mismatched, WINDOW));
+            row.insert("neutral_prefix_feedback_ticks".into(), json!(8 * PREFIX));
+            row.insert("first_query_feedback_prediction_offset".into(), json!({
+                "correct_and_neutral":first_query_feedback_at(true_bytes),
+                "mismatch":first_query_feedback_at(&mismatched),
+                "indexing":"zero-based window byte index; first prediction after the complete unit containing the first query byte",
+            }));
             row.insert("query_sha256".into(), json!(hash(&true_bytes[PREFIX..])));
             row.insert("mismatched_inputs_sha256".into(), json!(hash(&mismatched)));
             row.insert(
@@ -748,6 +921,7 @@ mod diagnostic {
                 "window_bytes":args.window_bytes, "final_life_bytes":(development.len()-1)%args.window_bytes+1,
                 "includes_short_final_life":true, "authority_from_saved_args":true,
                 "backend":"normal production Engine::predict_members/mixture/loss",
+                "schedule":schedule(&development, args.window_bytes),
             },
             "coverage":{
                 "requested_windows":WINDOWS, "complete_windows_available":available,
@@ -758,12 +932,11 @@ mod diagnostic {
                 "packed_windows_sha256":format!("{:x}",selected.finalize()),
                 "window_bytes":WINDOW, "prefix_bytes":PREFIX, "query_bytes":WINDOW-PREFIX,
                 "early_query_bytes":EARLY, "late_query_bytes":WINDOW-PREFIX-EARLY,
-                "first_true_query_source_prediction_byte_range":[PREFIX+1,PREFIX+LOOKAHEAD_BYTES],
-                "early_segment":"first 64 query bytes, including up to four bytes of frozen prefix-context forecasts",
-                "late_segment":"remaining query bytes, beginning 64 bytes after the boundary; prefix-dependent recurrent state can persist after all boundary carryover is consumed",
+                "early_segment":"first 64 query bytes; each prediction uses evolving recurrent state, with neutral ticks until its character completes",
+                "late_segment":"remaining query bytes, beginning 64 bytes after the boundary; prefix-dependent recurrent state can persist through later query feedback",
                 "selection":"up to 64 deterministic evenly spaced nonoverlapping aligned whole windows; endpoints included; limited by finite corpus",
                 "mismatch":"entire next selected window prefix, cyclic derangement; no matched final prefix byte; segmentation follows intervened input",
-                "neutral":"each masked prefix bit is replaced by half when its completed input codepoint is processed; no masked values are injected into the graph; input bytes still determine codepoint segmentation; state is never reset",
+                "neutral":"replace each masked prefix feedback bit with half only after its complete character; prediction ticks are always neutral in every arm; pending final prefixes are never revealed; segmentation follows input and state is never reset within a life",
                 "qualification":"development diagnostic coverage; no untouched-test or training claim",
             },
             "paired_rows":rows, "summary_bpb":summaries,
@@ -798,21 +971,22 @@ mod diagnostic {
         }
         let executable = std::env::current_exe()?;
         let report = json!({
-            "schema":4, "diagnostic":"frozen_collective_prefix_acquisition",
+            "schema":5, "diagnostic":"frozen_collective_prefix_acquisition",
             "checkpoint_schema":SCHEMA,
-            "protocol":"categorical_four_byte_fifo_completed_codepoint_feedback",
-            "lookahead_bytes":LOOKAHEAD_BYTES,
-            "byte_values":BYTE_VALUES,
-            "timing":"initial four 256-way forecasts and byte authorities read initial graph state without ticks; consume d frozen forecasts for each complete codepoint, reveal all d input bytes MSB-first, retain 4-d forecasts exactly, append horizon heads 4-d..3; invalid/truncated fragments are single-byte units",
+            "protocol":"shared_causal_next_byte_delayed_complete_character_feedback",
+            "byte_values":BYTE_VALUES, "readouts":1,
+            "timing":"initial next-byte distribution and authority read inherited state without ticks; each further byte in a d-byte unit receives exactly one synchronous tick with input half before the same readout; only after all d predictions consume all complete-character bytes MSB-first, eight ticks each; next unit begins without an extra tick; malformed bytes are singleton units; valid truncated final prefixes get continuation predictions but no feedback, even at terminal capture",
+            "full_capture_tick_formula":"8 * revealed_bytes + sum(unit_width - 1); pending suffix bytes are not revealed",
+            "nonterminal_optimization":"only final complete-unit feedback may be omitted; predictions match terminal capture",
             "split":"explicit held-out development source, distinct from training by path and content hash; latest state is not selected by this diagnostic",
             "selection":"none in diagnostic: frozen genomes and controllers; no lifecycle tick, selection, mutation or evolutionary update",
-            "intervention":"only prefix source input differs; identical initial state and true query source bytes/targets; each prefix bit is intervened on; codepoint boundaries follow input, never targets; commitments prevent own-character leakage; query evidence may first affect forecasts one to four bytes beyond the query boundary depending on a crossing codepoint; prefix targets are never scored",
+            "intervention":"only prefix source input differs; identical initial state and true query source bytes/targets; only feedback bits are masked; boundaries follow input, never targets; no character's bytes influence its own predictions; first query evidence reaches the first prediction after its complete character; prefix targets are never scored",
             "authority":"saved args.authority determines normal collective mixing; evolved life-local readouts remain frozen-genotype dynamics, not diagnostic weight fitting",
             "benefit_sign":"positive neutral-minus-correct or mismatch-minus-correct means correct prefix helps",
-            "interpretation":"Prefix benefit supports useful acquired state under this intervention, not proof of a novel/general learning algorithm. The first 64-byte query segment includes frozen prefix-context carryover; early-only benefit can be transient context. Late prefix dependence reflects retained recurrent state and may include boundary-segmentation effects, not proof of rule learning.",
+            "interpretation":"Prefix benefit supports useful acquired state under this intervention, not proof of a novel/general learning algorithm. Early-only benefit can be transient recurrent context. Late prefix dependence reflects retained state and may include boundary-segmentation effects, not proof of rule learning.",
             "limitations":[
                 "Fast adaptation to the common query can erase a useful prefix effect before or within the first 64-byte average: null early or late contrasts are false-negative-prone, not proof of absent learning.",
-                "No prefix boundary byte is matched. Prefix-dependent frozen forecasts can affect the first four query bytes; codepoints crossing the intervention boundary affect replenishment timing. Mismatch may alter boundary segmentation; late differences can retain those transient state effects.",
+                "No prefix boundary byte is matched. Characters crossing the intervention boundary delay feedback until completion; mismatch may alter segmentation and neutral-tick counts. Late differences can retain these transient state effects.",
                 "This is an offline development diagnostic, not an independent causal comparison of training arms; distinct source identity does not establish untouched-test provenance.",
                 "SE is descriptive sample SD/sqrt(n) over paired disjoint windows, not calibrated inferential uncertainty: text dependence, one training seed, cyclic donor reuse and repeated diagnostic use are not accounted for.",
                 "Finite corpus may provide fewer than 64 windows; incomplete tails enter full replay but not the fixed-size intervention.",

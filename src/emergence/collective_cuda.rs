@@ -1,9 +1,9 @@
 //! Device-resident categorical mixtures of causal recurrent graph forecasts.
 //!
-//! Traces are f32 [row][byte][256], authorities f32 [row][byte]. Four initial
-//! forecasts read the initial state. A completed source codepoint is then fully
-//! processed MSB-first; surviving commitments stay frozen and only consumed
-//! horizons are replenished. Scoring targets never enter graph dynamics.
+//! Traces are f32 [row][byte][256], authorities f32 [row][byte]. One shared
+//! readout predicts each byte, with neutral recurrent ticks within a character.
+//! Only complete source characters are then processed MSB-first; unfinished
+//! suffixes remain withheld. Scoring targets never enter graph dynamics.
 //! Weighted scoring retains f64 observed-byte numerator/denominator sums and
 //! positive prefix/suffix leave-one-out sums to avoid dominant-vote cancellation.
 
@@ -19,7 +19,7 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 
-use super::collective_genome::{Member, BYTE_VALUES, LOOKAHEAD_BYTES};
+use super::collective_genome::{Member, BYTE_VALUES};
 use super::collective_life::{
     LifeActions, LifeGenome, LifeOutput, LifeSource, CONTROL_COUNT, MAX_LIFE_NODES, SENSOR_COUNT,
 };
@@ -251,8 +251,8 @@ impl Engine {
         })
     }
 
-    /// Collective four-byte forecasts with prediction and authority read from the
-    /// same committed state. Every life, including a short tail, starts afresh.
+    /// Causal next-byte predictions and authority share the current graph state.
+    /// Every life, including a short tail, starts from inherited initial state.
     pub fn predict_members(
         &mut self,
         members: &[Member],
@@ -263,10 +263,10 @@ impl Engine {
         self.predict_inputs(members, evolved_authority, bytes, bytes, window_bytes, 0)
     }
 
-    /// Forecast separate scoring targets from source inputs. Source codepoints
-    /// are revealed only after consuming their frozen forecasts. Every byte in
-    /// `neutral_prefix_bytes` feeds neutral 0.5 for all eight ticks in each life.
-    /// Parsing uses inputs; targets never affect boundaries or graph dynamics.
+    /// Predict separate scoring targets from source inputs. Complete source
+    /// characters are revealed only after all their next-byte predictions.
+    /// `neutral_prefix_bytes` masks feedback bits only, independently in each life.
+    /// Partial-character prediction ticks are always neutral; targets never drive state.
     pub fn predict_inputs(
         &mut self,
         members: &[Member],
@@ -300,8 +300,8 @@ impl Engine {
             .map(|(predictions, _)| predictions)
     }
 
-    /// One fresh predictive life per borrowed member, with all input feedback
-    /// consumed after its frozen forecasts have been committed.
+    /// One fresh predictive life per borrowed member, consuming each complete
+    /// character after prediction. Valid unfinished suffixes remain withheld.
     pub fn predict_terminal(
         &mut self,
         members: &[&Member],
@@ -368,8 +368,8 @@ impl Engine {
             "collective corpus exceeds CUDA indexing range"
         );
         ensure!(
-            rows <= i32::MAX as usize / (2 * LOOKAHEAD_BYTES * BYTE_VALUES),
-            "collective categorical heads exceed CUDA indexing range"
+            rows <= i32::MAX as usize / (2 * BYTE_VALUES),
+            "collective categorical readouts exceed CUDA indexing range"
         );
         let windows = targets.len().div_ceil(window_bytes);
         let lives = rows

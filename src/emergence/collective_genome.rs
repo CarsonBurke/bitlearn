@@ -1,4 +1,4 @@
-//! Four categorical byte forecasts backed by an inherited recurrent graph.
+//! Shared next-byte readout with character-delayed feedback on a recurrent graph.
 //! CPU execution is an explicit correctness reference, never an engine fallback.
 use anyhow::{ensure, Result};
 use rand::Rng;
@@ -8,15 +8,10 @@ use std::collections::{HashMap, HashSet};
 use super::graph::{Graph, Source};
 use crate::config::DEFAULT_EPS;
 
-pub const LOOKAHEAD_BYTES: usize = 4;
 pub const BYTE_VALUES: usize = 256;
-const LOGIT_COUNT: usize = LOOKAHEAD_BYTES * BYTE_VALUES;
-// Logical genotype storage (including vector length) and frozen life-local FIFO.
-const HEAD_MEMORY_BYTES: usize = 8
-    + 8
-    + LOGIT_COUNT * 16
-    + LOGIT_COUNT * std::mem::size_of::<f32>()
-    + LOOKAHEAD_BYTES * std::mem::size_of::<f32>();
+// Authority ID and vector length, plus 256 (source ID, weight, bias) genes.
+// Readout scratch belongs to the evaluator, not persistent organism state.
+const HEAD_MEMORY_BYTES: usize = 8 + 8 + BYTE_VALUES * 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ByteLogit {
@@ -31,11 +26,11 @@ pub struct Member {
     pub graph: Graph,
     /// Stable node ID. A deleted authority node reads neutral 0.5.
     pub authority: u64,
-    /// Horizon-major: `logits[horizon * BYTE_VALUES + byte]`.
+    /// One shared categorical readout, indexed by byte value.
     pub logits: Vec<ByteLogit>,
 }
 
-/// Full committed distributions, suitable for exact FIFO and CPU/GPU checks.
+/// Sequential distributions and authority, suitable for exact CPU/GPU checks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CategoricalTrace {
     /// Flattened `[byte position][256 categories]`.
@@ -48,7 +43,7 @@ impl Member {
     pub fn random(rng: &mut impl Rng, authority_rng: &mut impl Rng, n: usize) -> Self {
         let graph = Graph::random(rng, n);
         let authority = graph.nodes[authority_rng.gen_range(0..graph.nodes.len())].id;
-        let logits = (0..LOGIT_COUNT)
+        let logits = (0..BYTE_VALUES)
             .map(|_| ByteLogit {
                 source: graph.nodes[rng.gen_range(0..graph.nodes.len())].id,
                 weight: rng.gen_range(-0.01f32..0.01),
@@ -69,7 +64,7 @@ impl Member {
         assert!(events.is_finite() && events >= 0.0);
         assert!((0.0..=1.0).contains(&length_p));
         assert!(!self.graph.nodes.is_empty());
-        assert_eq!(self.logits.len(), LOGIT_COUNT);
+        assert_eq!(self.logits.len(), BYTE_VALUES);
         let count = events.floor() as usize + usize::from(rng.gen_bool(events.fract()));
         let node_fields = self.graph.nodes.len() * 8;
         let head_fields = self.logits.len() * 3;
@@ -91,16 +86,46 @@ impl Member {
                 }
             }
         }
-        self.graph.mutate_structure(rng, max_nodes, length_p);
+        if rng.gen_bool(length_p) {
+            let index = rng.gen_range(0..self.graph.nodes.len());
+            if rng.gen_bool(0.5) {
+                self.duplicate_node(index, max_nodes);
+            } else {
+                self.graph.delete_node(index);
+            }
+        }
+    }
+
+    /// Preserve predictions while giving the clone a share of existing reads.
+    pub fn duplicate_node(&mut self, index: usize, max_nodes: usize) -> bool {
+        self.duplicate_node_with_consumers(index, max_nodes, std::iter::empty())
+    }
+
+    pub(super) fn duplicate_node_with_consumers<'a>(
+        &'a mut self,
+        index: usize,
+        max_nodes: usize,
+        consumers: impl Iterator<Item = &'a mut u64>,
+    ) -> bool {
+        self.graph.duplicate_node_with_consumers(
+            index,
+            max_nodes,
+            false,
+            self.logits
+                .iter_mut()
+                .map(|head| &mut head.source)
+                .chain(std::iter::once(&mut self.authority))
+                .chain(consumers),
+        )
     }
 
     pub fn node_count(&self) -> usize {
         self.graph.node_count()
     }
 
-    /// Logical resident bytes: graph genotype/double-buffered state, categorical
-    /// genotype, authority allele, and four frozen f32 distributions/authorities.
-    /// Excludes allocator padding, corpus storage, packing and evaluator traces.
+    /// Logical resident bytes: graph genotype/double-buffered state, shared
+    /// categorical genotype and authority allele. No persistent forecast FIFO.
+    /// Excludes allocator padding, corpus storage and evaluator scratch/traces.
     pub fn memory_bytes(&self) -> usize {
         self.graph.memory_bytes().saturating_add(HEAD_MEMORY_BYTES)
     }
@@ -116,8 +141,8 @@ impl Member {
             "authority ID was never allocated"
         );
         ensure!(
-            self.logits.len() == LOGIT_COUNT,
-            "expected {LOGIT_COUNT} byte logits"
+            self.logits.len() == BYTE_VALUES,
+            "expected {BYTE_VALUES} byte logits"
         );
         for logit in &self.logits {
             ensure!(
@@ -189,9 +214,9 @@ impl Member {
     }
 
     /// Correctness reference for arbitrary input bytes. No targets are accepted:
-    /// input codepoint boundaries alone drive feedback. Invalid/truncated UTF-8
-    /// bytes are single-byte units. A masked prefix advances the same ticks but
-    /// supplies neutral 0.5 rather than any masked bit.
+    /// input codepoint boundaries alone drive feedback. Malformed bytes are
+    /// singleton units; a valid incomplete final prefix is never revealed.
+    /// Masked feedback advances the same ticks with neutral 0.5 input.
     pub fn reference_inputs(
         &self,
         inputs: &[u8],
@@ -202,8 +227,8 @@ impl Member {
             .map(|(trace, _)| trace)
     }
 
-    /// The same frozen forecasts plus state after every source byte, including
-    /// feedback from the final completed codepoint. Correctness reference only.
+    /// The same causal forecasts plus state after the final complete unit.
+    /// An incomplete final prefix advances prediction ticks only.
     pub fn reference_inputs_with_terminal(
         &self,
         inputs: &[u8],
@@ -249,21 +274,22 @@ impl Member {
         let authority = resolve(self.authority);
         let mut state: Vec<f32> = self.graph.nodes.iter().map(|node| node.initial).collect();
         let mut next = vec![0.0; state.len()];
-        let mut fifo = vec![[0.0; BYTE_VALUES]; LOOKAHEAD_BYTES];
-        let mut authorities = [0.0; LOOKAHEAD_BYTES];
-        for horizon in 0..LOOKAHEAD_BYTES {
-            self.commit(horizon, &state, &logit_sources, &mut fifo[horizon]);
-            authorities[horizon] = authority_value(authority, &state, evolved_authority);
-        }
+        let mut distribution = [0.0; BYTE_VALUES];
         let mut position = 0;
         while position < inputs.len() {
-            let width = utf8_unit_len(&inputs[position..]);
-            for horizon in 0..width {
-                trace.probabilities.extend_from_slice(&fifo[horizon]);
-                trace.authorities.push(authorities[horizon]);
-            }
-            // Reveal the entire completed unit before committing any new head.
+            let (width, complete) = feedback_unit(&inputs[position..]);
             for offset in 0..width {
+                if offset != 0 {
+                    self.tick(&sources, &mut state, &mut next, 0.5);
+                }
+                self.commit(&state, &logit_sources, &mut distribution);
+                trace.probabilities.extend_from_slice(&distribution);
+                trace
+                    .authorities
+                    .push(authority_value(authority, &state, evolved_authority));
+            }
+            // No byte in this unit is visible until all its predictions exist.
+            for offset in 0..if complete { width } else { 0 } {
                 let byte_position = position + offset;
                 for shift in (0..8).rev() {
                     let input = if byte_position < masked_prefix_bytes {
@@ -271,42 +297,38 @@ impl Member {
                     } else {
                         ((inputs[byte_position] >> shift) & 1) as f32
                     };
-                    for (i, node) in self.graph.nodes.iter().enumerate() {
-                        let u = source_value(sources[i][0], &state, input);
-                        let v = source_value(sources[i][1], &state, input);
-                        let f = (1.0 - u) * (1.0 - v) * node.q[0]
-                            + (1.0 - u) * v * node.q[1]
-                            + u * (1.0 - v) * node.q[2]
-                            + u * v * node.q[3];
-                        next[i] = (1.0 - node.lambda) * state[i] + node.lambda * f;
-                    }
-                    std::mem::swap(&mut state, &mut next);
+                    self.tick(&sources, &mut state, &mut next, input);
                 }
-            }
-            fifo.rotate_left(width);
-            authorities.rotate_left(width);
-            for horizon in LOOKAHEAD_BYTES - width..LOOKAHEAD_BYTES {
-                self.commit(horizon, &state, &logit_sources, &mut fifo[horizon]);
-                authorities[horizon] = authority_value(authority, &state, evolved_authority);
             }
             position += width;
         }
         Ok((trace, state))
     }
 
+    fn tick(&self, sources: &[[isize; 2]], state: &mut Vec<f32>, next: &mut Vec<f32>, input: f32) {
+        for (i, node) in self.graph.nodes.iter().enumerate() {
+            let u = source_value(sources[i][0], state, input);
+            let v = source_value(sources[i][1], state, input);
+            let f = (1.0 - u) * (1.0 - v) * node.q[0]
+                + (1.0 - u) * v * node.q[1]
+                + u * (1.0 - v) * node.q[2]
+                + u * v * node.q[3];
+            next[i] = (1.0 - node.lambda) * state[i] + node.lambda * f;
+        }
+        std::mem::swap(state, next);
+    }
+
     fn commit(
         &self,
-        horizon: usize,
         state: &[f32],
         sources: &[Option<usize>],
         distribution: &mut [f32; BYTE_VALUES],
     ) {
-        let start = horizon * BYTE_VALUES;
         let mut values = [0.0f64; BYTE_VALUES];
         let mut maximum = f64::NEG_INFINITY;
         for (category, value) in values.iter_mut().enumerate() {
-            let logit = self.logits[start + category];
-            let h = sources[start + category].map_or(0.5, |i| state[i] as f64);
+            let logit = self.logits[category];
+            let h = sources[category].map_or(0.5, |i| state[i] as f64);
             // f64 intermediates keep every finite f32 gene representable.
             *value = logit.bias as f64 + logit.weight as f64 * (2.0 * h - 1.0);
             maximum = maximum.max(*value);
@@ -344,27 +366,36 @@ fn source_value(source: isize, state: &[f32], input: f32) -> f32 {
     }
 }
 
-/// Consume a valid, complete Unicode scalar if present, otherwise one byte.
-/// Rejects overlong forms, surrogate codepoints, and values above U+10FFFF.
-/// Empty input has width zero. Scanning resumes independently after each unit.
-pub fn utf8_unit_len(bytes: &[u8]) -> usize {
+/// Return the next feedback unit's width and whether it is complete.
+/// Valid final prefixes remain pending; malformed bytes are singleton units.
+/// Reject overlong forms, surrogates and values beyond U+10FFFF immediately.
+pub fn feedback_unit(bytes: &[u8]) -> (usize, bool) {
     let Some(&first) = bytes.first() else {
-        return 0;
+        return (0, false);
     };
     let width = match first {
-        0x00..=0x7f => return 1,
+        0x00..=0x7f => return (1, true),
         0xc2..=0xdf => 2,
         0xe0..=0xef => 3,
         0xf0..=0xf4 => 4,
-        _ => return 1,
+        _ => return (1, true),
     };
-    if bytes.len() < width || !bytes[1..width].iter().all(|b| (0x80..=0xbf).contains(b)) {
-        return 1;
+    let available = width.min(bytes.len());
+    if !bytes[1..available]
+        .iter()
+        .all(|b| (0x80..=0xbf).contains(b))
+    {
+        return (1, true);
     }
-    match (first, bytes[1]) {
-        (0xe0, 0x80..=0x9f) | (0xed, 0xa0..=0xbf) | (0xf0, 0x80..=0x8f) | (0xf4, 0x90..=0xbf) => 1,
-        _ => width,
+    if available > 1
+        && matches!(
+            (first, bytes[1]),
+            (0xe0, 0x80..=0x9f) | (0xed, 0xa0..=0xbf) | (0xf0, 0x80..=0x8f) | (0xf4, 0x90..=0xbf)
+        )
+    {
+        return (1, true);
     }
+    (available, available == width)
 }
 
 /// Real-valued alleles are not reflected into the graph's probability interval.
@@ -411,11 +442,11 @@ mod tests {
                 next_id: 20,
             },
             authority: 7,
-            logits: (0..LOGIT_COUNT)
+            logits: (0..BYTE_VALUES)
                 .map(|i| ByteLogit {
                     source: 7,
-                    weight: if i % BYTE_VALUES == 0 { 1.0 } else { 0.0 },
-                    bias: (i / BYTE_VALUES) as f32 * if i % BYTE_VALUES == 0 { 0.1 } else { 0.0 },
+                    weight: if i == 0 { 1.0 } else { 0.0 },
+                    bias: 0.0,
                 })
                 .collect(),
         }
@@ -429,7 +460,7 @@ mod tests {
         child.graph.output = u64::MAX;
         assert!(child.validate(2).is_ok());
         assert!(original.same_computation(&child, true));
-        child.logits[LOGIT_COUNT - 1].bias = 1.0;
+        child.logits[BYTE_VALUES - 1].bias = 1.0;
         assert!(!original.same_computation(&child, false));
         child = original.clone();
         child.logits[1].source = 19; // A zero-weight source is latent.
@@ -444,7 +475,6 @@ mod tests {
         child.graph.nodes[0].initial = 0.6;
         assert!(!original.same_computation(&child, false));
         child = original.clone();
-        assert!(child.graph.duplicate_node(0, 4));
         child.graph.nodes.reverse();
         assert!(original.same_computation(&child, true));
     }
@@ -464,32 +494,88 @@ mod tests {
     }
 
     #[test]
-    fn completed_codepoints_preserve_full_frozen_fifo_and_authority() {
+    fn predictions_advance_neutrally_then_reveal_the_complete_character() {
         let member = member();
-        // After one ASCII byte, a 2-byte character consumes two old commitments;
-        // the fourth remains frozen. Newly appended heads see the completed unit.
         let left = member.reference_bytes(b"A\xc2\xa2abcd", true).unwrap();
         let right = member.reference_bytes(b"A\xc2\xa3abcd", true).unwrap();
         assert_eq!(
-            &left.probabilities[..5 * BYTE_VALUES],
-            &right.probabilities[..5 * BYTE_VALUES]
+            &left.probabilities[..3 * BYTE_VALUES],
+            &right.probabilities[..3 * BYTE_VALUES]
         );
-        assert_eq!(&left.authorities[..5], &right.authorities[..5]);
+        assert_eq!(&left.authorities[..3], &[0.5, 1.0, 0.5]);
+        assert_eq!(&left.authorities[..3], &right.authorities[..3]);
         assert_ne!(
-            &left.probabilities[5 * BYTE_VALUES..6 * BYTE_VALUES],
-            &right.probabilities[5 * BYTE_VALUES..6 * BYTE_VALUES]
+            &left.probabilities[3 * BYTE_VALUES..4 * BYTE_VALUES],
+            &right.probabilities[3 * BYTE_VALUES..4 * BYTE_VALUES]
         );
-        assert_eq!(left.authorities[5], 0.0);
-        assert_eq!(right.authorities[5], 1.0);
-        let birth = member.reference_bytes(b"abcd", true).unwrap();
-        let four = member
-            .reference_bytes("\u{1f600}abcde".as_bytes(), true)
-            .unwrap();
+        assert_eq!(left.authorities[3], 0.0);
+        assert_eq!(right.authorities[3], 1.0);
+        // A different character of the same width cannot affect any of its
+        // predictions, not even when its leading byte is different.
+        let other = member.reference_bytes(b"A\xdf\xbfabcd", true).unwrap();
         assert_eq!(
-            &birth.probabilities[..4 * BYTE_VALUES],
-            &four.probabilities[..4 * BYTE_VALUES]
+            &left.probabilities[..3 * BYTE_VALUES],
+            &other.probabilities[..3 * BYTE_VALUES]
         );
-        assert_eq!(&birth.authorities[..4], &four.authorities[..4]);
+    }
+
+    #[test]
+    fn pending_prefix_never_enters_state_and_continuations_tick_once() {
+        let mut member = member();
+        member.graph.nodes[0].initial = 0.125;
+        member.graph.nodes[0].lambda = 0.5;
+        for (bytes, expected) in [
+            (b"\xe2".as_slice(), vec![0.125]),
+            (b"\xe2\x82".as_slice(), vec![0.125, 0.3125]),
+            (b"\xf0\x90\x80".as_slice(), vec![0.125, 0.3125, 0.40625]),
+        ] {
+            let (trace, terminal) = member
+                .reference_inputs_with_terminal(bytes, 0, true)
+                .unwrap();
+            assert_eq!(trace.authorities, expected);
+            assert_eq!(terminal[0], *expected.last().unwrap());
+            let masked = member
+                .reference_inputs_with_terminal(bytes, bytes.len(), true)
+                .unwrap();
+            assert_eq!((trace, terminal), masked);
+        }
+        let left = member
+            .reference_inputs_with_terminal(b"\xe2\x82", 0, true)
+            .unwrap();
+        let right = member
+            .reference_inputs_with_terminal(b"\xef\xbf", 0, true)
+            .unwrap();
+        assert_eq!(left, right);
+        let complete = member.reference_bytes(b"\xf0\x90\x80\x80", true).unwrap();
+        assert_eq!(complete.authorities, vec![0.125, 0.3125, 0.40625, 0.453125]);
+        let changed = member.reference_bytes(b"\xf4\x8f\xbf\xbf", true).unwrap();
+        assert_eq!(complete, changed);
+    }
+
+    #[test]
+    fn connected_duplication_preserves_predictions_and_allows_specialization() {
+        let mut original = member();
+        original.graph.nodes[0].q = [0.1, 0.7, 0.4, 0.9];
+        original.graph.nodes[0].lambda = 0.375;
+        original.graph.nodes[0].initial = 0.25;
+        original.graph.nodes[1].sources = [Source::Node(7), Source::Node(7)];
+        for head in &mut original.logits {
+            head.weight = 0.75;
+        }
+        original.logits[1].weight = -0.5;
+        original.logits[2].source = 18; // A deleted identity must remain neutral.
+        let inputs = "Aé€𐍈end".as_bytes();
+        let before = original.reference_bytes(inputs, true).unwrap();
+        let mut child = original.clone();
+        assert!(child.duplicate_node(0, 3));
+        assert_eq!(before, child.reference_bytes(inputs, true).unwrap());
+        assert_eq!(child.logits[2].source, 18);
+        let copy_id = child.graph.nodes[1].id;
+        assert!(child.logits.iter().any(|head| head.source == copy_id));
+        assert!(child.logits.iter().any(|head| head.source == 7));
+        child.graph.nodes[1].q = [0.0; 4];
+        child.graph.nodes[1].initial = 0.0;
+        assert_ne!(before, child.reference_bytes(inputs, true).unwrap());
     }
 
     #[test]
@@ -505,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn utf8_scanner_rejects_invalid_scalars_and_fragmented_units() {
+    fn feedback_scanner_distinguishes_malformed_and_pending_units() {
         for bytes in [
             b"\xc0\x80".as_slice(),
             b"\xe0\x9f\xbf",
@@ -513,11 +599,10 @@ mod tests {
             b"\xf0\x8f\xbf\xbf",
             b"\xf4\x90\x80\x80",
             b"\xf5\x80\x80\x80",
-            b"\xe2\x82",
             b"\x80",
             b"\xc2A",
         ] {
-            assert_eq!(utf8_unit_len(bytes), 1, "{bytes:?}");
+            assert_eq!(feedback_unit(bytes), (1, true), "{bytes:?}");
         }
         for scalar in [
             "\u{80}",
@@ -527,9 +612,12 @@ mod tests {
             "\u{10000}",
             "\u{10ffff}",
         ] {
-            assert_eq!(utf8_unit_len(scalar.as_bytes()), scalar.len());
+            assert_eq!(feedback_unit(scalar.as_bytes()), (scalar.len(), true));
         }
-        assert_eq!(utf8_unit_len(b""), 0);
+        assert_eq!(feedback_unit(b""), (0, false));
+        assert_eq!(feedback_unit(b"\xe2\x82"), (2, false));
+        assert_eq!(feedback_unit(b"\xf4\x90"), (1, true));
+        assert_eq!(feedback_unit(b"\xe2\x82A"), (1, true));
     }
 
     #[test]
@@ -559,9 +647,9 @@ mod tests {
         let original = member();
         let mut child = original.clone();
         let mut rng = StdRng::seed_from_u64(91);
-        let mut source_changed = vec![false; LOGIT_COUNT];
-        let mut weight_changed = vec![false; LOGIT_COUNT];
-        let mut bias_changed = vec![false; LOGIT_COUNT];
+        let mut source_changed = vec![false; BYTE_VALUES];
+        let mut weight_changed = vec![false; BYTE_VALUES];
+        let mut bias_changed = vec![false; BYTE_VALUES];
         let mut authority_changed = false;
         for _ in 0..100 {
             child.mutate(&mut rng, 2, 2048.0, 0.0);

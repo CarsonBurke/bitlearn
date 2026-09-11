@@ -3,7 +3,7 @@
 #![cfg(feature = "cuda")]
 
 use bitlearn::emergence::collective_cuda::Engine;
-use bitlearn::emergence::collective_genome::{ByteLogit, Member, BYTE_VALUES, LOOKAHEAD_BYTES};
+use bitlearn::emergence::collective_genome::{ByteLogit, Member, BYTE_VALUES};
 use bitlearn::emergence::collective_life::{
     LifeGenome, LifeHead, LifeNode, LifeSource, Sensor, CONTROL_COUNT, MAX_LIFE_NODES, SENSOR_COUNT,
 };
@@ -39,11 +39,11 @@ fn member(nodes: usize) -> Member {
             next_id: 7 + 11 * nodes as u64,
         },
         authority: 7,
-        logits: (0..LOOKAHEAD_BYTES * BYTE_VALUES)
+        logits: (0..BYTE_VALUES)
             .map(|i| ByteLogit {
                 source: 7,
-                weight: if i % BYTE_VALUES == 255 { 2.0 } else { 0.0 },
-                bias: (i / BYTE_VALUES) as f32 * 0.125,
+                weight: if i == 255 { 2.0 } else { 0.0 },
+                bias: 0.125,
             })
             .collect(),
     }
@@ -56,7 +56,7 @@ fn constant(probability_255: f32, authority: f32) -> Member {
     m.graph.nodes[0].initial = authority;
     for (i, head) in m.logits.iter_mut().enumerate() {
         head.weight = 0.0;
-        head.bias = match i % BYTE_VALUES {
+        head.bias = match i {
             255 => probability_255.ln(),
             0 => (1.0 - probability_255).ln(),
             _ => -80.0,
@@ -127,6 +127,12 @@ fn terminal_capture_finishes_short_and_multibyte_tails_without_forecast_leakage(
         b"abcd",
         b"abcde",
         "Aé𐍈€z".as_bytes(),
+        "Aé".as_bytes(),
+        "A€".as_bytes(),
+        "A𐍈".as_bytes(),
+        b"\xe2\x82",
+        b"\xf0\x90\x8d",
+        b"\xe0\x80",
         b"abcdef\xf0\x90",
         b"\xc0\x80\xed\xa0\x80\xfftail",
     ];
@@ -190,6 +196,96 @@ fn terminal_capture_finishes_short_and_multibyte_tails_without_forecast_leakage(
             [0.0]
         );
         assert_eq!(engine.download_terminal(&after_terminal).unwrap()[0], [1.0]);
+    }
+}
+
+#[test]
+#[ignore = "requires real CUDA; run through mlq"]
+fn terminal_shift_register_matches_independent_character_event_tape() {
+    let mut engine = Engine::new().unwrap();
+    // Boundaries are specified independently instead of sharing the production
+    // UTF-8 parser or graph reference schedule. All of these units are complete.
+    let complete: &[&[u8]] = &[
+        b"A",
+        "é".as_bytes(),
+        "€".as_bytes(),
+        "𐍈".as_bytes(),
+        b"\xff",
+        b"\xe0", // malformed overlong prefix
+        b"\x80", // orphan continuation
+    ];
+    for pending in [b"".as_slice(), b"\xe2\x82", b"\xf0\x90\x8d"] {
+        let mut units: Vec<(&[u8], bool)> = b"0123456789012345678901234567890123456789"
+            .chunks(1)
+            .map(|byte| (byte, true))
+            .chain(complete.iter().map(|&unit| (unit, true)))
+            .collect();
+        if !pending.is_empty() {
+            units.push((pending, false));
+        }
+        let bytes: Vec<_> = units
+            .iter()
+            .flat_map(|(unit, _)| unit.iter().copied())
+            .collect();
+        let mut events = Vec::new();
+        let mut prediction_events = Vec::new();
+        for (unit, complete) in units {
+            for byte in 0..unit.len() {
+                if byte > 0 {
+                    events.push(0.5);
+                }
+                prediction_events.push(events.len());
+            }
+            if complete {
+                for &byte in unit {
+                    events.extend((0..8).rev().map(|bit| ((byte >> bit) & 1) as f32));
+                }
+            }
+        }
+        let members: Vec<_> = [1, 32, 33, 257]
+            .into_iter()
+            .map(|nodes| {
+                let mut body = member(nodes);
+                let last = body.graph.nodes.last().unwrap().id;
+                body.authority = last;
+                for logit in &mut body.logits {
+                    logit.source = last;
+                }
+                body
+            })
+            .collect();
+        let borrowed: Vec<_> = members.iter().collect();
+        let (prediction, terminal) = engine.predict_terminal(&borrowed, true, &bytes).unwrap();
+        let final_states = engine.download_terminal(&terminal).unwrap();
+        let probabilities = engine.download_predictions(&prediction).unwrap();
+        let authorities = engine.download_authorities(&prediction).unwrap();
+        for (row, body) in members.iter().enumerate() {
+            let nodes = body.graph.nodes.len();
+            let expected: Vec<_> = (0..nodes)
+                .map(|delay| events.iter().rev().nth(delay).copied().unwrap_or(0.5))
+                .collect();
+            assert_eq!(final_states[row], expected);
+            for (byte, &ticks) in prediction_events.iter().enumerate() {
+                let source = events[..ticks]
+                    .iter()
+                    .rev()
+                    .nth(nodes - 1)
+                    .copied()
+                    .unwrap_or(0.5);
+                assert_eq!(authorities[row * bytes.len() + byte], source);
+                let exp = (2.0 * (2.0 * source as f64 - 1.0)).exp();
+                for category in 0..BYTE_VALUES {
+                    let mass = if category == 255 { exp } else { 1.0 };
+                    let expected = (1.0 - bitlearn::config::DEFAULT_EPS) * mass / (255.0 + exp)
+                        + bitlearn::config::DEFAULT_EPS / BYTE_VALUES as f64;
+                    near(
+                        probabilities[(row * bytes.len() + byte) * BYTE_VALUES + category] as f64,
+                        expected as f32 as f64,
+                        1e-8,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -642,9 +738,7 @@ fn advantage_uniform_limit_and_extreme_probabilities_keep_finite_correct_signs()
         assert_eq!(loss, 8.0);
         for bias in [-1e-5, 1e-5, -f32::MAX, f32::MAX] {
             let mut changed = uniform.clone();
-            for head in 0..LOOKAHEAD_BYTES {
-                changed.logits[head * BYTE_VALUES + 255].bias = bias;
-            }
+            changed.logits[255].bias = bias;
             let (score, _) = advantages(
                 &mut engine,
                 &[changed, uniform.clone()],

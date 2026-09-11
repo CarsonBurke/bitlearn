@@ -1,4 +1,4 @@
-//! Frozen schema-7 quota ecology CUDA workload; queue through mlq, never a training run.
+//! Frozen schema-8 quota ecology CUDA workload; queue through mlq, never a training run.
 //! cargo run --release --example collective_bench -- --run-dir RUN --corpus TRAIN
 //!     --development HELD_OUT --reps 5 --output ecology-bench.json
 #[cfg(not(feature = "cuda"))]
@@ -17,6 +17,7 @@ mod benchmark {
     use bitlearn::emergence::{
         collective::{read_snapshot, Snapshot, SCHEMA},
         collective_cuda::Engine,
+        collective_genome::{feedback_unit, BYTE_VALUES},
         runner::SourceIdentity,
     };
     use clap::Parser;
@@ -64,6 +65,35 @@ mod benchmark {
         );
         std::str::from_utf8(bytes).context("corpus must be UTF-8")?;
         Ok(())
+    }
+
+    // Account outside timed GPU stages; window boundaries are life boundaries.
+    fn schedule(bytes: &[u8], window: usize) -> Value {
+        let mut units = 0usize;
+        let mut pending_bytes = 0usize;
+        let mut neutral_ticks = 0usize;
+        let mut final_complete_bytes = 0usize;
+        for life in bytes.chunks(window) {
+            let mut position = 0;
+            while position < life.len() {
+                let (width, complete) = feedback_unit(&life[position..]);
+                units += 1;
+                neutral_ticks += width - 1;
+                pending_bytes += if complete { 0 } else { width };
+                position += width;
+                if complete && position == life.len() {
+                    final_complete_bytes += width;
+                }
+            }
+        }
+        let feedback_ticks = 8 * (bytes.len() - pending_bytes);
+        json!({
+            "prediction_bytes":bytes.len(), "units":units, "pending_bytes":pending_bytes,
+            "neutral_prediction_ticks":neutral_ticks,
+            "full_capture_feedback_ticks":feedback_ticks,
+            "full_capture_ticks":feedback_ticks+neutral_ticks,
+            "omittable_final_feedback_ticks":8*final_complete_bytes,
+        })
     }
 
     // Each stage ends with a synchronous public CUDA download. Hashing and
@@ -172,11 +202,15 @@ mod benchmark {
         }
         let development_bpb = bits / development.len() as f64;
         let development_seconds = start.elapsed().as_secs_f64();
+        for (row, chunk) in chunks.iter_mut().zip(development.chunks(chunk_bytes)) {
+            row["schedule"] = schedule(chunk, snapshot.args.window_bytes);
+        }
         Ok((
             [prediction_seconds, controller_seconds, development_seconds],
             json!({
                 "active_bodies":plan.active_rows.len(), "controllers":outputs.len(),
                 "train_bpb":train_bpb, "predictive_advantages":advantages,
+                "train_schedule":schedule(window, window.len()),
                 "predictive_fingerprints":fingerprints,
                 "terminal_sha256":hash(&serde_json::to_vec(&terminal_states)?),
                 "controller_sha256":hash(&serde_json::to_vec(&outputs)?),
@@ -260,6 +294,10 @@ mod benchmark {
             }));
         }
         let report = json!({"schema":SCHEMA,"benchmark":"frozen_quota_ecology_cuda",
+            "protocol":"shared_causal_next_byte_delayed_complete_character_feedback",
+            "byte_values":BYTE_VALUES,"readouts":1,
+            "timing_contract":"read inherited state for the first byte; exactly one synchronous neutral-half tick before each continuation prediction; after all predictions for a complete character, consume its bytes MSB-first, eight ticks per byte; no extra tick between units; malformed bytes reveal singly; valid truncated final prefixes are never revealed, including terminal capture",
+            "schedule_accounting":"per predictive life per member; full capture includes final complete-unit feedback; nonterminal evaluation may omit that feedback only; pending prefixes still receive continuation ticks",
             "synchronization":"wall time through synchronous public GPU downloads; no asynchronous launch timings",
             "scope":"real authenticated corpus and saved genomes; no finish, mutation, births, training or learning claim",
             "reps":args.reps,"warmup":args.warmup,"checkpoints":reports});

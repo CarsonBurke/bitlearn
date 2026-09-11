@@ -99,26 +99,45 @@ fn current_target_and_future_suffix_cannot_change_predictions() {
 }
 
 #[test]
-fn duplicate_is_neutral_until_recruited_and_deletion_is_its_inverse() {
+fn connected_duplication_preserves_output_and_allows_immediate_specialization() {
     let graph = delay();
     let window = BitSlice {
         bytes: &[0b1001_0011, 0b0010_0011],
     };
     let original = trace_cpu(&graph, &window, false, 1).unwrap();
     let mut child = graph.clone();
-    assert!(child.duplicate_node(1, 3)); // Duplicate the output itself.
-    let copy_id = child.nodes[2].id;
-    assert_ne!(copy_id, graph.output);
+    assert!(child.duplicate_node(1, 3));
     assert_eq!(original, trace_cpu(&child, &window, false, 1).unwrap());
     child.nodes[2].q = [1.0; 4];
-    assert_eq!(original, trace_cpu(&child, &window, false, 1).unwrap());
-    child.output = copy_id;
     assert_ne!(original, trace_cpu(&child, &window, false, 1).unwrap());
-    child.output = graph.output;
     assert!(child.delete_node(2));
+    assert_eq!(trace_cpu(&child, &window, false, 1).unwrap(), vec![0.5; 16]);
+    assert!(child.next_id > graph.next_id);
+}
+
+#[test]
+fn duplication_preserves_recurrent_self_edges_and_internal_consumers() {
+    let graph = Graph {
+        nodes: vec![
+            Node {
+                id: 10,
+                sources: [Source::Node(10), Source::Node(20)],
+                q: [0.1, 0.2, 0.8, 0.9],
+                lambda: 0.375,
+                initial: 0.125,
+            },
+            copy(20, Source::Node(10), 0.75),
+        ],
+        output: 20,
+        next_id: 21,
+    };
+    let window = BitSlice { bytes: &[0x5a; 8] };
+    let original = trace_cpu(&graph, &window, false, 1).unwrap();
+    let mut child = graph.clone();
+    assert!(child.duplicate_node(0, 3));
     assert_eq!(original, trace_cpu(&child, &window, false, 1).unwrap());
-    assert_eq!(child.nodes, graph.nodes);
-    assert!(child.next_id > graph.next_id); // Never resurrect a deleted identity.
+    child.nodes[1].q = [1.0; 4];
+    assert_ne!(original, trace_cpu(&child, &window, false, 1).unwrap());
 }
 
 #[test]
@@ -132,9 +151,9 @@ fn deletion_leaves_dangling_sources_and_output_neutral() {
     assert_eq!(trace_cpu(&graph, &window, false, 1).unwrap(), vec![0.5; 8]);
     assert_eq!(graph.nodes[0].sources[0], Source::Node(10));
     assert!(graph.duplicate_node(0, 8));
-    graph.nodes[1].q = [1.0; 4];
+    assert_eq!(graph.nodes[1].sources[0], Source::Node(10));
     assert_eq!(trace_cpu(&graph, &window, false, 1).unwrap(), vec![0.5; 8]);
-    assert!(graph.delete_node(0)); // Now the output ID is also dangling.
+    assert!(graph.delete_node(1)); // The redirected output ID is now dangling.
     assert_eq!(trace_cpu(&graph, &window, false, 1).unwrap(), vec![0.5; 8]);
     assert!(!graph.delete_node(0)); // At least one node survives.
     graph.validate(8).unwrap();

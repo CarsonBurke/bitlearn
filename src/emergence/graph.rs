@@ -1,8 +1,8 @@
 //! Recurrent soft-logic graphs with inherited parameters and life-local state.
 //!
 //! Initialization is structure-blind: each q and initial h is independently
-//! `0.5 + U[-0.01, 0.01)`, lambda is `U[0, 1)`, and both sources and the output
-//! are sampled uniformly from their allowed choices. There is no planted circuit.
+//! `0.5 + U[-0.01, 0.01)`, lambda is `U[0, 1)`, and the output is uniform
+//! over nodes. Source kind is uniform before its address. No circuit is planted.
 //! A tick reads only the previous tick's h and the previous target bit (0.5 at
 //! reset). All nodes commit synchronously, then the output is scored, then the
 //! target becomes the next input. CPU execution is a correctness reference only.
@@ -131,30 +131,56 @@ impl Graph {
     }
 
     fn random_source(&self, rng: &mut impl Rng) -> Source {
-        match rng.gen_range(0..self.nodes.len() + 4) {
-            i if i < self.nodes.len() => Source::Node(self.nodes[i].id),
-            i if i == self.nodes.len() => Source::PreviousInput,
-            i if i == self.nodes.len() + 1 => Source::Zero,
-            i if i == self.nodes.len() + 2 => Source::Half,
-            _ => Source::One,
+        match rng.gen_range(0..3) {
+            0 => Source::Node(self.nodes[rng.gen_range(0..self.nodes.len())].id),
+            1 => Source::PreviousInput,
+            _ => match rng.gen_range(0..3) {
+                0 => Source::Zero,
+                1 => Source::Half,
+                _ => Source::One,
+            },
         }
     }
 
-    /// Duplicate without redirecting any edge or output. Even a self-edge still
-    /// names the original. The copy is phenotypically neutral until recruited.
+    /// Clone exact dynamics and split consumers between equal-valued identities.
+    /// Synchronous recurrence preserves every output until either copy diverges.
     pub fn duplicate_node(&mut self, index: usize, max_nodes: usize) -> bool {
+        self.duplicate_node_with_consumers(index, max_nodes, true, std::iter::empty())
+    }
+
+    /// The enclosing genome supplies every external read; collective heads
+    /// replace the standalone scalar output rather than treating it as active.
+    pub(super) fn duplicate_node_with_consumers<'a>(
+        &mut self,
+        index: usize,
+        max_nodes: usize,
+        scalar_output: bool,
+        consumers: impl Iterator<Item = &'a mut u64>,
+    ) -> bool {
         if index >= self.nodes.len() || self.nodes.len() >= max_nodes || self.next_id == u64::MAX {
             return false;
         }
         let mut copy = self.nodes[index].clone();
+        let mut split = ConsumerSplit::new(copy.id, self.next_id);
         copy.id = self.next_id;
         self.next_id += 1;
         self.nodes.insert(index + 1, copy);
+        for source in self.nodes.iter_mut().flat_map(|node| &mut node.sources) {
+            if let Source::Node(id) = source {
+                split.redirect(id);
+            }
+        }
+        if scalar_output {
+            split.redirect(&mut self.output);
+        }
+        for id in consumers {
+            split.redirect(id);
+        }
         true
     }
 
-    /// Inverse structural operation; surviving IDs never move. Dangling sources
-    /// and a dangling output resolve to 0.5, never to a neighboring node.
+    /// Surviving IDs never move. Dangling sources and a dangling output resolve
+    /// to 0.5, never to a neighboring node. Deletion is not duplication's inverse.
     pub fn delete_node(&mut self, index: usize) -> bool {
         if self.nodes.len() <= 1 || index >= self.nodes.len() {
             return false;
@@ -217,6 +243,32 @@ impl Graph {
             } else {
                 self.delete_node(i);
             }
+        }
+    }
+}
+
+/// Alternate matching consumers only; unrelated and dangling IDs stay untouched.
+pub(super) struct ConsumerSplit {
+    original: u64,
+    copy: u64,
+    redirect_next: bool,
+}
+
+impl ConsumerSplit {
+    pub(super) fn new(original: u64, copy: u64) -> Self {
+        Self {
+            original,
+            copy,
+            redirect_next: true,
+        }
+    }
+
+    pub(super) fn redirect(&mut self, id: &mut u64) {
+        if *id == self.original {
+            if self.redirect_next {
+                *id = self.copy;
+            }
+            self.redirect_next = !self.redirect_next;
         }
     }
 }
@@ -397,5 +449,36 @@ pub fn evaluate_windowed_cuda(
     {
         let _ = (graphs, mask_input);
         anyhow::bail!("soft-logic graph evaluation requires the cuda feature")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn input_source_kind_does_not_depend_on_graph_size() {
+        fn kind(source: Source) -> i32 {
+            match source {
+                Source::Node(_) => 0,
+                Source::PreviousInput => 1,
+                _ => 2,
+            }
+        }
+        let small = Graph::random(&mut StdRng::seed_from_u64(9), 1);
+        let large = Graph::random(&mut StdRng::seed_from_u64(10), 1024);
+        for seed in 0..128 {
+            let mut expected_rng = StdRng::seed_from_u64(seed);
+            let expected = expected_rng.gen_range(0..3);
+            assert_eq!(
+                kind(small.random_source(&mut StdRng::seed_from_u64(seed))),
+                expected
+            );
+            assert_eq!(
+                kind(large.random_source(&mut StdRng::seed_from_u64(seed))),
+                expected
+            );
+        }
     }
 }
