@@ -575,18 +575,17 @@ mod diagnostic {
             fs::read(&checkpoint).with_context(|| format!("reading {}", checkpoint.display()))?;
         let saved = read_snapshot(&checkpoint)?;
         let args = &saved.args;
-        // Participation is checkpoint phenotype, not a fresh controller decision.
+        // Every living organism participates; evaluation never ticks controllers.
         let population: Vec<Member> = saved
             .ecology
             .organisms
             .iter()
-            .filter(|organism| organism.awake)
             .map(|organism| organism.genome.predictor.clone())
             .collect();
         let largest_life = args.window_bytes.max(WINDOW) as u128;
         let working =
             largest_life * population.len() as u128 * ((BYTE_VALUES as u128 + 1) * 4 + 16)
-                + largest_life * 16
+                + largest_life * 24
                 + population.len() as u128 * args.memory_bytes as u128 * 2;
         ensure!(
             working <= (args.gpu_memory_bytes / 16 * 15) as u128,
@@ -793,8 +792,8 @@ mod diagnostic {
             "lookahead_bytes":LOOKAHEAD_BYTES,
             "byte_values":BYTE_VALUES,
             "timing":"initial four 256-way forecasts and byte authorities read initial graph state without ticks; consume d frozen forecasts for each complete codepoint, reveal all d input bytes MSB-first, retain 4-d forecasts exactly, append horizon heads 4-d..3; invalid/truncated fragments are single-byte units",
-            "split":"development, already used to choose a whole-ecology champion with a frozen awake guild",
-            "selection":"none in diagnostic: frozen awake mask, genomes, controllers and balances; no lifecycle tick, funding, mutation or evolutionary update",
+            "split":"development, already used to choose a whole-ecology champion with a frozen living guild",
+            "selection":"none in diagnostic: frozen genomes and controllers; no lifecycle tick, selection, mutation or evolutionary update",
             "intervention":"only prefix source input differs; identical initial state and true query source bytes/targets; each prefix bit is intervened on; codepoint boundaries follow input, never targets; commitments prevent own-character leakage; query evidence may first affect forecasts one to four bytes beyond the query boundary depending on a crossing codepoint; prefix targets are never scored",
             "authority":"saved args.authority determines normal collective mixing; evolved life-local readouts remain frozen-genotype dynamics, not diagnostic weight fitting",
             "benefit_sign":"positive neutral-minus-correct or mismatch-minus-correct means correct prefix helps",

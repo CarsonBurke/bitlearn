@@ -1,4 +1,4 @@
-//! Frozen schema-5 ecology CUDA workload; queue through mlq, never a training run.
+//! Frozen schema-6 quota ecology CUDA workload; queue through mlq, never a training run.
 //! cargo run --release --example collective_bench -- --run-dir RUN --corpus TRAIN
 //!     --reps 5 --output ecology-bench.json
 #[cfg(not(feature = "cuda"))]
@@ -65,7 +65,7 @@ mod benchmark {
 
     // Each stage ends with a synchronous public CUDA download. Hashing and
     // diagnostic terminal downloads are outside the timed production stages.
-    // prepare/income operate on a disposable clone; finish/mutation are NOT run.
+    // prepare/selection operate on a disposable clone; finish/mutation are NOT run.
     fn workload(
         engine: &mut Engine,
         snapshot: &Snapshot,
@@ -81,17 +81,17 @@ mod benchmark {
             .map(|&row| &ecology.organisms[row].genome.predictor)
             .collect();
         let start = Instant::now();
-        let (train_bpb, credits, terminal) = if bodies.is_empty() {
+        let (train_bpb, advantages, terminal) = if bodies.is_empty() {
             (8.0, Vec::new(), None)
         } else {
             let (predictions, terminal) =
                 engine.predict_terminal(&bodies, snapshot.args.evolved_authority(), window)?;
             let mixture = engine.mixture(predictions)?;
             let bpb = engine.loss(&mixture)?;
-            let credits = engine.compression_credits(&mixture)?;
+            let advantages = engine.predictive_advantages(&mixture)?;
             // Fingerprints are collected separately below so their reduction is
             // not charged to predictive work.
-            (bpb, credits, Some((terminal, mixture)))
+            (bpb, advantages, Some((terminal, mixture)))
         };
         let prediction_seconds = start.elapsed().as_secs_f64();
         drop(bodies);
@@ -101,24 +101,7 @@ mod benchmark {
             Vec::new()
         };
         let terminal = terminal.map(|(terminal, _mixture)| terminal);
-        let credit_sum: f64 = credits.iter().sum();
-        let additivity_residual = credit_sum - (8.0 - train_bpb);
-        ensure!(
-            additivity_residual.abs() <= 1e-8 * credit_sum.abs().max(8.0),
-            "compression credit does not conserve collective log gain"
-        );
-        let paid_balance = ecology.total_balance();
-        let _income = ecology.distribute_income(&cfg, &plan, &credits)?;
-        let income = ecology.total_balance() - paid_balance;
-        let expected_income = if credits.iter().any(|&credit| credit > 0.0) {
-            cfg.resource_supply
-        } else {
-            0.0
-        };
-        ensure!(
-            (income - expected_income).abs() <= 1e-10 * paid_balance.max(expected_income).max(1.0),
-            "resource supply allocation failed"
-        );
+        let _selection = ecology.record_advantages(&cfg, &plan, &advantages)?;
         let sensors = ecology.sensors(&cfg);
         let mut body_rows = vec![None; ecology.organisms.len()];
         for (body_row, &organism) in plan.active_rows.iter().enumerate() {
@@ -155,13 +138,12 @@ mod benchmark {
         };
         drop(terminal);
 
-        // Ordinary evaluation: frozen saved awake mask, no paid-activity changes,
+        // Ordinary evaluation: the frozen living guild, without controller ticks,
         // complete development including its short final life and chunk.
         let guild: Vec<_> = snapshot
             .ecology
             .organisms
             .iter()
-            .filter(|o| o.awake)
             .map(|o| &o.genome.predictor)
             .collect();
         let chunk_bytes = snapshot.args.evaluation_chunk_bytes(guild.len())?;
@@ -196,15 +178,14 @@ mod benchmark {
         Ok((
             [prediction_seconds, controller_seconds, development_seconds],
             json!({
-                "active_bodies":plan.active_rows.len(), "surviving_controllers":outputs.len(),
-                "dormant_controllers":body_rows.iter().filter(|row| row.is_none()).count(),
-                "train_bpb":train_bpb, "credits":credits, "credit_additivity_residual":additivity_residual,
-                "income":income, "predictive_fingerprints":fingerprints,
+                "active_bodies":plan.active_rows.len(), "controllers":outputs.len(),
+                "train_bpb":train_bpb, "predictive_advantages":advantages,
+                "predictive_fingerprints":fingerprints,
                 "terminal_sha256":hash(&serde_json::to_vec(&terminal_states)?),
                 "controller_sha256":hash(&serde_json::to_vec(&outputs)?),
                 "development_bpb":development_bpb, "development_chunks":chunks,
                 "development_chunk_bytes":chunk_bytes, "development_bytes":development.len(),
-                "development_awake":guild.len(),
+                "development_population":guild.len(),
                 "final_life_bytes":(development.len()-1)%snapshot.args.window_bytes+1,
             }),
         ))
@@ -274,12 +255,12 @@ mod benchmark {
                     "round":snapshot.ecology.round, "train":snapshot.train, "development":snapshot.development,
                     "window_offset":args.offset,"window_bytes":window.len(),"window_sha256":window_hash},
                 "correctness":reference,
-                "timing":{"stages":["terminal_prediction_mixture_loss_credits", "all_survivor_controllers", "full_development"],
+                "timing":{"stages":["terminal_prediction_mixture_loss_advantages", "all_controllers", "full_development"],
                     "samples_seconds":samples,
                     "mean_seconds":(0..3).map(|stage| samples.iter().map(|sample|sample[stage]).sum::<f64>()/args.reps as f64).collect::<Vec<_>>()}
             }));
         }
-        let report = json!({"schema":SCHEMA,"benchmark":"frozen_resource_ecology_cuda",
+        let report = json!({"schema":SCHEMA,"benchmark":"frozen_quota_ecology_cuda",
             "synchronization":"wall time through synchronous public GPU downloads; no asynchronous launch timings",
             "scope":"real authenticated corpus and saved genomes; no finish, mutation, births, training or learning claim",
             "reps":args.reps,"warmup":args.warmup,"checkpoints":reports});

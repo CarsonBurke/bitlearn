@@ -36,7 +36,7 @@ const FUNCTIONS: &[&str] = &[
     "collective_gather",
     "collective_fingerprints",
     "collective_equal",
-    "collective_credits",
+    "collective_advantages",
     "collective_life",
 ];
 
@@ -601,7 +601,7 @@ impl Engine {
         ))
     }
 
-    /// CUDA-only recurrent lifecycle tick and action decoding. Dormant predictor
+    /// CUDA-only recurrent lifecycle tick and action decoding. Uncaptured predictor
     /// sources are neutral; callers validate their full ecological genomes.
     pub fn life_actions(
         &mut self,
@@ -622,8 +622,8 @@ impl Engine {
         );
         ensure!(
             MAX_LIFE_NODES == 32
-                && SENSOR_COUNT == 8
-                && CONTROL_COUNT == 9
+                && SENSOR_COUNT == 6
+                && CONTROL_COUNT == 7
                 && MAX_LIFE_NODES <= self.runtime.max_threads
                 && 2 * MAX_LIFE_NODES * std::mem::size_of::<f32>() <= self.runtime.max_shared_bytes,
             "lifecycle CUDA ABI or launch limits differ"
@@ -649,7 +649,7 @@ impl Engine {
             );
             let body = if let Some(index) = body_rows[row] {
                 let terminal = terminal
-                    .ok_or_else(|| anyhow!("awake lifecycle row requires terminal states"))?;
+                    .ok_or_else(|| anyhow!("mapped lifecycle row requires terminal states"))?;
                 ensure!(
                     index < terminal.node_ids.len() && index <= i32::MAX as usize,
                     "lifecycle terminal row out of range"
@@ -826,15 +826,16 @@ impl Engine {
             .collect()
     }
 
-    /// Full-context baseline-anchored per-row credits, reduced entirely on device.
-    pub fn compression_credits(&mut self, mixture: &Mixture) -> Result<Vec<f64>> {
+    /// Full-context per-row loss without this voter minus guild loss, in bpb.
+    /// Empty/abstaining leave-one-out guilds predict uniform8. Not additive.
+    pub fn predictive_advantages(&mut self, mixture: &Mixture) -> Result<Vec<f64>> {
         let predictions = &mixture.predictions;
         let (tiles, launch) = self.prepare_reduction(predictions.n_bytes(), predictions.len())?;
         let function = self
             .runtime
             .dev
-            .get_func(MODULE, "collective_credits")
-            .ok_or_else(|| anyhow!("missing collective credit kernel"))?;
+            .get_func(MODULE, "collective_advantages")
+            .ok_or_else(|| anyhow!("missing collective advantage kernel"))?;
         unsafe {
             function.launch(
                 launch,
@@ -842,13 +843,15 @@ impl Engine {
                     &predictions.traces,
                     &predictions.authorities,
                     &mixture.sums,
+                    &mixture.residuals,
                     &predictions.corpus.device,
                     self.partials.as_mut().unwrap(),
                     predictions.n_bytes() as u64,
+                    predictions.len() as i32,
                 ),
             )
         }
-        .context("attributing collective compression credits")?;
+        .context("scoring collective predictive advantages")?;
         self.finish_reduction(tiles, predictions.len(), predictions.n_bytes())
     }
 
@@ -874,19 +877,15 @@ impl Engine {
         );
         let n_bytes = predictions.n_bytes();
         let count = n_bytes
-            .checked_mul(2)
+            .checked_mul(3)
             .filter(|&count| count.checked_mul(8).is_some())
             .ok_or_else(|| anyhow!("collective sum size overflow"))?;
         let sums = unsafe { self.runtime.dev.alloc::<f64>(count) }?;
-        let residual_count = if predictions.evolved {
-            count
-                .checked_mul(predictions.rows)
-                .filter(|&count| count.checked_mul(8).is_some())
-                .ok_or_else(|| anyhow!("collective residual size overflow"))?
-        } else {
-            1
-        };
-        // The uniform kernel never dereferences this one-element residual buffer.
+        let residual_count = n_bytes
+            .checked_mul(2)
+            .and_then(|count| count.checked_mul(predictions.rows))
+            .filter(|&count| count.checked_mul(8).is_some())
+            .ok_or_else(|| anyhow!("collective residual size overflow"))?;
         let residuals = unsafe { self.runtime.dev.alloc::<f64>(residual_count) }?;
         let mut mixture = Mixture {
             predictions,
@@ -915,7 +914,6 @@ impl Engine {
                     &mut mixture.residuals,
                     predictions.n_bytes() as u64,
                     predictions.rows as i32,
-                    predictions.evolved as i32,
                 ),
             )
         }
@@ -1483,7 +1481,7 @@ impl Engine {
     pub fn download_authority_sums(&self, mixture: &Mixture) -> Result<Vec<f64>> {
         self.runtime
             .dev
-            .dtoh_sync_copy(&mixture.sums.slice(mixture.predictions.n_bytes()..))
+            .dtoh_sync_copy(&mixture.sums.slice(mixture.n_bytes()..2 * mixture.n_bytes()))
             .context("downloading collective total-authority fixture")
     }
 }

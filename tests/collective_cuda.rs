@@ -272,7 +272,7 @@ fn inferior_individual_is_useful_until_its_strategy_is_abundant() {
     near(revised[0], 0.0, 1e-14);
     assert!(
         revised[1] < 0.0,
-        "refresh credit after replacing another resident"
+        "refresh replacement gain after replacing another resident"
     );
 }
 

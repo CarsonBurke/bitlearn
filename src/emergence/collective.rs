@@ -1,5 +1,5 @@
-//! Overlapping, resource-funded collective lives. Only CUDA performs inference.
-//! Development observes a frozen awake guild; it never funds or advances life.
+//! Free births and prediction-driven turnover under a population quota.
+//! Development observes a frozen guild; it never advances ecological state.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,7 @@ use super::collective_ecology::{Ecology, EcologyConfig};
 use super::collective_life::{EcologicalGenome, MAX_LIFE_NODES};
 use super::runner::SourceIdentity;
 
-pub const SCHEMA: u32 = 5;
+pub const SCHEMA: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,7 +23,7 @@ pub enum AuthorityMode {
 
 #[derive(Args, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunArgs {
-    /// Raw UTF-8 training file; resource income uses this split only.
+    /// Raw UTF-8 training file; predictive selection uses this split only.
     #[arg(long)]
     pub train: PathBuf,
     /// Distinct raw UTF-8 development file, scored in its entirety.
@@ -34,15 +34,9 @@ pub struct RunArgs {
     pub run_dir: PathBuf,
     #[arg(long, default_value_t = 64)]
     pub initial_population: usize,
-    /// Safety ceiling, not a target population or a replacement tournament.
+    /// Population quota; a birth at capacity displaces a sampled incumbent.
     #[arg(long, default_value_t = 1024)]
     pub max_population: usize,
-    /// Fixed purchasing-power supply per round; unearned supply is discarded.
-    #[arg(long, default_value_t = 64.0)]
-    pub resource_supply: f64,
-    /// Founder endowment in multiples of its own awake-round cost.
-    #[arg(long, default_value_t = 8.0)]
-    pub initial_reserve: f64,
     #[arg(long, default_value_t = 8192)]
     pub window_bytes: usize,
     #[arg(long, default_value_t = 32)]
@@ -94,8 +88,6 @@ impl RunArgs {
             max_body_nodes: self.max_body_nodes(),
             memory_bytes: self.memory_bytes,
             window_bytes: self.window_bytes,
-            resource_supply: self.resource_supply,
-            initial_reserve: self.initial_reserve,
         }
     }
 
@@ -106,25 +98,25 @@ impl RunArgs {
             * (12 * 1024 + 40 * self.max_body_nodes() as u128 + 40 * MAX_LIFE_NODES as u128 + 512)
     }
 
-    fn byte_working_set(&self, awake: usize) -> u128 {
-        // Trace + authority, optional leave-one-out residuals, mixture sums.
+    fn byte_working_set(&self, population: usize) -> u128 {
+        // Trace + authority, stable leave-one-out residuals and mixture sums.
         // One f64 per row-byte conservatively covers tiled reduction scratch.
-        awake as u128 * (1028 + 8 + if self.evolved_authority() { 16 } else { 0 }) + 16
+        population as u128 * (1028 + 8 + 16) + 24
     }
 
-    pub fn evaluation_chunk_bytes(&self, awake: usize) -> Result<usize> {
+    pub fn evaluation_chunk_bytes(&self, population: usize) -> Result<usize> {
         ensure!(self.window_bytes > 0, "window_bytes must be positive");
         ensure!(
-            awake <= self.max_population,
-            "awake population exceeds capacity"
+            population <= self.max_population,
+            "population exceeds quota"
         );
         let usable = (self.gpu_memory_bytes as u128 * 15 / 16)
             .checked_sub(self.staging_bytes())
             .context("GPU budget cannot hold parameter staging")?;
-        let per_life = self.byte_working_set(awake) * self.window_bytes as u128;
+        let per_life = self.byte_working_set(population) * self.window_bytes as u128;
         let lives = (usable / per_life)
             .min(i32::MAX as u128 / self.window_bytes as u128)
-            .min(i32::MAX as u128 / (7 * awake.max(1) as u128));
+            .min(i32::MAX as u128 / (7 * population.max(1) as u128));
         ensure!(
             lives > 0,
             "GPU budget cannot hold one complete scoring life"
@@ -186,7 +178,7 @@ impl RunArgs {
             + 4 * self.max_population as u128 * self.max_body_nodes() as u128;
         ensure!(
             training <= self.gpu_memory_bytes as u128 * 15 / 16,
-            "GPU budget cannot hold the maximum awake guild and terminal states"
+            "GPU budget cannot hold the population quota and terminal states"
         );
         Ok(())
     }
@@ -364,7 +356,7 @@ mod runtime {
     use serde_json::{json, Value};
 
     use super::super::collective_cuda::Engine;
-    use super::super::collective_ecology::{awake_cost, RoundOutcome};
+    use super::super::collective_ecology::RoundOutcome;
     use super::super::collective_life::{LifeOutput, CONTROL_COUNT};
     use super::super::runner::{atomic_json, identity, load_source, lock_run};
     use super::*;
@@ -385,38 +377,32 @@ mod runtime {
         development_evaluations: u64,
         development_bytes: u64,
         births: u64,
-        starvation_deaths: u64,
-        programmed_deaths: u64,
+        competitive_deaths: u64,
+        independent_deaths: u64,
         interrupted_rounds: u64,
-        founder_endowment: f64,
-        income: f64,
-        maintenance: f64,
-        construction: f64,
-        death_discarded: f64,
+        founders: u64,
         elapsed_seconds: f64,
     }
 
     impl Counters {
         fn validate(&self, ecology: &Ecology) -> Result<()> {
-            let amounts = [
-                self.founder_endowment,
-                self.income,
-                self.maintenance,
-                self.construction,
-                self.death_discarded,
-                self.elapsed_seconds,
-            ];
             ensure!(
-                amounts.iter().all(|v| v.is_finite() && *v >= 0.0),
-                "invalid accumulated counters"
+                self.elapsed_seconds.is_finite() && self.elapsed_seconds >= 0.0,
+                "invalid accumulated elapsed time"
             );
-            let available = self.founder_endowment + self.income;
-            let accounted = ecology.total_balance()
-                + self.maintenance
-                + self.construction
-                + self.death_discarded;
-            ensure!((available - accounted).abs() <= 1e-10 * available.max(accounted).max(1.0),
-                "cumulative resource conservation failed: supplied {available}, accounted {accounted}");
+            let born = self
+                .founders
+                .checked_add(self.births)
+                .context("birth counter overflow")?;
+            let deaths = self
+                .competitive_deaths
+                .checked_add(self.independent_deaths)
+                .context("death counter overflow")?;
+            ensure!(
+                born.checked_sub(deaths) == Some(ecology.organisms.len() as u64)
+                    && born == ecology.next_id,
+                "cumulative population accounting failed"
+            );
             Ok(())
         }
 
@@ -433,12 +419,8 @@ mod runtime {
             self.forecast_distributions += outcome.active as u64 * bytes as u64;
             self.lifecycle_ticks += controllers as u64;
             self.births += outcome.births as u64;
-            self.starvation_deaths += outcome.starvation_deaths as u64;
-            self.programmed_deaths += outcome.programmed_deaths as u64;
-            self.income += outcome.income;
-            self.maintenance += outcome.maintenance;
-            self.construction += outcome.construction;
-            self.death_discarded += outcome.death_discarded;
+            self.competitive_deaths += outcome.competitive_deaths as u64;
+            self.independent_deaths += outcome.independent_deaths as u64;
         }
     }
 
@@ -528,7 +510,6 @@ mod runtime {
             .ecology
             .organisms
             .iter()
-            .filter(|o| o.awake)
             .map(|o| &o.genome.predictor)
             .collect();
         if bodies.is_empty() {
@@ -581,11 +562,7 @@ mod runtime {
         let mean = |sum: f64| if n == 0 { 0.0 } else { sum / n as f64 };
         json!({
             "population": n,
-            "awake": ecology.organisms.iter().filter(|o| o.awake).count(),
-            "balance": ecology.total_balance(),
-            "mean_balance": mean(ecology.total_balance()),
             "mean_age": mean(ecology.organisms.iter().map(|o| ecology.round as f64 - o.born_at).sum()),
-            "mean_runway": mean(ecology.organisms.iter().map(|o| o.balance / awake_cost(&o.genome, args.window_bytes)).sum()),
             "mean_predictor_nodes": mean(ecology.organisms.iter().map(|o| o.genome.predictor.graph.nodes.len() as f64).sum()),
             "mean_lifecycle_nodes": mean(ecology.organisms.iter().map(|o| o.genome.life.nodes.len() as f64).sum()),
             "logical_storage_bytes": ecology.organisms.iter().map(|o| o.genome.memory_bytes()).sum::<usize>(),
@@ -605,7 +582,7 @@ mod runtime {
                 tb.add_scalar(&format!("collective/{key}"), v, step)?;
             }
         }
-        for group in ["ecology", "resources", "actions", "timing", "credits"] {
+        for group in ["ecology", "turnover", "actions", "timing", "advantage"] {
             if let Some(fields) = value.get(group).and_then(Value::as_object) {
                 for (key, v) in fields {
                     if let Some(v) = v.as_f64() {
@@ -638,9 +615,7 @@ mod runtime {
             }
         }
         let names = [
-            "activity",
-            "birth_rate",
-            "investment",
+            "birth_weight",
             "mutation_events",
             "structural_probability",
             "death_probability",
@@ -687,26 +662,21 @@ mod runtime {
             .collect();
         let nodes = bodies.iter().map(|m| m.graph.nodes.len() as u64).sum();
         let prediction_start = Instant::now();
-        let (train_bpb, credits, terminal) = if bodies.is_empty() {
+        let (train_bpb, advantages, terminal) = if bodies.is_empty() {
             (8.0, Vec::new(), None)
         } else {
             let (predictions, terminal) =
                 engine.predict_terminal(&bodies, args.evolved_authority(), window)?;
             let mixture = engine.mixture(predictions)?;
             let loss = engine.loss(&mixture)?;
-            let credits = engine.compression_credits(&mixture)?;
-            (loss, credits, Some(terminal))
+            let advantages = engine.predictive_advantages(&mixture)?;
+            (loss, advantages, Some(terminal))
         };
         let prediction_seconds = prediction_start.elapsed().as_secs_f64();
         if expired(start, args) {
             return Ok(None);
         }
-        let credit_sum: f64 = credits.iter().sum();
-        ensure!(
-            (credit_sum - (8.0 - train_bpb)).abs() <= 1e-8 * credit_sum.abs().max(8.0),
-            "CUDA compression attribution does not conserve collective log gain"
-        );
-        let income = ecology.distribute_income(&cfg, &plan, &credits)?;
+        let selection = ecology.record_advantages(&cfg, &plan, &advantages)?;
         let sensors = ecology.sensors(&cfg);
         let mut body_rows = vec![None; ecology.organisms.len()];
         for (row, &organism) in plan.active_rows.iter().enumerate() {
@@ -729,7 +699,7 @@ mod runtime {
         if expired(start, args) {
             return Ok(None);
         }
-        let outcome = ecology.finish(&cfg, plan, income, &outputs, args.seed)?;
+        let outcome = ecology.finish(&cfg, plan, selection, &outputs, args.seed)?;
         let mut next = Snapshot {
             ecology,
             development_bpb: None,
@@ -759,28 +729,45 @@ mod runtime {
             counters.development_bytes += development.len() as u64;
         }
         counters.validate(&next.ecology)?;
+        let mut rank_sums = [0.0; 3];
+        let mut event_counts = [0usize; 3];
+        for event in &outcome.events {
+            let index = match event.reason.as_str() {
+                "birth" => 0,
+                "competitive_death" => 1,
+                "independent_death" => 2,
+                _ => continue,
+            };
+            rank_sums[index] += event.predictive_rank;
+            event_counts[index] += 1;
+        }
+        let mean_ranks: [Option<f64>; 3] = std::array::from_fn(|i| {
+            (event_counts[i] > 0).then(|| rank_sums[i] / event_counts[i] as f64)
+        });
         let record = json!({
             "kind": "round", "round": next.ecology.round,
             "training_window_offset": offset, "training_window_bytes": window.len(),
             "collective_train_bpb": train_bpb,
             "collective_development_bpb": next.development_bpb,
             "ecology": summary(&next.ecology, args),
-            "resources": {
-                "active": outcome.active, "dormant": outcome.dormant,
-                "income": outcome.income, "unclaimed_supply": outcome.unclaimed_supply,
-                "maintenance": outcome.maintenance, "construction": outcome.construction,
-                "death_discarded": outcome.death_discarded,
-                "balance_before": outcome.balance_before, "balance_after": outcome.balance_after,
-                "conservation_residual": outcome.balance_after - (outcome.balance_before + outcome.income
-                    - outcome.maintenance - outcome.construction - outcome.death_discarded),
-                "births": outcome.births, "starvation_deaths": outcome.starvation_deaths,
-                "programmed_deaths": outcome.programmed_deaths,
-                "blocked_capacity": outcome.blocked_capacity, "blocked_funding": outcome.blocked_funding,
+            "turnover": {
+                "evaluated": outcome.active,
+                "births": outcome.births, "competitive_deaths": outcome.competitive_deaths,
+                "independent_deaths": outcome.independent_deaths,
                 "blocked_maturity": outcome.blocked_maturity, "blocked_cooldown": outcome.blocked_cooldown,
+                "population_before": outcome.population_before,
+                "population_after": outcome.population_after,
+                "birth_parent_mean_rank": mean_ranks[0],
+                "competitive_death_mean_rank": mean_ranks[1],
+                "independent_death_mean_rank": mean_ranks[2],
             },
-            "credits": {"sum": credit_sum, "additivity_residual": credit_sum - (8.0 - train_bpb),
-                "positive": credits.iter().filter(|v| **v > 0.0).count(),
-                "negative": credits.iter().filter(|v| **v < 0.0).count()},
+            "advantage": {
+                "mean_bpb": if advantages.is_empty() { 0.0 } else { advantages.iter().sum::<f64>() / advantages.len() as f64 },
+                "min_bpb": advantages.iter().copied().reduce(f64::min),
+                "max_bpb": advantages.iter().copied().reduce(f64::max),
+                "positive": advantages.iter().filter(|v| **v > 0.0).count(),
+                "negative": advantages.iter().filter(|v| **v < 0.0).count(),
+            },
             "actions": action_summary(&outputs),
             "timing": {"prediction_seconds": prediction_seconds, "controller_seconds": controller_seconds,
                 "development_seconds": development_start.elapsed().as_secs_f64()},
@@ -833,7 +820,7 @@ mod runtime {
                 line(
                     &mut events,
                     &json!({"kind":"founder", "round":0, "time":0.0,
-                    "organism_id":organism.id, "parent_id":null, "endowment":organism.balance}),
+                    "organism_id":organism.id, "parent_id":null}),
                 )?;
             }
             line(
@@ -971,7 +958,7 @@ mod runtime {
             .collect();
         let ecology = Ecology::new(genomes, &args.ecology_config())?;
         let counters = Counters {
-            founder_endowment: ecology.total_balance(),
+            founders: ecology.organisms.len() as u64,
             ..Counters::default()
         };
         let mut snapshot = Snapshot {
@@ -988,9 +975,8 @@ mod runtime {
         let manifest = json!({"schema":SCHEMA, "args":snapshot.args,
             "train":snapshot.train, "development":snapshot.development,
             "provenance":snapshot.provenance,
-            "resource_unit_semantic_work":super::super::collective_life::REFERENCE_WORK,
-            "selection":"resource-funded births; starvation/programmed death; no quality admission",
-            "evaluation":"full development, frozen awake guild, independent predictive lives",
+            "selection":"free birth; guild-relative leave-one-out advantage; bounded rank-biased reproduction and mortality; no quality admission",
+            "evaluation":"full development, frozen living guild, independent predictive lives",
             "created_unix":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()});
         atomic_json(&snapshot.args.run_dir.join("manifest.json"), &manifest)?;
         evolve(
@@ -1100,7 +1086,6 @@ mod runtime {
             serde_json::to_string(&json!({"schema":SCHEMA,
             "collective_bpb":bpb, "scored_bytes":bytes.len(), "source":source,
             "population":snapshot.ecology.organisms.len(),
-            "awake":snapshot.ecology.organisms.iter().filter(|o| o.awake).count(),
             "round":snapshot.ecology.round, "state_sha256":snapshot.state_sha256,
             "provenance":snapshot.provenance, "read_only":true,
             "ecology_advanced":false, "fresh_test":fresh_test}))?

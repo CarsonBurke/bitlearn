@@ -19,7 +19,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Run resource-funded collective ecology with state-dependent lives (CUDA only).
+    /// Run prediction-driven collective ecology with free births and a population quota (CUDA only).
     Collective(bitlearn::emergence::collective::RunArgs),
     /// Resume the complete ecology, optionally extending its round target.
     CollectiveResume {

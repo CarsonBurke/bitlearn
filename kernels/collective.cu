@@ -155,30 +155,38 @@ __device__ __forceinline__ double observed(const float* traces, uint64_t sample,
 // Positive prefix/suffix accumulation avoids subtracting nearly equal totals.
 extern "C" __global__ void collective_sum(
     const float* traces, const float* authorities, const uint8_t* bytes,
-    double* sums, double* residuals, uint64_t n_bytes, int rows, int evolved
+    double* sums, double* residuals, uint64_t n_bytes, int rows
 ) {
     const uint64_t matrix = uint64_t(rows) * n_bytes;
     for (uint64_t byte = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          byte < n_bytes; byte += uint64_t(gridDim.x) * blockDim.x) {
         double q = 0.0, a = 0.0;
+        double common = NAN;
+        bool identical = true;
         for (int row = 0; row < rows; ++row) {
             const uint64_t i = uint64_t(row) * n_bytes + byte;
-            if (evolved) { residuals[i] = q; residuals[matrix + i] = a; }
+            residuals[i] = q; residuals[matrix + i] = a;
             const double weight = authorities[i];
-            q += weight * observed(traces, i, bytes[byte]);
+            const double p = observed(traces, i, bytes[byte]);
+            if (weight != 0.0) {
+                if (a == 0.0) common = p;
+                else identical &= common == p;
+            }
+            q += weight * p;
             a += weight;
         }
         sums[byte] = q;
         sums[n_bytes + byte] = a;
-        if (evolved) {
-            q = 0.0; a = 0.0;
-            for (int row = rows - 1; row >= 0; --row) {
-                const uint64_t i = uint64_t(row) * n_bytes + byte;
-                residuals[i] += q; residuals[matrix + i] += a;
-                const double weight = authorities[i];
-                q += weight * observed(traces, i, bytes[byte]);
-                a += weight;
-            }
+        // Exact equality, not a tolerance: duplicate votes have no marginal
+        // effect even if their weighted numerator rounds during accumulation.
+        sums[2 * n_bytes + byte] = identical ? common : NAN;
+        q = 0.0; a = 0.0;
+        for (int row = rows - 1; row >= 0; --row) {
+            const uint64_t i = uint64_t(row) * n_bytes + byte;
+            residuals[i] += q; residuals[matrix + i] += a;
+            const double weight = authorities[i];
+            q += weight * observed(traces, i, bytes[byte]);
+            a += weight;
         }
     }
 }
@@ -196,34 +204,46 @@ __device__ __forceinline__ double log_ratio(double newer, double older) {
     return fabs(delta) <= 0.5 * older ? log1p(delta / older) : log(newer) - log(older);
 }
 
-// Baseline-anchored additive attribution, aggregated before any host-side
-// positive-income filter. log1p keeps the uniform limit accurate on both sides.
-extern "C" __global__ void collective_credits(
+// Exact leave-one-out loss minus guild loss, averaged over the whole context.
+// Reuse positive residual sums: subtracting a dominant vote from guild totals
+// would erase the remaining authority and incorrectly substitute uniform8.
+extern "C" __global__ void collective_advantages(
     const float* traces, const float* authorities, const double* sums,
-    const uint8_t* bytes, double* partials, uint64_t n_bytes
+    const double* residuals, const uint8_t* bytes, double* partials,
+    uint64_t n_bytes, int rows
 ) {
     const uint64_t row = uint64_t(blockIdx.y) * n_bytes;
     const uint64_t begin = uint64_t(blockIdx.x) * 1024;
     constexpr double uniform = 1.0 / BYTE_VALUES;
     constexpr double ln2 = 0.693147180559945309417232121458176568;
-    double credit = 0.0;
+    double advantage = 0.0;
     for (uint64_t byte = begin + threadIdx.x; byte < n_bytes && byte < begin + 1024; byte += 256) {
         const double authority = authorities[row + byte];
-        const double total = sums[n_bytes + byte];
-        if (authority == 0.0 || total == 0.0) continue;
-        const double probability = sums[byte] / total;
-        const double relative = (probability - uniform) / uniform;
-        const double slope = relative == 0.0 ? 1.0 / (uniform * ln2)
-            : (fabs(relative) <= 0.5 ? log1p(relative) : log(probability / uniform))
-                / (uniform * relative * ln2);
-        credit += (authority / total) * (observed(traces, row + byte, bytes[byte]) - uniform) * slope;
+        if (authority == 0.0) continue;
+        const double p = observed(traces, row + byte, bytes[byte]);
+        const double remaining_a = residuals[uint64_t(rows) * n_bytes + row + byte];
+        double change;
+        if (remaining_a == 0.0) {
+            change = log_ratio(p, uniform);
+        } else {
+            if (p == sums[2 * n_bytes + byte]) continue;
+            const double remaining_p = residuals[row + byte] / remaining_a;
+            const double total_a = remaining_a + authority;
+            const double delta = (authority / total_a) * (p - remaining_p);
+            // log1p preserves weak but real effects; the fallback handles a
+            // near-total probability collapse without rounding its ratio to -1.
+            const double guild_p = (residuals[row + byte] + authority * p) / total_a;
+            change = delta == 0.0 ? 0.0 : fabs(delta) <= 0.5 * remaining_p
+                ? log1p(delta / remaining_p) : log_ratio(guild_p, remaining_p);
+        }
+        advantage += change / ln2;
     }
-    write_partial(credit, partials, uint64_t(blockIdx.y) * gridDim.x + blockIdx.x);
+    write_partial(advantage, partials, uint64_t(blockIdx.y) * gridDim.x + blockIdx.x);
 }
 
 static constexpr int LIFE_NODES = 32;
-static constexpr int LIFE_SENSORS = 8;
-static constexpr int LIFE_HEADS = 9;
+static constexpr int LIFE_SENSORS = 6;
+static constexpr int LIFE_HEADS = 7;
 
 // Lifecycle ABI: [0,32) controller index, >=32 terminal predictor index;
 // -2/-3/-4 constants as graph_common, -5-sensor_index external sensors.
@@ -254,7 +274,7 @@ extern "C" __global__ void collective_life(
     __shared__ float state[LIFE_NODES], next[LIFE_NODES];
     const float* row_inputs = inputs + row * (LIFE_NODES + LIFE_SENSORS);
     const float* sensors = row_inputs + LIFE_NODES;
-    // Dormant sources are resolved to neutral on the host, never dereferenced.
+    // Uncaptured sources are resolved to neutral on the host, never dereferenced.
     const float* predictor = terminal + (body < 0 ? 0 : uint64_t(body) * terminal_stride);
     state[lane] = row_inputs[lane];
     __syncwarp();
@@ -276,9 +296,9 @@ extern "C" __global__ void collective_life(
         const double source = life_source(head_sources[index], next, sensors, predictor);
         const double raw = double(heads[2 * index + 1])
             + double(heads[2 * index]) * (2.0 * source - 1.0);
-        actions[index] = lane == 6 || lane == 7
+        actions[index] = lane == 4 || lane == 5
             ? fmax(raw, 0.0) + log1p(exp(-fabs(raw)))
-            : (lane == 1 || lane == 3 ? 64.0 : 1.0) * life_sigmoid(raw);
+            : (lane == 0 ? 0.5 : 0.0) + (lane == 1 ? 64.0 : 1.0) * life_sigmoid(raw);
     }
 }
 

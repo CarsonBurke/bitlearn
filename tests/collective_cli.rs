@@ -60,7 +60,7 @@ impl Fixture {
             .unwrap()
     }
 
-    fn run(&self, name: &str, rounds: &str, supply: &str, reserve: &str) {
+    fn run(&self, name: &str, rounds: &str) {
         success(self.command(&[
             "collective",
             "--train",
@@ -73,10 +73,6 @@ impl Fixture {
             "4",
             "--max-population",
             "16",
-            "--resource-supply",
-            supply,
-            "--initial-reserve",
-            reserve,
             "--window-bytes",
             "16",
             "--graph-initial-nodes",
@@ -136,9 +132,9 @@ impl Fixture {
         fs::write(self.0.join(name), serde_json::to_vec(value).unwrap()).unwrap();
     }
 
-    // A deliberately authored lifecycle fixture, not an evolved result. High
-    // funded birth rate exercises offspring/controller persistence reliably.
-    fn fund_birth_fixture(&self, run: &str) {
+    // Authored lifecycle controls exercise free birth and deterministic turnover,
+    // not an evolved result or a learning claim.
+    fn birth_fixture(&self, run: &str) {
         let name = format!("{run}/latest.json");
         let mut recovery = self.json(&name);
         let mut snapshot = read_snapshot(&self.0.join(&name)).unwrap();
@@ -149,11 +145,10 @@ impl Fixture {
             }
             for (head, bias) in heads
                 .iter_mut()
-                .zip([20.0, 20.0, 0.0, -3.4, -3.9, -100.0, -100.0, -100.0, -100.0])
+                .zip([0.0, -3.4, -3.9, -100.0, -100.0, -100.0, -100.0])
             {
                 head.bias = bias;
             }
-            organism.awake = true;
         }
         snapshot.refresh_hash().unwrap();
         for (key, value) in serde_json::to_value(snapshot).unwrap().as_object().unwrap() {
@@ -213,8 +208,8 @@ fn continuous_and_resumed_rounds_preserve_ecology_genetics_controllers_and_event
     queued_cuda();
     let f = Fixture::new();
     for name in ["continuous", "resumed"] {
-        f.run(name, "1", "51.248178375505404", "1000");
-        f.fund_birth_fixture(name);
+        f.run(name, "1");
+        f.birth_fixture(name);
     }
     let start = f.json("continuous/latest.json");
     f.resume("continuous", "6");
@@ -225,7 +220,7 @@ fn continuous_and_resumed_rounds_preserve_ecology_genetics_controllers_and_event
     assert_eq!(continuous["ecology"]["round"], 7);
     assert_eq!(
         continuous["ecology"], resumed["ecology"],
-        "resources, stable IDs, genomes, awake phenotype and controller state must replay exactly"
+        "stable IDs, genomes, predictive selection state and controllers must replay exactly"
     );
     assert!(
         continuous["ecology"]["next_id"].as_u64().unwrap()
@@ -292,7 +287,7 @@ fn continuous_and_resumed_rounds_preserve_ecology_genetics_controllers_and_event
 fn recovery_truncates_uncommitted_suffixes_and_repairs_champion_export() {
     queued_cuda();
     let f = Fixture::new();
-    f.run("run", "2", "4", "1000");
+    f.run("run", "2");
     let before = f.json("run/latest.json");
     let champion = before["champion"].clone();
     let metrics = fs::read(f.0.join("run/metrics.jsonl")).unwrap();
@@ -344,12 +339,12 @@ fn recovery_truncates_uncommitted_suffixes_and_repairs_champion_export() {
 fn incompatible_snapshots_and_changed_sources_fail_without_committing() {
     queued_cuda();
     let f = Fixture::new();
-    f.run("run", "1", "4", "1000");
+    f.run("run", "1");
     let original = f.json("run/latest.json");
     for field in ["schema", "provenance", "state"] {
         let mut modified = original.clone();
         match field {
-            "schema" => modified["schema"] = json!(4),
+            "schema" => modified["schema"] = json!(5),
             "provenance" => {
                 // Reauthenticate to isolate implementation mismatch from digest rejection.
                 let mut snapshot: Snapshot = serde_json::from_value(modified.clone()).unwrap();
@@ -358,7 +353,7 @@ fn incompatible_snapshots_and_changed_sources_fail_without_committing() {
                 modified["provenance"] = serde_json::to_value(&snapshot.provenance).unwrap();
                 modified["state_sha256"] = json!(snapshot.state_sha256);
             }
-            _ => modified["ecology"]["organisms"][0]["balance"] = json!(0.0),
+            _ => modified["ecology"]["organisms"][0]["last_advantage"] = json!(123.0),
         }
         f.save("run/latest.json", &modified);
         let before = f.bytes("run");
@@ -399,7 +394,7 @@ fn incompatible_snapshots_and_changed_sources_fail_without_committing() {
 fn evaluation_is_read_only_and_final_test_requires_a_distinct_explicit_source() {
     queued_cuda();
     let f = Fixture::new();
-    f.run("run", "1", "4", "1000");
+    f.run("run", "1");
     let before = f.bytes("run");
     let snapshot = f.json("run/champion.json");
     let result = decoded(f.eval("run/champion.json", "dev.txt", false));
@@ -432,10 +427,9 @@ fn evaluation_is_read_only_and_final_test_requires_a_distinct_explicit_source() 
 fn full_development_uses_byte_weighting_including_short_life_and_chunk_tail() {
     queued_cuda();
     let f = Fixture::new();
-    f.run("run", "1", "4", "1000");
+    f.run("run", "1");
     let mut snapshot = read_snapshot(&f.0.join("run/champion.json")).unwrap();
     for organism in &mut snapshot.ecology.organisms {
-        organism.awake = true;
         for (index, logit) in organism.genome.predictor.logits.iter_mut().enumerate() {
             logit.weight = 0.0;
             logit.bias = if index % 256 == b'A' as usize {
@@ -445,11 +439,9 @@ fn full_development_uses_byte_weighting_including_short_life_and_chunk_tail() {
             };
         }
     }
-    // A strongly conflicting dormant predictor must never join evaluation,
-    // even though its inherited activity policy remains strongly awake-biased.
-    let dormant = &mut snapshot.ecology.organisms[0];
-    dormant.awake = false;
-    for (index, logit) in dormant.genome.predictor.logits.iter_mut().enumerate() {
+    // Every living predictor must participate, including this conflicting one.
+    let conflicting = &mut snapshot.ecology.organisms[0];
+    for (index, logit) in conflicting.genome.predictor.logits.iter_mut().enumerate() {
         logit.bias = if index % 256 == b'Z' as usize {
             10.0
         } else {
@@ -464,7 +456,6 @@ fn full_development_uses_byte_weighting_including_short_life_and_chunk_tail() {
         .ecology
         .organisms
         .iter()
-        .filter(|o| o.awake)
         .map(|o| &o.genome.predictor)
         .collect();
     let chunk_bytes = snapshot.args.evaluation_chunk_bytes(bodies.len()).unwrap();
@@ -497,15 +488,13 @@ fn full_development_uses_byte_weighting_including_short_life_and_chunk_tail() {
     assert_eq!(result["scored_bytes"], bytes.len());
     assert_eq!(fs::read(f.0.join("weighted.json")).unwrap(), before);
     drop(bodies);
-    for organism in &mut snapshot.ecology.organisms {
-        organism.awake = false;
-    }
+    snapshot.ecology.organisms.clear();
     snapshot.refresh_hash().unwrap();
-    f.save("dormant.json", &serde_json::to_value(&snapshot).unwrap());
-    let before = fs::read(f.0.join("dormant.json")).unwrap();
-    let dormant = decoded(f.eval("dormant.json", "dev.txt", false));
-    close(dormant["collective_bpb"].as_f64().unwrap(), 8.0);
-    assert_eq!(fs::read(f.0.join("dormant.json")).unwrap(), before);
+    f.save("empty.json", &serde_json::to_value(&snapshot).unwrap());
+    let before = fs::read(f.0.join("empty.json")).unwrap();
+    let empty = decoded(f.eval("empty.json", "dev.txt", false));
+    close(empty["collective_bpb"].as_f64().unwrap(), 8.0);
+    assert_eq!(fs::read(f.0.join("empty.json")).unwrap(), before);
 }
 
 #[test]
@@ -513,7 +502,7 @@ fn full_development_uses_byte_weighting_including_short_life_and_chunk_tail() {
 fn nested_run_directories_are_created_without_reusing_existing_runs() {
     queued_cuda();
     let f = Fixture::new();
-    f.run("new-parent/run", "1", "4", "1000");
+    f.run("new-parent/run", "1");
     f.resume("new-parent/run", "1");
     assert_eq!(f.json("new-parent/run/latest.json")["ecology"]["round"], 2);
     let before = f.bytes("new-parent/run");
@@ -533,23 +522,40 @@ fn nested_run_directories_are_created_without_reusing_existing_runs() {
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq with BITLEARN_REQUIRE_CUDA=1"]
-fn zero_supply_and_reserve_cause_extinction_without_rescue_or_champion_loss() {
+fn independent_extinction_has_no_rescue_and_retains_the_champion() {
     queued_cuda();
     let f = Fixture::new();
-    f.run("run", "9", "0", "0");
+    f.run("run", "1");
+    let champion = f.json("run/champion.json");
+    let mut recovery = f.json("run/latest.json");
+    let mut snapshot = read_snapshot(&f.0.join("run/latest.json")).unwrap();
+    let population = snapshot.ecology.organisms.len() as u64;
+    let prior_deaths = recovery["counters"]["independent_deaths"].as_u64().unwrap();
+    for organism in &mut snapshot.ecology.organisms {
+        for head in &mut organism.genome.life.heads {
+            head.weight = 0.0;
+        }
+        // Certain independent death, with birth phase at the end of the round.
+        organism.genome.life.heads[3].bias = 1000.0;
+        organism.genome.life.heads[6].bias = 1000.0;
+    }
+    snapshot.refresh_hash().unwrap();
+    for (key, value) in serde_json::to_value(snapshot).unwrap().as_object().unwrap() {
+        recovery[key] = value.clone();
+    }
+    f.save("run/latest.json", &recovery);
+    f.resume("run", "9");
     let latest = f.json("run/latest.json");
     assert_eq!(latest["stop_reason"], "extinction");
-    assert_eq!(latest["ecology"]["round"], 1);
+    assert_eq!(latest["ecology"]["round"], 2);
     assert_eq!(latest["ecology"]["organisms"], json!([]));
-    assert_eq!(latest["counters"]["starvation_deaths"], 4);
-    assert_eq!(latest["counters"]["training_lives"], 0);
-    assert_eq!(latest["counters"]["lifecycle_ticks"], 0);
-    assert_eq!(latest["counters"]["income"], 0.0);
-    assert_eq!(latest["counters"]["births"], 0);
-    let champion = f.json("run/champion.json");
+    assert_eq!(
+        latest["counters"]["independent_deaths"],
+        prior_deaths + population
+    );
     assert_eq!(
         champion,
-        f.json("run/initial.json"),
+        f.json("run/champion.json"),
         "extinction must retain the pre-extinction champion, not replace it with an empty guild"
     );
     let events = fs::read(f.0.join("run/events.jsonl")).unwrap();

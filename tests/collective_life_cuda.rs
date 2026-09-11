@@ -5,7 +5,7 @@
 use bitlearn::emergence::collective_cuda::Engine;
 use bitlearn::emergence::collective_genome::{ByteLogit, Member, BYTE_VALUES, LOOKAHEAD_BYTES};
 use bitlearn::emergence::collective_life::{
-    LifeGenome, LifeHead, LifeNode, LifeSource, Sensor, CONTROL_COUNT, MAX_LIFE_NODES,
+    LifeGenome, LifeHead, LifeNode, LifeSource, Sensor, CONTROL_COUNT, MAX_LIFE_NODES, SENSOR_COUNT,
 };
 use bitlearn::emergence::graph::{Graph, Node, Source};
 
@@ -67,14 +67,12 @@ fn constant(probability_255: f32, authority: f32) -> Member {
 
 fn controller(nodes: usize) -> LifeGenome {
     let observations = [
-        Sensor::Energy,
         Sensor::Age,
         Sensor::SinceBirth,
-        Sensor::Income,
-        Sensor::Cost,
+        Sensor::Advantage,
+        Sensor::Rank,
         Sensor::Population,
         Sensor::Births,
-        Sensor::Activity,
     ];
     LifeGenome {
         nodes: (0..nodes)
@@ -108,9 +106,7 @@ fn controller(nodes: usize) -> LifeGenome {
                     3 => LifeSource::Zero,
                     4 => LifeSource::Half,
                     5 => LifeSource::One,
-                    6 => LifeSource::Sensor(Sensor::Energy),
-                    7 => LifeSource::Sensor(Sensor::Activity),
-                    _ => LifeSource::Node(3 + 7 * (nodes - 1) as u64),
+                    _ => LifeSource::Sensor(Sensor::Advantage),
                 },
                 weight: i as f32 * 0.25 - 0.5,
                 bias: i as f32 * 0.125 - 0.375,
@@ -199,7 +195,7 @@ fn terminal_capture_finishes_short_and_multibyte_tails_without_forecast_leakage(
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq"]
-fn lifecycle_cuda_matches_synchronous_cpu_ticks_with_sparse_ids_and_awake_mapping() {
+fn lifecycle_cuda_matches_synchronous_cpu_ticks_with_sparse_ids_and_terminal_mapping() {
     let mut engine = Engine::new().unwrap();
     let mut high = member(37);
     high.graph.nodes[0].sources = [Source::One; 2];
@@ -210,7 +206,11 @@ fn lifecycle_cuda_matches_synchronous_cpu_ticks_with_sparse_ids_and_awake_mappin
     let predictor_states = engine.download_terminal(&terminal).unwrap();
     let lifes = [controller(MAX_LIFE_NODES), controller(1), controller(7)];
     let refs: Vec<_> = lifes.iter().collect();
-    let sensors = [[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 1.0], [0.9; 8], [0.0; 8]];
+    let sensors = [
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+        [0.9; SENSOR_COUNT],
+        [0.0; SENSOR_COUNT],
+    ];
     let mapping = [Some(1), None, Some(0)];
     let mut states: Vec<_> = lifes.iter().map(LifeGenome::initial_state).collect();
     for _ in 0..3 {
@@ -239,15 +239,15 @@ fn lifecycle_cuda_matches_synchronous_cpu_ticks_with_sparse_ids_and_awake_mappin
         states = outputs.into_iter().map(|output| output.state).collect();
     }
     let state_refs: Vec<_> = states.iter().map(Vec::as_slice).collect();
-    let dormant = engine
+    let uncaptured = engine
         .life_actions(&refs, &state_refs, &sensors, None, &[None; 3])
         .unwrap();
     for row in 0..lifes.len() {
         let reference = lifes[row]
             .reference_tick(&states[row], &sensors[row], &low, None)
             .unwrap();
-        assert_eq!(dormant[row].state, reference.state);
-        for (actual, expected) in dormant[row]
+        assert_eq!(uncaptured[row].state, reference.state);
+        for (actual, expected) in uncaptured[row]
             .actions
             .values()
             .into_iter()
@@ -269,11 +269,11 @@ fn lifecycle_extreme_decoding_and_invalid_shapes_are_not_silently_accepted() {
         head.weight = f32::MAX;
         head.bias = -f32::MAX;
     }
-    life.heads[6].bias = f32::MAX;
-    life.heads[6].source = LifeSource::One;
+    life.heads[4].bias = f32::MAX;
+    life.heads[4].source = LifeSource::One;
     let initial_state = life.initial_state();
     let state = [initial_state.as_slice()];
-    let sensors = [[1.0; 8]];
+    let sensors = [[1.0; SENSOR_COUNT]];
     let actual = engine
         .life_actions(&[&life], &state, &sensors, Some(&terminal), &[Some(0)])
         .unwrap();
@@ -299,10 +299,16 @@ fn lifecycle_extreme_decoding_and_invalid_shapes_are_not_silently_accepted() {
         .life_actions(&[&life], &[&[f32::NAN]], &sensors, None, &[None])
         .is_err());
     assert!(engine
-        .life_actions(&[&life], &state, &[[f32::INFINITY; 8]], None, &[None])
+        .life_actions(
+            &[&life],
+            &state,
+            &[[f32::INFINITY; SENSOR_COUNT]],
+            None,
+            &[None]
+        )
         .is_err());
     assert!(engine
-        .life_actions(&[&life], &state, &[[1.1; 8]], None, &[None])
+        .life_actions(&[&life], &state, &[[1.1; SENSOR_COUNT]], None, &[None])
         .is_err());
     assert!(engine
         .life_actions(&[&life], &state, &sensors, None, &[Some(0)])
@@ -350,13 +356,13 @@ fn rounded_recurrent_state_survives_the_next_tick_and_checkpoint() {
     );
     let mut life = controller(1);
     life.nodes[0].sources = [
-        LifeSource::Sensor(Sensor::Energy),
         LifeSource::Sensor(Sensor::Age),
+        LifeSource::Sensor(Sensor::SinceBirth),
     ];
     life.nodes[0].q = [1.0; 4];
     life.nodes[0].lambda = 1.0;
     life.heads[0].source = LifeSource::Predictor(29);
-    let sensors = [0.0032, 0.3408, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let sensors = [0.0032, 0.3408, 0.0, 0.0, 0.0, 0.0];
     let initial = life.initial_state();
     let first = engine
         .life_actions(&[&life], &[&initial], &[sensors], None, &[None])
@@ -376,7 +382,7 @@ fn rounded_recurrent_state_survives_the_next_tick_and_checkpoint() {
             .unwrap()
             .state
     );
-    let awake = engine
+    let captured = engine
         .life_actions(
             &[&life],
             &[&initial],
@@ -388,8 +394,8 @@ fn rounded_recurrent_state_survives_the_next_tick_and_checkpoint() {
     let reference = life
         .reference_tick(&initial, &sensors, &body, Some(&terminal_state[0]))
         .unwrap();
-    assert_eq!(awake[0].state, reference.state);
-    for (actual, expected) in awake[0]
+    assert_eq!(captured[0].state, reference.state);
+    for (actual, expected) in captured[0]
         .actions
         .values()
         .into_iter()
@@ -403,8 +409,6 @@ fn rounded_recurrent_state_survives_the_next_tick_and_checkpoint() {
         max_body_nodes: 3,
         memory_bytes: 65_536,
         window_bytes: 1,
-        resource_supply: 0.0,
-        initial_reserve: 8.0,
     };
     let mut ecology = Ecology::new(
         vec![EcologicalGenome {
@@ -423,123 +427,268 @@ fn rounded_recurrent_state_survives_the_next_tick_and_checkpoint() {
     assert_eq!(restored.organisms[0].controller_state, second[0].state);
 }
 
-fn credits(
+fn advantages(
     engine: &mut Engine,
     members: &[Member],
     bytes: &[u8],
     evolved: bool,
+    window_bytes: usize,
 ) -> (Vec<f64>, f64) {
     let predictions = engine
-        .predict_members(members, evolved, bytes, bytes.len())
+        .predict_members(members, evolved, bytes, window_bytes)
         .unwrap();
     let traces = engine.download_predictions(&predictions).unwrap();
     let authorities = engine.download_authorities(&predictions).unwrap();
     let mixture = engine.mixture(predictions).unwrap();
-    let actual = engine.compression_credits(&mixture).unwrap();
+    let actual = engine.predictive_advantages(&mixture).unwrap();
     let loss = engine.loss(&mixture).unwrap();
     let mut reference = vec![0.0; members.len()];
     for (byte, &target) in bytes.iter().enumerate() {
-        let total: f64 = (0..members.len())
-            .map(|row| authorities[row * bytes.len() + byte] as f64)
-            .sum();
-        if total == 0.0 {
-            continue;
-        }
-        let p: f64 = (0..members.len())
-            .map(|row| {
+        let probability = |excluded: Option<usize>| {
+            let mut numerator = 0.0;
+            let mut authority = 0.0;
+            for row in 0..members.len() {
+                if excluded == Some(row) {
+                    continue;
+                }
                 let sample = row * bytes.len() + byte;
-                authorities[sample] as f64 * traces[sample * BYTE_VALUES + target as usize] as f64
-            })
-            .sum::<f64>()
-            / total;
-        let delta = p - 1.0 / 256.0;
-        let slope = if delta == 0.0 {
-            256.0 / std::f64::consts::LN_2
-        } else {
-            (p * 256.0).ln() / std::f64::consts::LN_2 / delta
+                let weight = authorities[sample] as f64;
+                numerator += weight * traces[sample * BYTE_VALUES + target as usize] as f64;
+                authority += weight;
+            }
+            if authority == 0.0 {
+                1.0 / 256.0
+            } else {
+                numerator / authority
+            }
         };
-        for (row, credit) in reference.iter_mut().enumerate() {
-            let sample = row * bytes.len() + byte;
-            *credit += authorities[sample] as f64 / total
-                * (traces[sample * BYTE_VALUES + target as usize] as f64 - 1.0 / 256.0)
-                * slope
-                / bytes.len() as f64;
+        let guild_loss = -probability(None).log2();
+        for (row, advantage) in reference.iter_mut().enumerate() {
+            *advantage += (-probability(Some(row)).log2() - guild_loss) / bytes.len() as f64;
         }
     }
-    for (&actual, &expected) in actual.iter().zip(&reference) {
+    for (row, (&actual, &expected)) in actual.iter().zip(&reference).enumerate() {
         near(actual, expected, 2e-11);
+        // Independent public loss path, gathering already-computed lives:
+        // no mutation, reinference or uniform-baseline attribution.
+        let others: Vec<_> = (0..members.len()).filter(|&other| other != row).collect();
+        let leaveout_loss = if others.is_empty() {
+            8.0
+        } else {
+            let leaveout = engine.gather(mixture.predictions(), &others).unwrap();
+            let leaveout = engine.mixture(leaveout).unwrap();
+            engine.loss(&leaveout).unwrap()
+        };
+        near(actual, leaveout_loss - loss, 2e-11);
     }
-    near(actual.iter().sum(), 8.0 - loss, 3e-12);
     (actual, loss)
 }
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq"]
-fn credits_split_duplicates_preserve_negative_contributions_and_ignore_abstention() {
+fn advantage_is_guild_relative_not_positive_compression_against_uniform() {
     let mut engine = Engine::new().unwrap();
-    // Crosses both the 1024-byte partial boundary and a non-full reduction tile.
     let bytes = vec![255; 2057];
-    let useful = constant(0.75, 0.5);
-    let (single, _) = credits(&mut engine, std::slice::from_ref(&useful), &bytes, true);
-    let (duplicates, _) = credits(&mut engine, &[useful.clone(), useful.clone()], &bytes, true);
-    assert_eq!(duplicates[0], duplicates[1]);
-    near(duplicates[0] * 2.0, single[0], 1e-13);
-    let (mixed, _) = credits(
-        &mut engine,
-        &[useful.clone(), constant(1e-12, 0.5)],
-        &bytes,
-        true,
-    );
-    assert!(mixed[0] > 0.0 && mixed[1] < 0.0);
-    let (abstained, _) = credits(&mut engine, &[useful, constant(1e-12, 0.0)], &bytes, true);
-    near(abstained[0], single[0], 0.0);
-    assert_eq!(abstained[1], 0.0);
-    let (all_abstain, loss) = credits(
-        &mut engine,
-        &[constant(0.9, 0.0), constant(0.1, 0.0)],
-        &bytes,
-        true,
-    );
-    assert_eq!(all_abstain, [0.0, 0.0]);
-    assert_eq!(loss, 8.0);
+    for evolved in [false, true] {
+        let useful = constant(0.75, 0.5);
+        let weak = constant(0.1, 0.5);
+        let (single, single_loss) = advantages(
+            &mut engine,
+            std::slice::from_ref(&useful),
+            &bytes,
+            evolved,
+            bytes.len(),
+        );
+        near(single[0], 8.0 - single_loss, 2e-12);
+        assert!(single[0] > 0.0);
+        let (weak_single, _) = advantages(
+            &mut engine,
+            std::slice::from_ref(&weak),
+            &bytes,
+            evolved,
+            bytes.len(),
+        );
+        assert!(weak_single[0] > 0.0, "weak voter still beats uniform8");
+        let (mixed, _) = advantages(&mut engine, &[useful, weak], &bytes, evolved, bytes.len());
+        assert!(
+            mixed[0] > 0.0 && mixed[1] < 0.0,
+            "weak voter harms its stronger guild"
+        );
+    }
 }
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq"]
-fn complementary_specialists_receive_positive_full_context_credit() {
+fn identical_votes_are_exactly_neutral_and_abstention_uses_uniform_only_when_empty() {
     let mut engine = Engine::new().unwrap();
-    let bytes: Vec<_> = (0..2048)
+    let bytes = vec![255; 1027];
+    let useful = constant(0.75317, 0.5);
+    for evolved in [false, true] {
+        let duplicates = [
+            useful.clone(),
+            constant(0.75317, 1e-30),
+            constant(0.75317, 0.13719),
+            constant(0.75317, 1.0),
+        ];
+        let (scores, _) = advantages(&mut engine, &duplicates, &bytes, evolved, bytes.len());
+        assert_eq!(scores, [0.0; 4]);
+    }
+    let (single, _) = advantages(
+        &mut engine,
+        std::slice::from_ref(&useful),
+        &bytes,
+        true,
+        bytes.len(),
+    );
+    let (abstained, _) = advantages(
+        &mut engine,
+        &[useful, constant(1e-12, 0.0)],
+        &bytes,
+        true,
+        bytes.len(),
+    );
+    near(abstained[0], single[0], 0.0);
+    assert_eq!(abstained[1], 0.0);
+    for members in [
+        vec![constant(0.9, 0.0)],
+        vec![constant(0.9, 0.0), constant(0.1, 0.0)],
+    ] {
+        let (scores, loss) = advantages(&mut engine, &members, &bytes, true, bytes.len());
+        assert!(scores.iter().all(|&value| value == 0.0));
+        assert_eq!(loss, 8.0);
+    }
+}
+
+#[test]
+#[ignore = "requires real CUDA; run through mlq"]
+fn dominant_authority_cannot_erase_leaveout_knowledge_or_tiny_signed_effects() {
+    let mut engine = Engine::new().unwrap();
+    let bytes = vec![255; 1027];
+    for (dominant_p, tiny_p) in [(0.9, 0.1), (0.01, 0.9)] {
+        let members = [constant(dominant_p, 1.0), constant(tiny_p, 1e-30)];
+        let predictions = engine
+            .predict_members(&members, true, &bytes, bytes.len())
+            .unwrap();
+        let traces = engine.download_predictions(&predictions).unwrap();
+        let authority = engine.download_authorities(&predictions).unwrap();
+        let p = traces[255] as f64;
+        let tiny = traces[bytes.len() * BYTE_VALUES + 255] as f64;
+        let weight = authority[bytes.len()] as f64;
+        let (scores, _) = advantages(&mut engine, &members, &bytes, true, bytes.len());
+        near(scores[0], (p / tiny).log2(), 2e-12);
+        let expected_tiny =
+            ((weight / (1.0 + weight)) * (tiny - p) / p).ln_1p() / std::f64::consts::LN_2;
+        near(scores[1], expected_tiny, expected_tiny.abs() * 1e-12);
+        assert_eq!(scores[0] > 0.0, dominant_p > tiny_p);
+        assert_eq!(scores[1] > 0.0, tiny_p > dominant_p);
+    }
+}
+
+#[test]
+#[ignore = "requires real CUDA; run through mlq"]
+fn complementary_specialists_receive_positive_full_context_advantage() {
+    let mut engine = Engine::new().unwrap();
+    let bytes: Vec<_> = (0..2057)
         .map(|i| if i % 2 == 0 { 0 } else { 255 })
         .collect();
     let members = [constant(0.999, 0.25), constant(0.001, 0.25)];
-    let (scores, mixture_loss) = credits(&mut engine, &members, &bytes, false);
-    for member in &members {
-        let (_, individual_loss) =
-            credits(&mut engine, std::slice::from_ref(member), &bytes, false);
-        assert!(individual_loss > mixture_loss + 2.0);
+    for evolved in [false, true] {
+        let (scores, _) = advantages(&mut engine, &members, &bytes, evolved, 777);
+        assert!(scores.iter().all(|&advantage| advantage > 3.0));
     }
-    assert!(scores.iter().all(|&credit| credit > 3.0));
 }
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq"]
-fn credit_uniform_limit_and_extreme_probabilities_remain_finite_and_accounted() {
+fn advantage_aggregation_weights_each_byte_across_reset_lives_and_partial_tiles() {
+    let mut engine = Engine::new().unwrap();
+    let bytes: Vec<_> = (0..2057)
+        .map(|i| if i % 5 == 0 { 0 } else { 255 })
+        .collect();
+    let members = [member(1), constant(0.1, 0.3), member(7)];
+    for evolved in [false, true] {
+        let (full, _) = advantages(&mut engine, &members, &bytes, evolved, 777);
+        let mut weighted = vec![0.0; members.len()];
+        for chunk in bytes.chunks(777) {
+            let (partial, _) = advantages(&mut engine, &members, chunk, evolved, chunk.len());
+            for (total, part) in weighted.iter_mut().zip(partial) {
+                *total += part * chunk.len() as f64 / bytes.len() as f64;
+            }
+        }
+        for (actual, expected) in full.into_iter().zip(weighted) {
+            near(actual, expected, 2e-12);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real CUDA; run through mlq"]
+fn advantage_uniform_limit_and_extreme_probabilities_keep_finite_correct_signs() {
     let mut engine = Engine::new().unwrap();
     let bytes = vec![255; 1027];
     let mut uniform = constant(0.5, 0.5);
     for head in &mut uniform.logits {
         head.bias = 0.0;
     }
-    let (zero, loss) = credits(&mut engine, std::slice::from_ref(&uniform), &bytes, true);
-    assert_eq!(zero, [0.0]);
-    assert_eq!(loss, 8.0);
-    for bias in [-1e-5, 1e-5, -f32::MAX, f32::MAX] {
-        let mut changed = uniform.clone();
-        for head in 0..LOOKAHEAD_BYTES {
-            changed.logits[head * BYTE_VALUES + 255].bias = bias;
+    for evolved in [false, true] {
+        let (zero, loss) = advantages(
+            &mut engine,
+            std::slice::from_ref(&uniform),
+            &bytes,
+            evolved,
+            bytes.len(),
+        );
+        assert_eq!(zero, [0.0]);
+        assert_eq!(loss, 8.0);
+        for bias in [-1e-5, 1e-5, -f32::MAX, f32::MAX] {
+            let mut changed = uniform.clone();
+            for head in 0..LOOKAHEAD_BYTES {
+                changed.logits[head * BYTE_VALUES + 255].bias = bias;
+            }
+            let (score, _) = advantages(
+                &mut engine,
+                &[changed, uniform.clone()],
+                &bytes,
+                evolved,
+                bytes.len(),
+            );
+            assert_eq!(score[0] > 0.0, bias > 0.0);
+            assert_eq!(score[1] < 0.0, bias > 0.0);
         }
-        let (score, _) = credits(&mut engine, &[changed, uniform.clone()], &bytes, true);
-        assert_eq!(score[1], 0.0);
-        assert_eq!(score[0].is_sign_positive(), bias.is_sign_positive());
+    }
+}
+
+#[test]
+#[ignore = "requires real CUDA; run through mlq"]
+fn cached_replacement_refreshes_leaveout_sums_and_exact_duplicate_neutrality() {
+    let mut engine = Engine::new().unwrap();
+    let bytes = vec![255; 1027];
+    for evolved in [false, true] {
+        let candidates = engine
+            .predict_members(
+                &[constant(0.75, 0.7), constant(0.1, 0.3)],
+                evolved,
+                &bytes,
+                513,
+            )
+            .unwrap();
+        let duplicates = engine.gather(&candidates, &[0, 0]).unwrap();
+        let mut mixture = engine.mixture(duplicates).unwrap();
+        assert_eq!(engine.predictive_advantages(&mixture).unwrap(), [0.0, 0.0]);
+        engine.replace(&mut mixture, 1, &candidates, 1).unwrap();
+        let changed = engine.predictive_advantages(&mixture).unwrap();
+        assert!(changed[0] > 0.0 && changed[1] < 0.0);
+        let guild_loss = engine.loss(&mixture).unwrap();
+        for row in 0..2 {
+            let other = engine.gather(mixture.predictions(), &[1 - row]).unwrap();
+            let other = engine.mixture(other).unwrap();
+            near(
+                changed[row],
+                engine.loss(&other).unwrap() - guild_loss,
+                2e-12,
+            );
+        }
+        engine.replace(&mut mixture, 1, &candidates, 0).unwrap();
+        assert_eq!(engine.predictive_advantages(&mixture).unwrap(), [0.0, 0.0]);
     }
 }
