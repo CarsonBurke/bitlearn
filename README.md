@@ -19,32 +19,81 @@ Historical native results retain their original physics and accounting.
 
 ## Collective predictive contribution
 
-`collective` keeps **bpb as the objective**, but scores the arithmetic probability
-mixture of a fixed-capacity population rather than ranking individual predictors.
-This is a separate CUDA-only graph experiment; native `evolve` and the earlier
-`emerge` controls keep their semantics.
+`collective` keeps **bpb as the objective**, but scores a fixed-capacity population
+rather than ranking individual predictors. This is a separate CUDA-only graph
+experiment; native `evolve` and the earlier `emerge` controls keep their semantics.
 
-Before each bit is revealed, all residents predict from their own life-local state:
+Residents commit **four categorical byte distributions**, each a softmax over all
+256 byte values. Each of the 1,024 logits has an inherited graph-node source,
+real-valued weight and bias: `bias + weight * (2 * state - 1)`. Initialization is
+corpus-blind, near-uniform random output—not a fitted frequency table.
+
+The initial four distributions read initial graph state before any input.
+After a complete d-byte UTF-8 code point is revealed:
+
+1. Consume its d already-committed distributions.
+2. Process **all d bytes**, MSB-first, with one recurrent graph tick per input bit.
+3. Carry the remaining 4−d distributions and their authorities **unchanged**.
+4. Append d distributions from horizon heads `4−d..3` of the updated graph.
+
+A one-byte character carries three forecasts forward; a four-byte character
+consumes the entire buffer. This is no longer a scalar readout with a 32-bit
+sensor delay. The graph receives the actual completed input, but no loss,
+correctness flag, gradient, or automatic parameter update. Learning within a
+life must arise through recurrent state dynamics; parameters change only at birth.
+
+State and forecasts reset per life. Valid UTF-8 code points occupy 1–4 bytes;
+invalid/truncated bytes, including window-edge fragments, are single-byte units.
+Four categorical marginals are **not a joint character distribution** and do
+not enforce valid UTF-8 output. Grapheme clusters may span multiple code points.
+Stable f64 softmax is mixed with a total `1e-6` uniform probability mass before
+f32 storage, preserving support without independently clipping categories.
+
+`--authority uniform` (default) uses equal weights.
+`--authority evolved` adds a heritable readout from each organism's own graph:
 
 ```text
-P(y) = sum_i p_i(y) / K
-replacement gain = sum_bits log2(1 + (p_child(y) - p_victim(y)) / (K * P(y))) / bytes
+P(y) = sum_i a_i * p_i(y) / sum_i a_i
+uniform: a_i = 1; evolved: a_i = clipped authority readout in [0,1]
+all abstain: P(y) = 1/256
+replacement gain = sum_bytes log2(P_after(actual byte) / P_before(actual byte)) / bytes
 ```
 
-A worse standalone predictor can deserve a slot if its probabilities improve the
-current mixture. Its advantage changes as similar predictors become abundant.
-No diversity reward, learned router, online mixture-weight optimizer or supplied
-learner is used. Equal-weight pooling and outer evolutionary selection are
-explicitly supplied mechanisms, not discoveries.
+A worse standalone predictor can deserve a slot if it improves the current
+mixture. Evolved authority can make that influence context-dependent. There is
+no diversity reward, external router, within-life weight optimizer or supplied
+learner. The pooling rule and outer evolutionary selection are supplied priors.
+Uniform controls carry and mutate the same authority allele but ignore it.
+The mutation-locus rule is identical in both modes; selection can still diverge.
 
-The default is **64 resident slots**, **16,384 candidate births per generation**,
-and **2,048 candidates per GPU batch**. Parent and victim slots are independently
-uniform; parents are frozen for the generation. Existing random graph
-initialization and mutation are unchanged. Each victim retains four proposal
-shortlist entries. A distinct, nonoverlapping training window confirms births:
-victims are visited in randomized order, each shortlist is rescored against the
-updated mixture, and only a strictly positive best gain installs a child.
-Exact neutral replacements are not forced. No development data selects births.
+Defaults are **64 resident slots**, **16,384 mutation proposals per generation**,
+**up to 2,048 candidates per GPU batch**, and **four confirmation lives**.
+`--gpu-memory-bytes` defaults to **16 GiB** and bounds batch/evaluation staging
+using categorical trace and cache estimates; it is not a per-organism cap:
+
+1. Rebalance slots using cached copies of the frozen resident population.
+2. Freeze the resulting population; independently sample uniform mutation parents
+   and victims. Innovation newborns cannot parent further births in that generation.
+3. Screen on one proposal life, retaining four distinct observed contributions
+   per victim. Hashes are only a filter; exact equality confirms grouping.
+   Randomized representatives preserve different latent genotypes.
+4. Confirm on four fresh, mutually disjoint training lives. Recompute gains in
+   randomized victim order against the changing mixture. Strictly positive
+   aggregate confirmation gain alone decides positive births; proposal gain
+   screens but does not veto them.
+
+Exact-neutral replacement is **enabled by default**; use
+`--neutral-replacement false` to disable it. Each victim retains one additional
+randomized genotype-distinct neutral candidate. If no positive birth is available,
+a fair coin can admit it only when its contribution exactly matches the current victim on
+both proposal and confirmation lives. Equality means identical authority and
+the **entire active 256-way distribution**, not only the observed byte's
+probability; private distributions at authority zero are irrelevant.
+Tiny positive authority is never rounded to abstention. This is sampled
+equivalence, not proof of neutrality on every possible input.
+
+`--rebalancing false` and `--diverse-shortlists false` disable those mechanisms
+for controlled comparisons. No development data selects births.
 
 ```bash
 cargo build --release
@@ -54,7 +103,8 @@ mlq submit --name bitlearn-collective --max-parallel-runs 1 --time-limit 9m45s -
   --run-dir runs/collective-example --time-limit-seconds 540
 ```
 
-Both inputs must be distinct raw UTF-8 files; training needs two full lives.
+Both inputs must be distinct raw UTF-8 files; training needs at least five full lives
+(one proposal plus `--confirmation-lives`, default four).
 `--window-bytes` defaults to 8192. The run directory must be new. The internal
 time limit discards an incomplete generation and saves the last complete state.
 `--patience` optionally stops after that many development evaluations without
@@ -66,6 +116,18 @@ and every five completed generations, not automatically at a generation limit.
 include the complete population, lineage, source identities and source/PTX
 provenance. Resume repairs partial journals and derived champion/TensorBoard
 exports. Preserve the run's executable: incompatible code/data replay is rejected.
+Current checkpoints use **schema 4**. Older scalar-bit schemas are rejected
+before replay or resume; there is no implicit conversion. Preserve their
+original executables. Historical results are not categorical-byte results.
+
+Randomness is seeded (`--seed 1` by default), using separate ChaCha8 streams for
+initialization, windows, parents, mutation, ordering and neutral-admission coins.
+Resume continues the generation-indexed streams rather than reseeding. Fixed
+generation trajectories are designed to be deterministic with the same data,
+settings and executable; CUDA resume/batch-invariance fixtures exercise this.
+Timed runs need not finish the same generation, and timestamps/timing counters
+are not reproducible. Bitwise agreement across GPU/compiler versions is not
+promised. No unseeded entropy source is intentionally part of the search.
 
 ```bash
 mlq submit --name bitlearn-collective-replay --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
@@ -73,25 +135,207 @@ mlq submit --name bitlearn-collective-replay --max-parallel-runs 1 --time-limit 
   --checkpoint runs/collective-example/champion.json --data development.utf8
 ```
 
-Frozen evaluation reports collective bpb, all standalone resident scores, and
-the exact gain from replacing each slot with the best standalone resident.
+Frozen evaluation reports collective bpb, standalone resident scores, authority
+coverage, exact best-standalone replacement gains, and the best existing copy
+donor for each victim.
 A negative gain at a worse standalone resident is a **complementarity witness on
 that file**, not proof of learning or generalization. `--fresh-test` explicitly
 permits a separately supplied file and rejects train/development identities.
+
+For a frozen acquisition diagnostic, build the matching
+`collective_acquisition` example and queue it separately:
+
+```bash
+cargo build --release --example collective_acquisition
+mlq submit --name bitlearn-collective-acquisition --max-parallel-runs 1 --time-limit 9m45s --cwd "$PWD" -- \
+  target/release/examples/collective_acquisition \
+  --run-dir runs/collective-example --output runs/collective-example-acquisition.json
+```
+
+It replays the complete development score, then compares correct, neutral and
+mismatched 4 KiB prefixes on 64 disjoint lives. Neutral intervention masks every
+prefix source bit while retaining input codepoint boundaries; subsequent query
+inputs/targets are matched. When a codepoint crosses the prefix boundary,
+query evidence can affect appended forecasts 1–4 bytes into the query.
+First-64-byte and later-query effects are separate, excluding buffered forecasts
+from the late comparison.
+Useful persistent state is not automatically a learned algorithm, and fast
+within-query adaptation can escape this diagnostic.
 
 Charts live under `run-dir/tb`: `collective/development_bpb` and
 `collective/champion_development_bpb` describe **whole populations**, unlike the
 historical `fitness/best_*` individual charts. Proposal and confirmation charts
 are rotating-window training measurements. `resources/*` exposes total resident
 nodes, inherited and writable bytes, and inference node updates per bit.
+`innovation/*` and `rebalancing/*` distinguish observed parent-copy rates,
+all-input computation aliases, retained equivalences and positive/neutral births.
+Only conservative reachable-computation proofs permit skipping inference;
+one-life prediction equality does not authorize reuse on another life.
 
-The ensemble is not free: 64 initial 32-node graphs execute **2,048 node updates
-per bit**. Work/memory caps are per organism; inference cost is population-wide.
-Raw bpb excludes transmitting the inherited population. Report both costs in
-comparisons. Traces use 16 MiB for residents, up to 512 MiB for a default proposal
-batch, and up to 64 MiB for confirmation candidates at an 8 KiB life; device sums
-and staging are additional. Traces remain on CUDA; no CPU inference fallback.
+The ensemble is not free. At initialization, 64×32 recurrent nodes cost **2,048
+node updates per revealed input bit**; categorical readouts add **256 logits
+and a softmax per forecast byte per resident**. `--work-per-bit` bounds recurrent
+node updates, not this additional output cost. Work counters include actual
+in-life forecasts and input updates; unused trailing feedback is not executed.
+Raw bpb excludes transmitting the inherited population; report both costs.
+
+Full f32 categorical traces plus one authority cost **1,028 bytes per resident
+per corpus byte**: **514 MiB** for K64 on one 8-KiB life. The uncapped 2,048-row
+proposal batch would cost **16.0625 GiB** for traces alone, so actual batches are
+budget-limited. Confirmation stages one victim's shortlist at a time. Mixture
+sums retain only realized-byte numerators/denominators (**128 KiB per life**);
+evolved authority adds **8 MiB** of positive leave-one-out sums at K64.
+These are individual buffer sizes, not peak memory; caches, staging and
+concatenation can coexist. Full vectors remain available for exact equality and
+diagnostics. Traces stay on CUDA; there is no CPU inference fallback.
 See [PLAN.md](./PLAN.md#collective-predictive-contribution) for the research contract.
+
+**Categorical performance.** The first full-size categorical run reached
+**5.64453 development bpb at generation 60 in 720 seconds** (K64, 16,384
+candidates, 8-KiB lives, seed 1). This is development-selected compression,
+not evidence that the organisms acquired an online learning algorithm.
+
+The optimized CUDA path preserves the f64 reduction tree, uses warp-local
+synchronization for graphs of at most 32 nodes, and reuses softmax arithmetic
+only when its inputs are exactly equal. Recurrence and authority reads are
+never skipped. Unequal trace comparisons stop early; contiguous cached-row
+copies avoid host index uploads.
+
+On the saved champion, five synchronized benchmark repetitions measured
+**1.35× candidate inference-plus-gain throughput** and **2.27× development
+inference-plus-individual-scoring throughput**, with identical fingerprints
+and bit-exact losses/gains. The random initial population's candidate throughput
+was essentially unchanged. These are stage timings, not a measured whole-run
+speedup; source packing, allocation and the named scoring reductions are included.
+The production-shaped benchmark uses 289 candidate rows and 64 × 14 independent
+8-KiB development lives:
+
+```bash
+mlq submit --name bitlearn-collective-bench --max-parallel-runs 1 --time-limit 3m --cwd "$PWD" -- \
+  cargo run --release --example collective_bench -- \
+  --run-dir runs/collective_categorical_20260910T225510Z \
+  --corpus runs/emergence_2x2_20260909T012613Z/development.utf8 \
+  --output /tmp/collective-bench.json
+```
+
+Use frozen before/after executables and `--compare before.json` to require
+identical workloads and results. Evidence:
+[`runs/categorical_performance_20260911T000745Z/softmax-cache.json`](runs/categorical_performance_20260911T000745Z/softmax-cache.json),
+paired with `initial-baseline.json` in that directory.
+
+A second pass preserves process-local row identities through exact device
+copies, so known-identical cached traces need no GPU equality scan. Fresh
+inference always gets fresh identities; this never licenses inference reuse on
+another input. Logit arithmetic also reuses an unchanged source/index pair.
+On the generation-100 champion, the 289-row identity-equality benchmark fell
+from **3.23 ms to 0.35 µs**; development inference/scoring improved **7%**, while
+candidate inference/gain scoring was **5% slower**. These stage measurements do
+not establish a whole-run speedup.
+
+The existing run was preserved at generation 104 for continuation. All **298
+release tests** passed, CUDA race checks found **zero hazards**, and the old/new
+executables agreed exactly on full-development diagnostics for both the latest
+population and its champion. The explicit provenance handoff changes no
+population, lineage, counters, RNG generation, patience or journal offsets;
+original checkpoints are archived, and normal resume provenance checks remain
+strict. Evidence:
+[`runs/categorical_performance2_20260911T010711Z/handoff.json`](runs/categorical_performance2_20260911T010711Z/handoff.json)
+and `speedups.json` beside it.
+
+**Categorical schema-4 verification:** all **297 release tests passed on real
+CUDA**, with none ignored. The 16 targeted collective regressions passed again
+after integration. Acquisition fixtures passed, including full distributions,
+whole-codepoint feedback, unchanged carryover, masking, byte-weighted NLL and
+partial lives. One-generation CLI correctness runs passed in uniform and evolved
+authority modes; both replayed with **0.0 bpb error**. A 3-MiB test budget reduced
+the configured five-row batch to one without preventing either run.
+Two independent static reviews found no must-fix production defects.
+These cutover correctness checks alone do not establish better compression or
+an acquired learning algorithm.
+Evidence: [`runs/categorical_contract_check_20260910T213755Z/verification.json`](runs/categorical_contract_check_20260910T213755Z/verification.json).
+
+**Historical schema-3 scalar four-byte verification:** all 290 release tests passed, including real
+CUDA FIFO equivalence, whole-code-point noninterference for probabilities and
+authorities, fresh-life/short-tail behavior, and delayed CPU-reference parity.
+Acquisition fixtures and CLI save/resume/evaluation passed; replay error was
+0.0 bpb. The CLI run was a one-generation correctness check, not learning
+evidence. The no-CUDA all-targets build check also passed.
+
+**Historical scalar-bit bpb audit—not categorical results.** Bpb summed
+`−log2(P(actual bit))` over every scored bit and divided by actual bytes.
+Thresholding at 0.5 discards confidence. Eight fixed bit-position probabilities
+fitted on training text score **5.97513 development bpb** while their hard output
+is always `0x60` (backtick), a byte occurring in only **0.0193%** of that file.
+The historical generation-1135 score of 5.98555 did not beat this baseline.
+A separately frozen, later schema-2 generation-2120 checkpoint scores
+**5.905687824719768**, reproduced exactly by independent host arithmetic over its
+authenticated original GPU probability traces across all 4,008,800 bytes.
+That is only **0.06944 bpb** ahead of the fixed baseline, not evidence by itself
+of acquired learning. This audit is of the old next-bit protocol.
+Evidence and the frozen audit inputs:
+[`runs/four_byte_contract_check_20260910T045613Z/`](runs/four_byte_contract_check_20260910T045613Z/).
+
+The training results below used the **retired next-bit collective protocol**.
+Search defaults are retained, but their measured advantages have not been
+established under the four-byte contract.
+
+**Original schema-1 run:** collective development bpb **7.99784 → 6.65762** after
+1,001 completed generations (champion at 990), on 4,008,800 development bytes.
+The best standalone resident scored **9.33707**; replacing 47 worse standalone
+residents with that individual **worsened** collective bpb. For example, a
+32.74742-bpb resident contributed enough that its replacement cost 0.004065
+collective bpb. This is measured complementarity, not evidence of a novel learning
+algorithm. The champion uses 2,161 total node updates per bit and 109,586 semantic
+inherited bytes. Jobs 5941/5942 used max-parallel-runs 1 and 585-second hard caps;
+evolution stopped at its 540-second internal cap. Full replay matched the saved
+score exactly. Evidence: `runs/collective_20260910T002200Z/results.json`.
+
+**Schema-2 comparisons:** one seed, identical initial populations and matched
+proposal/confirmation schedules, 540-second internal caps with preregistered
+plateau stopping:
+
+| Profile | Best development bpb | Champion generation |
+|---|---:|---:|
+| Four-life, distinct-shortlist, cached-rebalancing baseline | 7.64245 | 270 |
+| Baseline + evolved authority | 7.32642 | 425 |
+| Baseline + exact-neutral replacement | **6.77157** | 500 |
+| Baseline without the extra rebalancing phase | 7.73144 | 365 |
+
+Neutral construction was the strongest tested addition (+0.87088 bpb over the
+new baseline), with 11,941 exact-neutral births. Removing rebalancing did not
+explain or fix the baseline's plateau. **None beat the original 6.65762 run**;
+the new baseline jointly changes several mechanisms, so this does not isolate
+which change caused the regression. At that stage authority and neutral replacement
+were separate opt-ins; the continuation below determined the current neutral default.
+
+All four frozen scores replayed across 4,008,800 development bytes within
+3.6e-15 bpb. Prefix interventions found **no meaningful persistent acquired-state
+benefit**: late mean contrasts were zero or below 3.4e-11 bpb. This does not rule
+out rapid within-query adaptation. All 287 release tests passed with real CUDA.
+Jobs 5992–5994/6002 ran evolution; 5999–6001/6003 completed frozen diagnostics.
+All used max-parallel-runs 1 and 585-second hard limits. Expected supervisor
+plateau stops exit 78; saved champions remain valid even when the last durable
+population checkpoint predates the final observed generation.
+Evidence: `runs/collective_improvements_20260910T014327Z/results.json`.
+
+**Twelve-minute neutral continuation:** resuming the latest neutral population
+at generation 521, with the same seed and all search settings, reached generation
+1187 and a generation-1135 champion at **5.98555 development bpb**. This beat the
+earlier 6.65762 record by **0.67207 bpb** and led to promoting neutral replacement
+to the default. Authority remains uniform by default.
+Explicit controls take boolean values: `--neutral-replacement true|false`.
+The corresponding controls for a new four-byte run are
+`--authority evolved --neutral-replacement false`; these do not reproduce the old
+prediction protocol.
+
+The continuation received 720 additional seconds (job 6007, max-parallel-runs 1,
+780-second hard cap), so this is a longer-training result, not an equal-compute
+comparison. Frozen verification (job 6012) replayed 4,008,800 bytes within
+6.3e-15 bpb; late prefix-acquisition contrasts remained exactly zero.
+The original run and matching frozen executables are preserved.
+After promotion, all 287 release/CUDA tests passed, including real CLI checks
+for default neutral births, explicit opt-out and deterministic resume/batching.
+Evidence: `runs/neutral_continue_20260910T031014Z/results.json`.
 
 ## Emergence-first controlled experiments
 

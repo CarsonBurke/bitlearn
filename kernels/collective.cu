@@ -2,103 +2,257 @@
 #include <stdint.h>
 #include "graph_common.cuh"
 
-// All row-major traces are raw production f32 p(1), not rounded/clipped logits.
+static constexpr int BYTE_VALUES = 256;
+static constexpr int LOOKAHEAD_BYTES = 4;
+
+// The public kernels launch 256 threads. Transpose their values into eight
+// strided warps so shuffle distances 16..1 reproduce the original block-tree
+// distances 128..8, then reduce the eight warp results at distances 4..1.
+// Unlike a contiguous-warp reduction, this preserves every f64 addition pair.
+// A padded shared-memory row avoids bank conflicts on the transposed reads.
+static constexpr int REDUCTION_VALUES = 32 * 9 + 8;
+
+template <bool Maximum>
+__device__ __forceinline__ double block_reduce(double value, double* work) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    double* partials = work + 32 * 9;
+    work[(threadIdx.x >> 3) * 9 + (threadIdx.x & 7)] = value;
+    __syncthreads();
+    value = work[lane * 9 + warp];
+    for (int width = 16; width > 0; width >>= 1) {
+        const double other = __shfl_down_sync(0xffffffffu, value, width);
+        if (lane < width) value = Maximum ? fmax(value, other) : value + other;
+    }
+    if (lane == 0) partials[warp] = value;
+    __syncthreads();
+    value = lane < 8 ? partials[lane] : 0.0;
+    for (int width = 4; width > 0; width >>= 1) {
+        const double other = __shfl_down_sync(0xffffffffu, value, width);
+        if (lane < width) value = Maximum ? fmax(value, other) : value + other;
+    }
+    // Every warp owns its result in registers. The next call's first barrier
+    // protects partials from reuse, so no trailing scratch-consumption barrier.
+    return __shfl_sync(0xffffffffu, value, 0);
+}
+
+// Strict UTF-8 scanning is driven only by source inputs, never scoring targets.
+// Invalid or truncated sequences consume one byte, including window fragments.
+__device__ __forceinline__ int codepoint_bytes(const uint8_t* input, uint64_t remaining) {
+    const uint8_t a = input[0];
+    int n = a < 0x80 ? 1 : a >= 0xc2 && a <= 0xdf ? 2
+        : a >= 0xe0 && a <= 0xef ? 3 : a >= 0xf0 && a <= 0xf4 ? 4 : 1;
+    if (uint64_t(n) > remaining) return 1;
+    for (int j = 1; j < n; ++j)
+        if (input[j] < 0x80 || input[j] > 0xbf) return 1;
+    if (n >= 3 && ((a == 0xe0 && input[1] < 0xa0) || (a == 0xed && input[1] >= 0xa0))) return 1;
+    if (n == 4 && ((a == 0xf0 && input[1] < 0x90) || (a == 0xf4 && input[1] >= 0x90))) return 1;
+    return n;
+}
+
+// One block per fresh life. Future slots themselves hold the frozen queue:
+// commitments are written exactly once and survive intervening codepoints.
 extern "C" __global__ void collective_predict(
     const float* params, const int* sources, const int* lives,
-    const uint8_t* bytes, float* traces, uint64_t n_bits
+    const float* logits, const int* logit_sources, const uint8_t* inputs,
+    float* traces, float* authorities, uint64_t n_bytes,
+    uint64_t neutral_prefix_bytes, int evolved, double eps
 ) {
-    const int* life = lives + 6 * blockIdx.x;
-    const int start = life[0], n = life[1], output = life[2];
+    const int* life = lives + 7 * blockIdx.x;
+    const int start = life[0], n = life[1], head_start = life[2], authority = life[6];
     const uint64_t byte_start = life[3], byte_count = life[4];
-    float* trace = traces + uint64_t(life[5]) * n_bits + byte_start * 8;
-    bytes += byte_start;
+    const uint64_t offset = uint64_t(life[5]) * n_bytes + byte_start;
+    inputs += byte_start;
     extern __shared__ float workspace[];
+    __shared__ double reduction[REDUCTION_VALUES];
     float* state = workspace;
     float* next = workspace + n;
     for (int i = threadIdx.x; i < n; i += blockDim.x)
         state[i] = params[6 * (start + i) + 5];
     __syncthreads();
-    float previous = 0.5f;
-    for (uint64_t bit = 0; bit < byte_count * 8; ++bit) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            const int index = start + i;
-            next[i] = graph_tick(params + 6 * index, sources[2 * index],
-                sources[2 * index + 1], state, previous, i);
+    uint64_t consumed = 0;
+    int first_head = 0;
+    uint64_t first_target = 0;
+    // Reuse only exactly equal logit vectors or exponential arguments. This
+    // never skips recurrence or authority reads, and caches reset each life.
+    double previous_logit = NAN;
+    double previous_argument = NAN;
+    double previous_exp = 0.0;
+    double previous_total = NAN;
+    float previous_probability = 0.0f;
+    int previous_index = -1;
+    float previous_source = 0.0f;
+    for (;;) {
+        for (int head = first_head; head < LOOKAHEAD_BYTES; ++head) {
+            const uint64_t target = first_target + head - first_head;
+            if (target >= byte_count) break;
+            const int index = head_start + head * BYTE_VALUES + threadIdx.x;
+            const float source = graph_source(logit_sources[index], state, 0.5f);
+            const double logit = index == previous_index && source == previous_source
+                ? previous_logit
+                : double(logits[2 * index + 1])
+                    + double(logits[2 * index]) * (2.0 * double(source) - 1.0);
+            previous_index = index;
+            previous_source = source;
+            if (!__syncthreads_and(logit == previous_logit)) {
+                const double maximum = block_reduce<true>(logit, reduction);
+                const double argument = logit - maximum;
+                const bool same_argument = argument == previous_argument;
+                const double unnormalized = same_argument ? previous_exp : exp(argument);
+                previous_argument = argument;
+                previous_exp = unnormalized;
+                const double total = block_reduce<false>(unnormalized, reduction);
+                // Uniform contamination preserves normalization and support.
+                if (!same_argument || total != previous_total)
+                    previous_probability =
+                        float((1.0 - eps) * (unnormalized / total) + eps / BYTE_VALUES);
+                previous_total = total;
+            }
+            previous_logit = logit;
+            traces[(offset + target) * BYTE_VALUES + threadIdx.x] = previous_probability;
+            if (threadIdx.x == 0) {
+                const float raw = evolved ? graph_source(authority, state, 0.5f) : 1.0f;
+                authorities[offset + target] = isfinite(raw) ? fminf(1.0f, fmaxf(0.0f, raw)) : NAN;
+            }
         }
-        __syncthreads();
-        // The target has not been revealed to any node at scoring time.
-        if (threadIdx.x == 0) trace[bit] = graph_source(output, next, previous);
-        __syncthreads();
-        float* old = state;
-        state = next;
-        next = old;
-        previous = float((bytes[bit >> 3] >> (7 - (bit & 7))) & 1);
+        // Nothing after this point can affect a forecast in this life.
+        if (consumed + LOOKAHEAD_BYTES >= byte_count) break;
+        const int d = codepoint_bytes(inputs + consumed, byte_count - consumed);
+        for (int byte = 0; byte < d; ++byte) {
+            const uint64_t position = consumed + byte;
+            for (int bit = 7; bit >= 0; --bit) {
+                const float input = position < neutral_prefix_bytes ? 0.5f
+                    : float((inputs[position] >> bit) & 1);
+                for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                    const int index = start + i;
+                    next[i] = graph_tick(params + 6 * index, sources[2 * index],
+                        sources[2 * index + 1], state, input, i);
+                }
+                // A one-warp graph has no cross-warp recurrent dependencies.
+                // Other warps do not read state again until the barrier below.
+                if (n <= 32) __syncwarp();
+                else __syncthreads();
+                float* old = state; state = next; next = old;
+            }
+        }
+        if (n <= 32) __syncthreads();
+        first_target = consumed + LOOKAHEAD_BYTES;
+        first_head = LOOKAHEAD_BYTES - d;
+        consumed += d;
     }
 }
 
-__device__ __forceinline__ double observed(float raw, const uint8_t* bytes, uint64_t bit, double eps) {
-    // NaN/inf is an error, not an implicit fmin/fmax fallback probability.
-    if (!isfinite(raw)) return NAN;
-    const double p = fmin(1.0 - eps, fmax(eps, double(raw)));
-    return ((bytes[bit >> 3] >> (7 - (bit & 7))) & 1) ? p : 1.0 - p;
+__device__ __forceinline__ double observed(const float* traces, uint64_t sample, uint8_t byte) {
+    return double(traces[sample * BYTE_VALUES + byte]);
 }
 
+// Only realized-target numerators are needed for NLL and replacement gains.
+// Full categorical distributions remain resident in traces for identity and diagnostics.
+// Positive prefix/suffix accumulation avoids subtracting nearly equal totals.
 extern "C" __global__ void collective_sum(
-    const float* traces, const uint8_t* bytes, double* sums,
-    uint64_t n_bits, int rows, double eps
+    const float* traces, const float* authorities, const uint8_t* bytes,
+    double* sums, double* residuals, uint64_t n_bytes, int rows, int evolved
 ) {
-    for (uint64_t bit = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-         bit < n_bits; bit += uint64_t(gridDim.x) * blockDim.x) {
-        double sum = 0.0;
-        for (int row = 0; row < rows; ++row)
-            sum += observed(traces[uint64_t(row) * n_bits + bit], bytes, bit, eps);
-        sums[bit] = sum;
+    const uint64_t matrix = uint64_t(rows) * n_bytes;
+    for (uint64_t byte = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         byte < n_bytes; byte += uint64_t(gridDim.x) * blockDim.x) {
+        double q = 0.0, a = 0.0;
+        for (int row = 0; row < rows; ++row) {
+            const uint64_t i = uint64_t(row) * n_bytes + byte;
+            if (evolved) { residuals[i] = q; residuals[matrix + i] = a; }
+            const double weight = authorities[i];
+            q += weight * observed(traces, i, bytes[byte]);
+            a += weight;
+        }
+        sums[byte] = q;
+        sums[n_bytes + byte] = a;
+        if (evolved) {
+            q = 0.0; a = 0.0;
+            for (int row = rows - 1; row >= 0; --row) {
+                const uint64_t i = uint64_t(row) * n_bytes + byte;
+                residuals[i] += q; residuals[matrix + i] += a;
+                const double weight = authorities[i];
+                q += weight * observed(traces, i, bytes[byte]);
+                a += weight;
+            }
+        }
     }
 }
 
-// Fixed deterministic reduction tree, avoiding floating-point atomics.
 __device__ __forceinline__ void write_partial(double value, double* partials, uint64_t index) {
-    __shared__ double work[256];
-    work[threadIdx.x] = value;
-    __syncthreads();
-    for (int width = 128; width > 0; width >>= 1) {
-        if (threadIdx.x < width) work[threadIdx.x] += work[threadIdx.x + width];
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) partials[index] = work[0];
+    __shared__ double work[REDUCTION_VALUES];
+    const double total = block_reduce<false>(value, work);
+    if (threadIdx.x == 0) partials[index] = total;
 }
 
-// A block covers 1024 bits. Grid y is a comparison row; x a tile.
+__device__ __forceinline__ double log_ratio(double newer, double older) {
+    if (newer == older) return 0.0;
+    const double delta = newer - older;
+    // Do not let rounded delta/older become -1 on dominant-vote removal.
+    return fabs(delta) <= 0.5 * older ? log1p(delta / older) : log(newer) - log(older);
+}
+
 extern "C" __global__ void collective_gains(
-    const float* residents, const double* sums, const float* candidates,
+    const float* residents, const float* resident_authorities, const double* sums,
+    const double* residuals, const float* candidates, const float* candidate_authorities,
     const uint8_t* bytes, const int* comparisons, double* partials,
-    uint64_t n_bits, double eps
+    uint64_t n_bytes, int rows, int evolved
 ) {
     const uint64_t row = blockIdx.y;
-    const uint64_t candidate = uint64_t(comparisons[2 * row]) * n_bits;
-    const uint64_t victim = uint64_t(comparisons[2 * row + 1]) * n_bits;
+    const uint64_t candidate = uint64_t(comparisons[2 * row]) * n_bytes;
+    const uint64_t victim = uint64_t(comparisons[2 * row + 1]) * n_bytes;
     const uint64_t begin = uint64_t(blockIdx.x) * 1024;
     double gain = 0.0;
-    for (uint64_t bit = begin + threadIdx.x; bit < n_bits && bit < begin + 1024; bit += 256) {
-        const double pc = observed(candidates[candidate + bit], bytes, bit, eps);
-        const double pj = observed(residents[victim + bit], bytes, bit, eps);
-        // sums = K*P, exactly the arithmetic mixture denominator. log1p
-        // preserves evidence when pc and pj are nearly indistinguishable.
-        gain += log1p((pc - pj) / sums[bit]) / 0.693147180559945309417232121458176568;
+    for (uint64_t byte = begin + threadIdx.x; byte < n_bytes && byte < begin + 1024; byte += 256) {
+        const double pc = observed(candidates, candidate + byte, bytes[byte]);
+        const double pv = observed(residents, victim + byte, bytes[byte]);
+        double change;
+        if (!evolved) {
+            change = pc == pv ? 0.0 : log1p((pc - pv) / sums[byte]);
+        } else {
+            const double ac = candidate_authorities[candidate + byte];
+            const double av = resident_authorities[victim + byte];
+            const double rq = residuals[victim + byte];
+            const double ra = residuals[uint64_t(rows) * n_bytes + victim + byte];
+            const double old_a = ra + av, new_a = ra + ac;
+            const double old_q = rq + av * pv, new_q = rq + ac * pc;
+            if (old_a == 0.0 || new_a == 0.0) {
+                const double old_p = old_a == 0.0 ? 1.0 / BYTE_VALUES : old_q / old_a;
+                const double new_p = new_a == 0.0 ? 1.0 / BYTE_VALUES : new_q / new_a;
+                change = log_ratio(new_p, old_p);
+            } else if (ac == av) {
+                change = pc == pv || ac == 0.0 ? 0.0 : log1p(ac * (pc - pv) / old_q);
+                if (!isfinite(change)) change = log_ratio(new_q, old_q);
+            } else if (ra == 0.0) {
+                // A sole nonabstaining vote is independent of its weight scale.
+                change = log_ratio(pc, pv);
+            } else {
+                const double old_p = old_q / old_a;
+                const double residual_p = rq / ra;
+                const double delta = (ac / new_a) * (pc - pv)
+                    + (ra / old_a) * ((ac - av) / new_a) * (pv - residual_p);
+                change = delta == 0.0 ? 0.0 : fabs(delta) <= 0.5 * old_p ? log1p(delta / old_p)
+                    : log_ratio(new_q / new_a, old_p);
+            }
+        }
+        gain += change / 0.693147180559945309417232121458176568;
     }
     write_partial(gain, partials, row * gridDim.x + blockIdx.x);
 }
 
 extern "C" __global__ void collective_losses(
     const float* traces, const double* sums, const uint8_t* bytes,
-    double* partials, uint64_t n_bits, int residents, int individual, double eps
+    double* partials, uint64_t n_bytes, int individual,
+    uint64_t window_bytes, uint64_t start_byte, uint64_t end_byte
 ) {
     const uint64_t row = blockIdx.y;
     const uint64_t begin = uint64_t(blockIdx.x) * 1024;
     double loss = 0.0;
-    for (uint64_t bit = begin + threadIdx.x; bit < n_bits && bit < begin + 1024; bit += 256) {
-        const double p = individual ? observed(traces[row * n_bits + bit], bytes, bit, eps)
-                                    : sums[bit] / double(residents);
+    for (uint64_t byte = begin + threadIdx.x; byte < n_bytes && byte < begin + 1024; byte += 256) {
+        const uint64_t local_byte = byte % window_bytes;
+        if (local_byte < start_byte || local_byte >= end_byte) continue;
+        const double a = individual ? 1.0 : sums[n_bytes + byte];
+        const double p = individual ? observed(traces, row * n_bytes + byte, bytes[byte])
+            : (a == 0.0 ? 1.0 / BYTE_VALUES : sums[byte] / a);
         loss -= log2(p);
     }
     write_partial(loss, partials, row * gridDim.x + blockIdx.x);
@@ -113,16 +267,81 @@ extern "C" __global__ void collective_reduce(
     write_partial(total / double(n_bytes), results, blockIdx.x);
 }
 
-extern "C" __global__ void collective_replace(
-    float* residents, double* sums, const float* candidates, const uint8_t* bytes,
-    uint64_t n_bits, int slot, int candidate, double eps
+extern "C" __global__ void collective_gather(
+    const float* source, const float* source_authorities, float* dest, float* dest_authorities,
+    const int* rows, uint64_t n_bytes, uint64_t count, uint64_t dest_offset
 ) {
-    for (uint64_t bit = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-         bit < n_bits; bit += uint64_t(gridDim.x) * blockDim.x) {
-        const uint64_t resident_index = uint64_t(slot) * n_bits + bit;
-        const float replacement = candidates[uint64_t(candidate) * n_bits + bit];
-        sums[bit] += observed(replacement, bytes, bit, eps)
-                   - observed(residents[resident_index], bytes, bit, eps);
-        residents[resident_index] = replacement;
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count * BYTE_VALUES; i += uint64_t(gridDim.x) * blockDim.x) {
+        const uint64_t sample = i / BYTE_VALUES;
+        const uint64_t source_sample = uint64_t(rows[sample / n_bytes]) * n_bytes + sample % n_bytes;
+        dest[dest_offset * BYTE_VALUES + i] = source[source_sample * BYTE_VALUES + i % BYTE_VALUES];
+        if (i % BYTE_VALUES == 0)
+            dest_authorities[dest_offset + sample] = source_authorities[source_sample];
     }
+}
+
+__device__ __forceinline__ uint64_t avalanche(uint64_t x) {
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+// Abstention has no observable private distribution; active identity includes
+// every category, not merely the scoring target. Canonicalize signed zeros.
+__device__ __forceinline__ float active_prediction(float raw, float authority) {
+    return authority == 0.0f || raw == 0.0f ? 0.0f : raw;
+}
+
+extern "C" __global__ void collective_fingerprints(
+    const float* traces, const float* authorities, uint64_t* hashes, uint64_t n_bytes
+) {
+    uint64_t h1 = 0, h2 = 0;
+    const uint64_t row = uint64_t(blockIdx.x) * n_bytes;
+    for (uint64_t value = threadIdx.x; value < n_bytes * BYTE_VALUES; value += 256) {
+        const float authority = authorities[row + value / BYTE_VALUES];
+        const uint64_t p = __float_as_uint(active_prediction(traces[row * BYTE_VALUES + value], authority));
+        const uint64_t a = authority == 0.0f ? 0 : uint64_t(__float_as_uint(authority));
+        h1 ^= avalanche(p ^ avalanche(a) ^ avalanche(value));
+        h2 += avalanche(p + avalanche(a + 0x9e3779b97f4a7c15ULL) + avalanche(value));
+    }
+    __shared__ uint64_t first[256], second[256];
+    first[threadIdx.x] = h1; second[threadIdx.x] = h2;
+    __syncthreads();
+    for (int width = 128; width > 0; width >>= 1) {
+        if (threadIdx.x < width) {
+            first[threadIdx.x] ^= first[threadIdx.x + width];
+            second[threadIdx.x] += second[threadIdx.x + width];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        hashes[2 * blockIdx.x] = first[0]; hashes[2 * blockIdx.x + 1] = second[0];
+    }
+}
+
+extern "C" __global__ void collective_equal(
+    const float* left, const float* left_authorities, const float* right,
+    const float* right_authorities, const int* comparisons, uint32_t* equal, uint64_t n_bytes
+) {
+    const uint64_t l = uint64_t(comparisons[2 * blockIdx.x]) * n_bytes;
+    const uint64_t r = uint64_t(comparisons[2 * blockIdx.x + 1]) * n_bytes;
+    uint32_t same = 1;
+    // Check a whole 32-byte tile before synchronizing. Distinct rows usually
+    // stop in the first tile; identical rows still compare every active value.
+    for (uint64_t begin = 0; begin < n_bytes; begin += 32) {
+        for (uint64_t byte = begin; byte < n_bytes && byte < begin + 32 && same; ++byte) {
+            const float la = left_authorities[l + byte];
+            const float ra = right_authorities[r + byte];
+            const uint64_t value = byte * BYTE_VALUES + threadIdx.x;
+            same &= la == ra;
+            same &= active_prediction(left[l * BYTE_VALUES + value], la)
+                 == active_prediction(right[r * BYTE_VALUES + value], ra);
+        }
+        if (!__syncthreads_and(same)) {
+            if (threadIdx.x == 0) equal[blockIdx.x] = 0;
+            return;
+        }
+    }
+    if (threadIdx.x == 0) equal[blockIdx.x] = 1;
 }

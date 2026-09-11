@@ -1,4 +1,4 @@
-# bitlearn — Plan
+c# bitlearn — Plan
 
 Evolutionary discovery of **novel learning systems** that acquire useful predictive
 knowledge from experience. Raw-text compression is the experimental environment,
@@ -83,38 +83,90 @@ for more evolutionary depth rather than automatic culling or unbounded scaling.
 
 ## Collective predictive contribution
 
-The next selection intervention keeps predictive bpb rather than adding diversity
+The collective experiment keeps predictive bpb rather than adding diversity
 or activity rewards. Geographic locality alone delays takeover when organisms
 face the same opportunities and one consistently dominates. A useful coexistence
 mechanism instead needs population-dependent predictive contribution.
 
 `collective` (`src/emergence/collective.rs`, `collective_cuda.rs`) makes a fixed
-capacity K of random soft-logic graphs the compressor. Its prediction is the
-equal arithmetic probability mixture:
+capacity K of random soft-logic graphs the compressor. Each member has four
+256-way categorical byte heads and an authority readout a from its own graph:
 
-`P_t(y) = (1/K) sum_i p_i,t(y)`.
+`P_t(y) = sum_i a_i,t p_i,t(y) / sum_i a_i,t`.
 
-An outer-evolutionary child c competing for victim slot j receives the exact
-finite replacement gain, in bpb:
+`--authority uniform` (default) fixes a=1 and recovers equal arithmetic pooling.
+`--authority evolved` clips the authority state to [0,1]; if everyone abstains,
+P=1/256 for every byte. This is an evolved readout, not an external trained
+router. Both modes start from identical Member populations, including an
+authority allele drawn on an isolated RNG stream. Both mutate that allele;
+uniform mode ignores it. The mutation-locus rule is paired, not the subsequent
+selection trajectory.
 
-`G(c,j|P) = sum_t log2(1 + (p_c,t(y_t)-p_j,t(y_t))/(K*P_t(y_t))) / scored_bytes`.
+An outer-evolutionary child c competing for victim j receives the exact finite
+replacement gain `G = sum_t log2(P_after(y_t)/P_before(y_t)) / scored_bytes`.
+Both weighted numerator and denominator change. Positive gain means collective
+compression improves. Parameters and membership remain frozen inside each life.
+State and forecasts reset at life boundaries, including a final short life.
+Categorical probabilities, not logits or losses, are mixed. Loss is
+`sum_bytes -log2(P(actual byte)) / scored_bytes`: there is no extra factor of eight.
+There is no host-managed within-life weight optimization.
 
-Positive gain means collective compression improves. All predictions precede
-current-target revelation; parameters and membership are frozen inside a life.
-State resets at life boundaries, including the final short development life.
-Per-organism probability clipping matches the production graph convention.
-Probabilities, not logits or losses, are mixed. There is no per-bit weight update.
+**Prediction contract (schema 4).** Each horizon has 256 inherited logits,
+`bias + weight * (2 * source_state - 1)`, with real-valued weight/bias and a stable
+graph-node source ID. Deleted sources read 0.5. All 1,024 logits start from
+corpus-blind near-uniform random parameters and remain mutation targets.
+Stable f64 softmax is mixed with total `DEFAULT_EPS=1e-6` uniform mass before
+f32 storage. This preserves support without independently clipping categories.
 
-**Search contract.** K is configurable, default 64, and separate from candidate
-count (default 16,384). Parents and replacement slots are independently uniform.
-Only the pre-generation population supplies parents; there is no standalone
-fitness multiplier. Existing graph initialization and mutation are unchanged.
-Training first screens candidates on a shared proposal life in bounded batches,
-keeping four entries per victim. A disjoint confirmation life is sampled from
-the same training file. All retained candidates are inferred together, once;
-randomized victim order then recomputes gains against the evolving mixture and
-accepts only the strictly positive best candidate for each visited slot.
-Stale gains are never added or independently committed in parallel.
+Commit four complete byte distributions and their authorities from the initial
+graph state **before any input**. Once a complete d-byte UTF-8 code point is
+revealed, consume d committed distributions, process all d bytes MSB-first with
+one synchronous recurrent tick per input bit, preserve the remaining 4−d
+distributions/authorities exactly, and append heads `4−d..3` from the updated
+state. The old scalar readout with a fixed 32-bit input delay is retired.
+Every appended head may use the entire newly completed code point.
+
+Targets never drive graph dynamics or UTF-8 segmentation. The kernel scans
+source inputs only after that unit's forecasts are committed; valid code points
+are 1–4 bytes. Invalid/truncated bytes, including arbitrary window fragments,
+are single-byte units. Neutral-prefix controls mask input values, retaining
+source segmentation. A code point straddling the prefix boundary can expose
+query evidence 1–4 bytes into the query; late acquisition comparisons exclude
+the first 64 query bytes, well beyond all carried prefix forecasts.
+
+The organism receives actual completed input, not its loss, correctness flag,
+gradient, or an automatic learning update. Within-life acquisition must be
+implemented by its own recurrent dynamics. Byte framing, categorical output
+normalization and the readout equation are explicitly supplied interface priors:
+the experiment no longer requires inventing a byte clock just to name a byte prior.
+Four categorical marginals are not a joint distribution over a character or
+four-byte block, nor a guarantee of valid UTF-8 generation. Grapheme clusters
+can span multiple code points.
+
+All forecast bytes pay NLL, including the initial four. CUDA omits trailing
+feedback and forecasts that cannot affect an in-life prediction. Older
+collective schemas are rejected before checkpoint replay/resume/acquisition;
+there is no conversion or legacy timing switch. Preserve original executables
+for historical measurements. Standalone `emerge` and native `evolve` retain
+their original physics.
+
+**Search contract.** K is configurable, default 64, separate from
+16,384 mutation proposals and an upper bound of 2,048 rows per staging batch. Cached rebalancing first
+considers copies of the frozen residents. Mutation parents are then frozen from
+the resulting population; parent and victim slots are independently uniform.
+Innovation newborns cannot parent later innovations in the same generation.
+Neither phase uses a standalone fitness multiplier.
+
+One shared proposal life screens candidates in bounded batches. Each victim
+retains four distinct observed contribution traces, with randomized latent
+representatives. On-device fingerprints only filter comparisons: exact equality
+or a conservative all-input reachable-computation proof confirms grouping.
+Only the latter permits reusing predictions on a different life. Four fresh,
+mutually disjoint training lives confirm retained candidates, with independent
+state resets. Each phase uses randomized victim order and recomputes gains
+against the updated mixture. Strictly positive aggregate confirmation gain alone
+decides positive births; proposal gain is a screening score, not another veto.
+Stale gains are never independently committed in parallel.
 
 The shortlist is an efficiency approximation, not an exhaustive search over all
 candidate/replacement combinations. Confirmation reduces proposal-window
@@ -124,27 +176,137 @@ requires a separately supplied source and explicit opt-in. Positive replacement
 gains are not thresholded at 0.002 bpb; any experiment-level stopping threshold
 has a different role.
 
-**Physics and costs.** Equal-weight pooling is supplied composition, not an
-evolved learning architecture or organism-discovered collaboration protocol.
+**Physics and costs.** Probability pooling, including the optional authority
+rule, is supplied composition—not an organism-discovered collaboration protocol.
 Each graph retains independent life-local writable state; no task-solving
-algorithm, pretrained values, router, or inner optimizer is supplied.
-Initial K64×32 nodes means 2,048 graph updates per bit. Raw collective bpb does
-not include population transmission cost; inherited bytes and total inference
-resources are separately reported. Comparison with a single predictor must
-match total cost. Conditional complementarity can be calibration or fixed
-prediction—not necessarily distinct learned algorithms.
+algorithm, pretrained values, external router or inner optimizer is supplied.
+Initial K64×32 nodes means 2,048 graph updates per revealed input bit, **plus**
+256 logits/softmax per forecast byte per member. `--work-per-bit` bounds only
+recurrent node updates; categorical output cost is counted separately.
+Raw collective bpb does not include population transmission cost; inherited
+bytes and total inference resources must be reported separately. Comparison
+with a single predictor must match total cost. Conditional complementarity
+can be calibration or fixed prediction, not necessarily distinct learned algorithms.
 
-**Evidence contract.** Frozen `collective-eval` reports every standalone bpb
-and the collective gain of copying the best standalone resident into each slot.
-A worse standalone resident with negative replacement gain supplies useful
-complementary probabilities on the scored file. This is a local, finite-slot
-counterfactual, not proof that the composition is globally optimal. Acquired
-competence, mechanistic novelty and transfer remain separate research gates.
-Ascent and strictly positive acceptance do not solve every construction valley;
-neutral variation can hitchhike with useful replacements, but exact neutral
-replacements are not forced.
+Each full categorical trace and byte authority uses 1,028 bytes per
+member/corpus byte: K64 on 8 KiB costs 514 MiB; an uncapped 2,048-row proposal
+batch would consume 16.0625 GiB before other allocations. A persisted
+`--gpu-memory-bytes` budget (default 16 GiB) sizes proposal/evaluation batches,
+reserving cache/staging space. Confirmation handles one victim's shortlist at
+a time. Mixture numerators retain only actual-byte probabilities, but exact
+identity and fingerprints retain all 256 categories, including unobserved ones.
+Counters distinguish actual in-life forecasts, categorical logits, graph
+updates, trace-storage bytes and logical row-byte work.
 
-**Implementation proof.** GPU behavioral fixtures cover a standalone-inferior
+**Categorical runtime optimization.** The first full-size schema-4 run
+(`runs/collective_categorical_20260910T225510Z`) reached development bpb
+5.644533019805529 at generation 60 within 720 seconds, with K64,
+16,384 candidates, 8-KiB lives and seed 1. Proposal evaluation accounted for
+480.6 seconds. The optimized kernel preserves the original f64 addition tree
+while reducing block barriers; graphs up to 32 nodes synchronize recurrence
+within a warp. Exact per-life softmax memoization skips only repeated pure
+arithmetic, never recurrent updates or authority reads. Full-vector equality
+rejects mismatches early, and contiguous row copies need no index upload.
+
+Five synchronized repetitions on the saved champion measured 1.35× throughput
+for 289 candidate rows including replacement-gain scoring, and 2.27× for
+64 × 14 development lives including individual scoring. Initial-population
+candidate throughput was unchanged. Full-vector/authority fingerprints and
+f64 loss/gain bits matched the baseline. This is measured stage throughput,
+not a whole-run speedup or an acquisition claim. Reproduce with
+`examples/collective_bench.rs`; evidence is
+[`runs/categorical_performance_20260911T000745Z/softmax-cache.json`](runs/categorical_performance_20260911T000745Z/softmax-cache.json)
+against `initial-baseline.json` in the same directory.
+
+**Exact-copy identity and continuation.** The first optimized run completed
+104 generations in 720 seconds, with a generation-100 development champion at
+5.459586072857522 bpb. Its rebalancing phases spent 171 seconds without inference.
+Fresh inference now assigns process-local row identities; only exact device
+copies propagate them through snapshots, gathers, concatenation and replacement.
+Overwrite invalidates the old identity before copying, including failure paths.
+Known-identical rows bypass GPU equality; independent evaluations still compare
+all active categorical probabilities and authority. This is a proof about
+already-computed traces, not a genome-equivalence or cross-input shortcut.
+
+The second pass also memoizes unchanged logit source/index pairs. Five-repeat
+stage measurements: 289 identity-equal rows, 3.23 ms → 0.35 µs; development
+inference/scoring +7% throughput; candidate inference/gain scoring −5%. Do not
+claim an overall speedup from these stages. All 298 release tests and both
+collective CUDA race-check suites passed. Before the generation-104 continuation,
+initial/latest/champion benchmark results matched bit-for-bit, and full-file
+development diagnostics for latest and champion matched exactly between frozen
+executables. A one-off, locked provenance handoff preserves every other checkpoint
+field, with original checkpoint backups; the initial manifest remains the
+historical creation record and normal source checks remain strict. The existing
+720-second native limit starts afresh on resume. Proof:
+[`runs/categorical_performance2_20260911T010711Z/handoff.json`](runs/categorical_performance2_20260911T010711Z/handoff.json).
+
+**Evidence and neutral construction.** Frozen `collective-eval` reports every
+standalone bpb, authority coverage, best-standalone replacement gains, and the
+best existing copy donor for each victim. A worse standalone resident with
+negative replacement gain contributes complementary probabilities on that file.
+This is a local finite-slot counterfactual, not proof of global optimality.
+Acquisition, mechanistic novelty and transfer remain separate research gates.
+
+Exact-neutral replacement is enabled by default; `--neutral-replacement false`
+disables it. Each victim also retains one randomized genotype-distinct candidate
+matching its proposal contribution.
+If no positive birth is available, a fair coin can admit a candidate only after
+exact equality with the current victim on proposal and all confirmation lives.
+Contribution equality means identical authority and the entire active categorical
+distribution; a private distribution at authority zero is irrelevant. Tiny positive authority
+is never approximated as zero. This permits neutral construction without
+accepting negative credit, but sampled equality is not universal equivalence
+and does not solve fitness valleys generally.
+
+`--rebalancing false` and `--diverse-shortlists false` expose controlled ablations.
+Defaults use both. The new baseline jointly changes rebalancing, shortlisting,
+and confirmation; it is not a one-variable comparison with the original run.
+
+**Categorical schema-4 verification.** All 297 release tests passed with actual
+CUDA and none ignored. The 16 collective regressions passed again after
+integration. Production acquisition fixtures passed. Separate one-generation
+CLI correctness runs exercised uniform/evolved authority, schema-4 persistence,
+and budget-limited staging (3 MiB, configured batch 5, effective batch 1).
+Both frozen replays matched saved bpb exactly. CUDA-disabled all-targets
+compilation passed; two independent static reviews found no must-fix production
+defects. These cutover checks alone make no categorical learning-performance
+claim. Proof and corrected-fixture chronology:
+[`runs/categorical_contract_check_20260910T213755Z/verification.json`](runs/categorical_contract_check_20260910T213755Z/verification.json).
+
+**Historical schema-3 scalar four-byte cutover proof.** The full 290-test release suite passed with real
+CUDA and no ignored tests: explicit complete-code-point FIFO equivalence,
+unchanged carried forecasts, whole-character probability/authority
+noninterference, exact delayed influence, source-prefix masking, life resets,
+short tails and delayed CPU-reference parity. Legacy graph parity remains
+next-bit. Acquisition fixtures and a one-generation CLI correctness run passed;
+saved/replayed bpb agreed exactly. No-CUDA all-targets compilation passed.
+These were correctness checks of the retired scalar protocol, not categorical results.
+
+**Bpb interpretation audit.** An independent diagnostic loaded the authenticated
+original schema-2 GPU prediction PTX and downloaded raw resident probabilities
+for a frozen generation-2120 checkpoint. Separate host f64 clipping, probability
+averaging, MSB-first target selection, base-two logs and byte normalization
+reproduced **5.905687824719768 bpb exactly** over 4,008,800 development bytes
+(489 full 8192-byte lives and a 2912-byte tail). No production loss kernel or CPU
+graph evaluator participated. The snapshot was frozen because another
+continuation was updating the historical run directory.
+
+Eight train-fitted, fixed bit-position probabilities score **5.975129868437565
+development bpb** and threshold to backtick on every byte, despite its actual
+frequency of **774/4,008,800 = 0.0193%**. Thresholding loses confidence and, under
+historical teacher forcing, is neither generation nor a full-byte MAP decode.
+The original generation-1135 result (5.98555) was worse than this simple
+baseline; generation 2120 is only **0.06944 bpb** better. The arithmetic is
+consistent; treating roughly 6 bpb as strong predictive competence was not.
+Neither this comparison nor the old prefix-acquisition controls establish
+acquired learning. Historical search advantages below have not been remeasured
+under the categorical four-byte protocol.
+
+Evidence, raw-score summaries, and the exact old checkpoint/PTX/audit program:
+[`runs/four_byte_contract_check_20260910T045613Z/`](runs/four_byte_contract_check_20260910T045613Z/).
+
+**Original schema-1 implementation proof.** GPU behavioral fixtures cover a standalone-inferior
 predictor helping the mixture, its gain reversing after the first copy becomes
 resident, f64 preservation of a tiny gain, production/reference causal traces,
 partial-life normalization, and data/reset mismatch rejection. CLI fixtures
@@ -152,11 +314,157 @@ cover batch-independent decisions, extension/recovery, repaired partial journals
 missing champion export recovery, cumulative timing, and split authorization.
 Neither these fixtures nor throughput measurements count as learning evidence.
 
-**Measured batching.** At K64, 16,384 proposals, 8 KiB lives and the same seed,
+**Original schema-1 batching.** At K64, 16,384 proposals, 8 KiB lives and the same seed,
 batch 256 took 1.557/1.550 seconds per generation; batch 2048 took 0.411/0.422.
-The resulting population hashes were identical. Batch 2048 is therefore the
-default (512 MiB proposal traces); this is a throughput decision, not a changed
-search law. Evidence: `runs/collective_20260910T002200Z/batch-throughput.json`.
+The resulting population hashes were identical. This selected batch 2048.
+Those timings and 512 MiB traces describe the original one-readout implementation;
+schema 2 stores both p and a in both modes and uses 1 GiB for that proposal batch.
+Evidence: `runs/collective_20260910T002200Z/batch-throughput.json`.
+
+**First schema-1 full-size execution (jobs 5941/5942).** Seed 1, K64, 16,384
+candidates, 8 KiB lives, unchanged random graph initialization/mutation:
+1,001 generations completed before the 540-second internal cap discarded the
+next incomplete generation. There were 16,400,384 generated candidates and
+11,506 accepted births. Initial development bpb was 7.997842276; the saved
+whole-population champion at generation 990 scored **6.657616527**, reproduced
+exactly on all **4,008,800 development bytes** including the short final life.
+This is development-selected evidence, not an untouched-test claim.
+
+Every resident was worse alone than the collective: the best standalone bpb was
+**9.337074929**, the worst 43.846640671. **47 of 63 non-best residents** had
+negative gain when replaced by the best standalone resident. Slot 5 scored
+32.747417564 alone, yet replacing it increased collective bpb by
+**0.004064937**. Thus inferior standalone prediction is compatible with useful
+population-dependent contribution in an actually evolved population, not just
+in a constructed fixture. These counterfactuals do not establish acquired
+competence, algorithmic novelty, or superiority at equal total inference cost.
+The champion contains 2,161 nodes, 109,586 semantic inherited bytes and 17,288
+writable life-state bytes, executing 2,161 node updates per bit.
+
+The final release verification (job 5936) passed all **279 tests**, including
+CUDA and recovery fixtures; CUDA-disabled all-target compilation also passed.
+Independent numerical and evolutionary reviews were completed. Missing derived
+champion recovery and stale elapsed counters were reproduced, corrected and
+covered by regression. Earlier launch jobs 5937/5940 failed before evolution
+because the legacy supervisor rejected the new metric; the specialized
+supervisor was checked before successful jobs 5941/5942. Both successful jobs
+used max-parallel-runs 1 and 585-second hard limits. All provenance, frozen
+binaries, commands and full counterfactuals are retained under
+`runs/collective_20260910T002200Z/`; summary: `results.json`.
+
+**Schema-2 implementation proof (jobs 5986/5987).** All 287 release tests passed
+with real CUDA; CUDA-disabled all-target compilation also passed. Independent
+numerical, evolutionary and acquisition reviews completed. The uniform sum-row
+accounting defect found in review was corrected: both modes allocate two f64
+sum rows (1 MiB per 8 KiB life). Evolved mode additionally keeps positive
+leave-one-out numerator/authority sums (64 MiB per life at K64) to avoid
+catastrophic cancellation on dominant-member removal. These are individual
+buffer sizes, not peak memory.
+
+Analytic acquisition fixtures verify production replay, causal timing, matched
+query boundaries, carried-state sensitivity, authority semantics and early/late
+byte weighting including short final lives. `examples/collective_acquisition.rs`
+compares correct, neutral and mismatched 4 KiB prefixes on 64 disjoint development
+lives, with the last prefix bit held fixed and common query inputs/targets.
+It separates the first 64 query bytes from the remaining 4,032. Useful persistent
+state is evidence to investigate, not proof of a novel learner; rapid within-query
+adaptation can also make this prefix diagnostic negative.
+
+Two full-size generations per arm measured pipeline execution only: 1.06–1.27
+seconds per generation, identical initial population hashes, approximately
+50–56% observed parent-copy proposals but only 11.6–11.9% all-input-proven aliases.
+Cached rebalancing made zero new prediction calls; the neutral arm admitted
+39 exact-neutral births. These are correctness/throughput observations, not
+learning evidence. Preregistered full-size comparisons and frozen binaries:
+`runs/collective_improvements_20260910T014327Z/experiment-plan.json`.
+
+**Full-size schema-2 comparison (jobs 5992–5994).** Seed 1, K64, 16,384 mutation
+proposals, four confirmation lives, distinct observed shortlists and cached
+rebalancing. All arms share the initial Member hash and verified common-generation
+proposal/confirmation schedules. Authority and neutral construction were tested
+separately, not combined. A later single-variable probe disabled only rebalancing
+(job 6002), after observing the baseline plateau.
+
+| Arm | Champion development bpb | Champion gen | Observed gens | Champion node updates/bit |
+|---|---:|---:|---:|---:|
+| New baseline | 7.642451257 | 270 | 407 | 2010 |
+| + evolved authority | 7.326419390 | 425 | 462 | 1981 |
+| + exact-neutral construction | **6.771568252** | 500 | 521 | 2146 |
+| Without extra rebalancing | 7.731439911 | 365 | 467 | 2070 |
+
+Authority improved the matched baseline by 0.31603 bpb; neutral construction
+improved it by 0.87088 and admitted 11,941 exact-neutral births. Disabling
+rebalancing worsened the baseline by 0.08899 bpb: the extra copy phase alone
+does not explain this plateau. Neither conclusion is a multi-seed reliability
+estimate. Across the full runs, conservative aliases avoided 71.7–88.7% of
+mutation-proposal inference; observed parent-copy fractions were 76.5–90.3%.
+This does not make other work free: cached scoring, equality, fingerprinting,
+mixture rebuilding and confirmation still cost time.
+
+**No new overall record and no established acquired learner.** The strongest
+new arm remains 0.11395 bpb worse than the original 6.65762 run. The new baseline
+jointly changes confirmation, shortlisting, rebalancing and runtime costs; the
+original comparison does not isolate those effects. At this stage authority and
+neutral remained independently controlled opt-ins; the continuation below changed
+the neutral default without enabling evolved authority.
+
+Frozen evaluations (5999–6001/6003) replayed all 4,008,800 development bytes,
+including the 2,912-byte tail; the largest absolute saved-score discrepancy was
+3.55e-15 bpb. Complementarity witnesses numbered 46/28/60/38 respectively.
+They do not establish learning. On the same 64 intervention windows, mean late
+neutral-minus-correct and mismatch-minus-correct effects were exactly zero for
+baseline and neutral construction, and below 3.4e-11 bpb in magnitude for the
+other arms. Early effects were small/inconsistent. Thus these diagnostics found
+no meaningful persistent prefix-acquired competence; fast within-query adaptation
+remains outside this negative result. Every authority remained positive on the
+development bits: the authority arm did not demonstrate exact abstention.
+
+All jobs used max-parallel-runs 1 and 585-second hard limits; evolution had a
+540-second internal cap and the prespecified 180-second/0.002-bpb plateau rule
+after at least 128 generations. Baseline and no-rebalancing stopped on that rule
+at 410.5 and 349.0 seconds. Supervisor exit 78 is intentional; the success-only
+diagnostic dependencies were replaced by terminal-state dependencies with an
+explicit expected-stop check. No training was restarted. Their durable population
+checkpoints are generations 396 and 447, versus 407 and 467 complete generation
+records observed before termination; both saved champions replay successfully.
+
+Full counters, resource accounting, stopping qualifications, original and revised
+job IDs, frozen executables, commands and paired acquisition summaries:
+`runs/collective_improvements_20260910T014327Z/results.json`.
+
+**Twelve-minute continuation and neutral-default promotion (job 6007).** Continue
+the latest neutral population at generation 521, not the generation-500 champion.
+Preserve the full population, lineage, seed 1, data and search settings; change
+only the per-invocation time allowance from 540 to 720 seconds in an isolated
+copy of the checkpoint/journals. The frozen executable validates the unchanged
+population hash before resume. The original run remains untouched.
+
+The continuation completed **666 additional generations**, ending at 1187 after
+720.00059 seconds. Its generation-1135 champion scores **5.985545191 development
+bpb**, a 0.78602 improvement over its starting champion and **0.67207 below the
+earlier 6.657616527 record**, the promotion threshold declared before this run.
+Frozen evaluation (6012) reproduces all 4,008,800 development bytes with a
+6.22e-15 bpb discrepancy. Late neutral/mismatched-prefix contrasts remain exactly
+zero; the score improvement does not establish persistent prefix-acquired learning.
+
+Per the requested conditional promotion, neutral replacement now defaults to true
+for new `collective` runs. Its explicit CLI form is
+`--neutral-replacement true|false`, matching the other boolean experiment controls.
+Authority still defaults to uniform; reproducing the previous authority-only arm
+requires `--authority evolved --neutral-replacement false`. Saved settings remain
+explicit in checkpoints; use their matching frozen executable for continuation.
+
+This continuation had additional training compute, not a matched-budget causal
+comparison. Both jobs use max-parallel-runs 1. Evolution had a 780-second hard cap;
+verification used 180 seconds, based on a measured prior 29.846-second evaluation.
+The overly generous queued verification job 6010 was cancelled before starting
+and replaced by 6012 to fit scheduler backfill; no training was repeated.
+Post-promotion verification (6016, max-parallel-runs 1, 180-second hard cap)
+passed all 287 release/CUDA tests. The CLI fixture observes actual neutral births
+with no flag, and zero births for the same purely neutral proposals under explicit
+`--neutral-replacement false`; resume/batch invariance also passed with the new
+default. CUDA-disabled all-target compilation passed.
+Evidence and provenance: `runs/neutral_continue_20260910T031014Z/results.json`.
 
 ## Emergence-first challenger: experimental contract
 

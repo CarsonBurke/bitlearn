@@ -1,12 +1,16 @@
-//! Device-resident arithmetic mixtures of causal production graph predictions.
+//! Device-resident categorical mixtures of causal recurrent graph forecasts.
 //!
-//! Traces are row-major raw f32 p(1), one row per graph and eight entries per
-//! byte. Each life resets graph state and previous input, including a short
-//! final life. Mixture sums are f64 sums of clipped *observed-target*
-//! probabilities, never logits. Only final per-row scalar reductions cross
-//! back to the CPU during normal execution.
+//! Traces are f32 [row][byte][256], authorities f32 [row][byte]. Four initial
+//! forecasts read the initial state. A completed source codepoint is then fully
+//! processed MSB-first; surviving commitments stay frozen and only consumed
+//! horizons are replenished. Scoring targets never enter graph dynamics.
+//! Weighted scoring retains f64 observed-byte numerator/denominator sums and
+//! positive prefix/suffix leave-one-out sums to avoid dominant-vote cancellation.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, LazyLock,
+};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use cudarc::driver::{
@@ -15,7 +19,8 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 
-use super::graph::{resolve, Graph};
+use super::collective_genome::{Member, BYTE_VALUES, LOOKAHEAD_BYTES};
+use super::graph::Source;
 use crate::config::DEFAULT_EPS;
 
 const MODULE: &str = "bitlearn_collective";
@@ -25,7 +30,9 @@ const FUNCTIONS: &[&str] = &[
     "collective_gains",
     "collective_losses",
     "collective_reduce",
-    "collective_replace",
+    "collective_gather",
+    "collective_fingerprints",
+    "collective_equal",
 ];
 
 struct Runtime {
@@ -83,10 +90,28 @@ struct Corpus {
     window_bytes: usize,
 }
 
+// A fresh inference always receives fresh identities, even for equal genomes.
+// Only exact device copies propagate them; they prove equality within these
+// already-computed lives, never permission to reuse inference on another input.
+static NEXT_ROW_ID: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_row_ids(rows: usize) -> Result<std::ops::Range<u64>> {
+    let rows = u64::try_from(rows).context("prediction identity count overflow")?;
+    let start = NEXT_ROW_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(rows)
+        })
+        .map_err(|_| anyhow!("prediction identities exhausted"))?;
+    Ok(start..start + rows)
+}
+
 pub struct Predictions {
     traces: CudaSlice<f32>,
+    authorities: CudaSlice<f32>,
+    evolved: bool,
     corpus: Arc<Corpus>,
     rows: usize,
+    row_ids: Vec<u64>,
 }
 
 impl Predictions {
@@ -99,14 +124,12 @@ impl Predictions {
     pub fn n_bytes(&self) -> usize {
         self.corpus.host.len()
     }
-    fn n_bits(&self) -> usize {
-        self.n_bytes() * 8
-    }
 }
 
 pub struct Mixture {
     predictions: Predictions,
     sums: CudaSlice<f64>,
+    residuals: CudaSlice<f64>,
 }
 
 impl Mixture {
@@ -127,14 +150,22 @@ impl Mixture {
 pub struct Engine {
     runtime: Arc<Runtime>,
     corpus: Option<Arc<Corpus>>,
+    input_host: Vec<u8>,
+    inputs: Option<CudaSlice<u8>>,
     params: Option<CudaSlice<f32>>,
     sources: Option<CudaSlice<i32>>,
+    logits: Option<CudaSlice<f32>>,
+    logit_sources: Option<CudaSlice<i32>>,
     lives: Option<CudaSlice<i32>>,
     comparisons: Option<CudaSlice<i32>>,
     partials: Option<CudaSlice<f64>>,
     results: Option<CudaSlice<f64>>,
+    hashes: Option<CudaSlice<u64>>,
+    equal: Option<CudaSlice<u32>>,
     h_params: Vec<f32>,
     h_sources: Vec<i32>,
+    h_logits: Vec<f32>,
+    h_logit_sources: Vec<i32>,
     h_lives: Vec<i32>,
     h_comparisons: Vec<i32>,
 }
@@ -158,6 +189,7 @@ fn grow<T: DeviceRepr + ValidAsZeroBits>(
 }
 
 fn compatible(a: &Predictions, b: &Predictions) -> Result<()> {
+    ensure!(a.evolved == b.evolved, "collective authority modes differ");
     ensure!(
         Arc::ptr_eq(&a.corpus, &b.corpus)
             || (a.corpus.window_bytes == b.corpus.window_bytes && a.corpus.host == b.corpus.host),
@@ -175,117 +207,204 @@ impl Engine {
         Ok(Self {
             runtime,
             corpus: None,
+            input_host: Vec::new(),
+            inputs: None,
             params: None,
             sources: None,
+            logits: None,
+            logit_sources: None,
             lives: None,
             comparisons: None,
             partials: None,
             results: None,
+            hashes: None,
+            equal: None,
             h_params: Vec::new(),
             h_sources: Vec::new(),
+            h_logits: Vec::new(),
+            h_logit_sources: Vec::new(),
             h_lives: Vec::new(),
             h_comparisons: Vec::new(),
         })
     }
 
-    pub fn predict(
+    /// Collective four-byte forecasts with prediction and authority read from the
+    /// same committed state. Every life, including a short tail, starts afresh.
+    pub fn predict_members(
         &mut self,
-        graphs: &[Graph],
+        members: &[Member],
+        evolved_authority: bool,
         bytes: &[u8],
         window_bytes: usize,
     ) -> Result<Predictions> {
+        self.predict_inputs(members, evolved_authority, bytes, bytes, window_bytes, 0)
+    }
+
+    /// Forecast separate scoring targets from source inputs. Source codepoints
+    /// are revealed only after consuming their frozen forecasts. Every byte in
+    /// `neutral_prefix_bytes` feeds neutral 0.5 for all eight ticks in each life.
+    /// Parsing uses inputs; targets never affect boundaries or graph dynamics.
+    pub fn predict_inputs(
+        &mut self,
+        members: &[Member],
+        evolved_authority: bool,
+        inputs: &[u8],
+        targets: &[u8],
+        window_bytes: usize,
+        neutral_prefix_bytes: usize,
+    ) -> Result<Predictions> {
+        self.predict_impl(
+            members,
+            evolved_authority,
+            inputs,
+            targets,
+            window_bytes,
+            neutral_prefix_bytes,
+        )
+    }
+
+    fn predict_impl(
+        &mut self,
+        members: &[Member],
+        evolved: bool,
+        inputs: &[u8],
+        targets: &[u8],
+        window_bytes: usize,
+        neutral_prefix_bytes: usize,
+    ) -> Result<Predictions> {
+        let rows = members.len();
         ensure!(
-            !graphs.is_empty(),
+            rows > 0,
             "collective prediction requires at least one graph"
         );
         ensure!(
-            !bytes.is_empty(),
-            "collective prediction requires nonempty bytes"
-        );
-        ensure!(window_bytes > 0, "collective life window must be positive");
-        ensure!(
-            bytes.len() <= i32::MAX as usize,
-            "collective corpus exceeds CUDA byte indexing range"
+            !targets.is_empty(),
+            "collective prediction requires nonempty targets"
         );
         ensure!(
-            graphs.len() <= i32::MAX as usize,
-            "collective graph count exceeds CUDA indexing range"
+            inputs.len() == targets.len(),
+            "collective input/target lengths differ"
         );
-        let window_bytes = window_bytes.min(bytes.len());
-        let windows = bytes.len().div_ceil(window_bytes);
-        let lives = graphs
-            .len()
+        ensure!(
+            window_bytes > 0 && window_bytes <= i32::MAX as usize,
+            "collective life window exceeds CUDA indexing range"
+        );
+        ensure!(
+            neutral_prefix_bytes <= window_bytes,
+            "neutral prefix exceeds life window"
+        );
+        ensure!(
+            targets.len() <= i32::MAX as usize,
+            "collective corpus exceeds CUDA indexing range"
+        );
+        ensure!(
+            rows <= i32::MAX as usize / (2 * LOOKAHEAD_BYTES * BYTE_VALUES),
+            "collective categorical heads exceed CUDA indexing range"
+        );
+        let windows = targets.len().div_ceil(window_bytes);
+        let lives = rows
             .checked_mul(windows)
             .ok_or_else(|| anyhow!("collective life count overflow"))?;
         ensure!(
-            lives <= self.runtime.max_grid_x && lives <= i32::MAX as usize / 6,
+            lives <= self.runtime.max_grid_x && lives <= i32::MAX as usize / 7,
             "collective life batch exceeds CUDA indexing or grid range"
         );
-        let total = graphs
+        let total = members
             .iter()
-            .try_fold(0usize, |sum, graph| sum.checked_add(graph.node_count()))
+            .try_fold(0usize, |sum, member| {
+                sum.checked_add(member.graph.node_count())
+            })
             .ok_or_else(|| anyhow!("collective node count overflow"))?;
         ensure!(
             total <= i32::MAX as usize / 6,
             "collective parameters exceed CUDA indexing range"
         );
-        let longest = graphs.iter().map(Graph::node_count).max().unwrap_or(0);
+        let longest = members
+            .iter()
+            .map(|member| member.graph.node_count())
+            .max()
+            .unwrap_or(0);
         let shared = longest
             .checked_mul(8)
-            .ok_or_else(|| anyhow!("collective shared memory size overflow"))?;
+            .ok_or_else(|| anyhow!("collective shared memory overflow"))?;
+        let shared_total = shared
+            // Padded transpose plus eight warp partials in collective.cu.
+            .checked_add((32 * 9 + 8) * std::mem::size_of::<f64>())
+            .ok_or_else(|| anyhow!("collective shared memory overflow"))?;
         ensure!(
-            shared <= self.runtime.max_shared_bytes,
-            "collective graph needs {shared} shared bytes/block, device supports {}",
+            shared_total <= self.runtime.max_shared_bytes,
+            "collective graph needs {shared_total} shared bytes/block, device supports {}",
             self.runtime.max_shared_bytes
         );
-        let threads = longest.next_power_of_two().clamp(32, 256);
+        let threads = BYTE_VALUES;
         ensure!(
             threads <= self.runtime.max_threads,
-            "collective graph exceeds CUDA thread limit"
+            "collective categorical prediction exceeds CUDA thread limit"
         );
-        let n_bits = bytes
-            .len()
-            .checked_mul(8)
-            .ok_or_else(|| anyhow!("collective bit count overflow"))?;
-        let trace_count = graphs
-            .len()
-            .checked_mul(n_bits)
-            .ok_or_else(|| anyhow!("collective trace size overflow"))?;
-        ensure!(
-            trace_count
-                .checked_mul(std::mem::size_of::<f32>())
-                .is_some(),
-            "collective trace byte size overflow"
-        );
-
+        let n_bytes = targets.len();
+        let sample_count = rows
+            .checked_mul(n_bytes)
+            .ok_or_else(|| anyhow!("collective sample count overflow"))?;
+        let trace_count = sample_count
+            .checked_mul(BYTE_VALUES)
+            .filter(|&count| count.checked_mul(std::mem::size_of::<f32>()).is_some())
+            .ok_or_else(|| anyhow!("collective categorical trace size overflow"))?;
         self.h_params.clear();
         self.h_sources.clear();
+        self.h_logits.clear();
+        self.h_logit_sources.clear();
         self.h_lives.clear();
-        for (row, graph) in graphs.iter().enumerate() {
-            let (sources, output) = resolve(graph)?;
+        for (row, member) in members.iter().enumerate() {
+            let graph = &member.graph;
+            member.validate(i32::MAX as usize)?;
+            let head_start = self.h_logit_sources.len() as i32;
+            let indices: std::collections::HashMap<_, _> = graph
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(index, node)| (node.id, index as i32))
+                .collect();
+            for logit in &member.logits {
+                self.h_logits.extend_from_slice(&[logit.weight, logit.bias]);
+                self.h_logit_sources
+                    .push(*indices.get(&logit.source).unwrap_or(&-3));
+            }
+            let authority = *indices.get(&member.authority).unwrap_or(&-3);
             let start = (self.h_params.len() / 6) as i32;
             for life in 0..windows {
                 let offset = life * window_bytes;
                 self.h_lives.extend_from_slice(&[
                     start,
                     graph.node_count() as i32,
-                    output,
+                    head_start,
                     offset as i32,
-                    window_bytes.min(bytes.len() - offset) as i32,
+                    window_bytes.min(targets.len() - offset) as i32,
                     row as i32,
+                    authority,
                 ]);
             }
-            for (node, source) in graph.nodes.iter().zip(sources) {
+            for node in &graph.nodes {
                 self.h_params.extend_from_slice(&node.q);
                 self.h_params
                     .extend_from_slice(&[node.lambda, node.initial]);
-                self.h_sources.extend_from_slice(&source);
+                // Source ABI shared with graph_common.cuh; Graph::output is not
+                // part of the collective readout and must not be validated here.
+                self.h_sources
+                    .extend_from_slice(&node.sources.map(|source| match source {
+                        Source::Node(id) => *indices.get(&id).unwrap_or(&-3),
+                        Source::PreviousInput => -1,
+                        Source::Zero => -2,
+                        Source::Half => -3,
+                        Source::One => -4,
+                    }));
             }
         }
         let dev = &self.runtime.dev;
         grow(dev, &mut self.params, total * 6)?;
         grow(dev, &mut self.sources, total * 2)?;
-        grow(dev, &mut self.lives, lives * 6)?;
+        grow(dev, &mut self.logits, self.h_logits.len())?;
+        grow(dev, &mut self.logit_sources, self.h_logit_sources.len())?;
+        grow(dev, &mut self.lives, lives * 7)?;
         dev.htod_sync_copy_into(
             &self.h_params,
             &mut self.params.as_mut().unwrap().slice_mut(..total * 6),
@@ -295,24 +414,57 @@ impl Engine {
             &mut self.sources.as_mut().unwrap().slice_mut(..total * 2),
         )?;
         dev.htod_sync_copy_into(
+            &self.h_logits,
+            &mut self
+                .logits
+                .as_mut()
+                .unwrap()
+                .slice_mut(..self.h_logits.len()),
+        )?;
+        dev.htod_sync_copy_into(
+            &self.h_logit_sources,
+            &mut self
+                .logit_sources
+                .as_mut()
+                .unwrap()
+                .slice_mut(..self.h_logit_sources.len()),
+        )?;
+        dev.htod_sync_copy_into(
             &self.h_lives,
-            &mut self.lives.as_mut().unwrap().slice_mut(..lives * 6),
+            &mut self.lives.as_mut().unwrap().slice_mut(..lives * 7),
         )?;
         if self
             .corpus
             .as_ref()
-            .is_none_or(|corpus| corpus.window_bytes != window_bytes || &*corpus.host != bytes)
+            .is_none_or(|corpus| corpus.window_bytes != window_bytes || &*corpus.host != targets)
         {
             self.corpus = Some(Arc::new(Corpus {
-                host: bytes.into(),
-                device: dev.htod_sync_copy(bytes)?,
+                host: targets.into(),
+                device: dev.htod_sync_copy(targets)?,
                 window_bytes,
             }));
         }
         let corpus = self.corpus.as_ref().unwrap().clone();
-        // Every trace entry is written by exactly one life before any read.
-        let mut traces = unsafe { dev.alloc::<f32>(trace_count) }
-            .context("allocating collective prediction matrix")?;
+        // Ordinary prediction shares the scoring corpus allocation. Diagnostic
+        // inputs are independently cached and can never overwrite target bytes.
+        if inputs != targets && (self.inputs.is_none() || self.input_host != inputs) {
+            grow(dev, &mut self.inputs, inputs.len())?;
+            dev.htod_sync_copy_into(
+                inputs,
+                &mut self.inputs.as_mut().unwrap().slice_mut(..inputs.len()),
+            )?;
+            self.input_host.clear();
+            self.input_host.extend_from_slice(inputs);
+        }
+        let device_inputs = if inputs == targets {
+            &corpus.device
+        } else {
+            self.inputs.as_ref().unwrap()
+        };
+        let mut traces =
+            unsafe { dev.alloc::<f32>(trace_count) }.context("allocating categorical traces")?;
+        let mut authorities =
+            unsafe { dev.alloc::<f32>(sample_count) }.context("allocating authority traces")?;
         let function = dev
             .get_func(MODULE, "collective_predict")
             .ok_or_else(|| anyhow!("missing collective predict kernel"))?;
@@ -327,24 +479,36 @@ impl Engine {
                     self.params.as_ref().unwrap(),
                     self.sources.as_ref().unwrap(),
                     self.lives.as_ref().unwrap(),
-                    &corpus.device,
+                    self.logits.as_ref().unwrap(),
+                    self.logit_sources.as_ref().unwrap(),
+                    device_inputs,
                     &mut traces,
-                    n_bits as u64,
+                    &mut authorities,
+                    n_bytes as u64,
+                    neutral_prefix_bytes as u64,
+                    evolved as i32,
+                    DEFAULT_EPS,
                 ),
             )
         }
         .context("launching collective graph predictions")?;
         Ok(Predictions {
             traces,
+            authorities,
+            evolved,
             corpus,
-            rows: graphs.len(),
+            rows,
+            row_ids: fresh_row_ids(rows)?.collect(),
         })
     }
 
-    fn bit_launch(&self, n_bits: usize) -> LaunchConfig {
+    fn byte_launch(&self, n_bytes: usize) -> LaunchConfig {
         LaunchConfig {
             grid_dim: (
-                n_bits.div_ceil(256).min(self.runtime.max_grid_x).min(65535) as u32,
+                n_bytes
+                    .div_ceil(256)
+                    .min(self.runtime.max_grid_x)
+                    .min(65535) as u32,
                 1,
                 1,
             ),
@@ -354,33 +518,62 @@ impl Engine {
     }
 
     pub fn mixture(&mut self, predictions: Predictions) -> Result<Mixture> {
-        let n_bits = predictions.n_bits();
-        let dev = &self.runtime.dev;
-        // The sum kernel initializes every bit; no redundant matrix zero-fill.
-        let mut sums = unsafe { dev.alloc::<f64>(n_bits) }
-            .context("allocating collective probability sums")?;
-        let function = dev
+        ensure!(
+            !predictions.is_empty(),
+            "collective mixture requires resident rows"
+        );
+        let n_bytes = predictions.n_bytes();
+        let count = n_bytes
+            .checked_mul(2)
+            .filter(|&count| count.checked_mul(8).is_some())
+            .ok_or_else(|| anyhow!("collective sum size overflow"))?;
+        let sums = unsafe { self.runtime.dev.alloc::<f64>(count) }?;
+        let residual_count = if predictions.evolved {
+            count
+                .checked_mul(predictions.rows)
+                .filter(|&count| count.checked_mul(8).is_some())
+                .ok_or_else(|| anyhow!("collective residual size overflow"))?
+        } else {
+            1
+        };
+        // The uniform kernel never dereferences this one-element residual buffer.
+        let residuals = unsafe { self.runtime.dev.alloc::<f64>(residual_count) }?;
+        let mut mixture = Mixture {
+            predictions,
+            sums,
+            residuals,
+        };
+        self.rebuild(&mut mixture)?;
+        Ok(mixture)
+    }
+
+    fn rebuild(&self, mixture: &mut Mixture) -> Result<()> {
+        let predictions = &mixture.predictions;
+        let function = self
+            .runtime
+            .dev
             .get_func(MODULE, "collective_sum")
             .ok_or_else(|| anyhow!("missing collective sum kernel"))?;
         unsafe {
             function.launch(
-                self.bit_launch(n_bits),
+                self.byte_launch(predictions.n_bytes()),
                 (
                     &predictions.traces,
+                    &predictions.authorities,
                     &predictions.corpus.device,
-                    &mut sums,
-                    n_bits as u64,
+                    &mut mixture.sums,
+                    &mut mixture.residuals,
+                    predictions.n_bytes() as u64,
                     predictions.rows as i32,
-                    DEFAULT_EPS,
+                    predictions.evolved as i32,
                 ),
             )
         }
-        .context("forming arithmetic collective mixture")?;
-        Ok(Mixture { predictions, sums })
+        .context("forming collective weighted mixture")
     }
 
-    fn prepare_reduction(&mut self, n_bits: usize, rows: usize) -> Result<(usize, LaunchConfig)> {
-        let tiles = n_bits.div_ceil(1024);
+    fn prepare_reduction(&mut self, n_bytes: usize, rows: usize) -> Result<(usize, LaunchConfig)> {
+        let tiles = n_bytes.div_ceil(1024);
         ensure!(
             rows > 0 && rows <= self.runtime.max_grid_y && rows <= self.runtime.max_grid_x,
             "collective reduction rows exceed CUDA grid range"
@@ -433,7 +626,7 @@ impl Engine {
         Ok(values)
     }
 
-    /// G = sum log2(1 + (p_candidate - p_victim)/(K*P)) / n_bytes.
+    /// Exact byte-normalized log-likelihood improvement for each replacement.
     /// One victim per candidate row; candidates never modify the supplied mix.
     pub fn gains(
         &mut self,
@@ -479,7 +672,10 @@ impl Engine {
             victims.iter().all(|&slot| slot < mixture.len()),
             "collective victim slot out of range"
         );
-        let (tiles, launch) = self.prepare_reduction(candidates.n_bits(), victims.len())?;
+        if victims.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (tiles, launch) = self.prepare_reduction(candidates.n_bytes(), victims.len())?;
         self.h_comparisons.clear();
         for (row, &slot) in victims.iter().enumerate() {
             self.h_comparisons.extend_from_slice(&[
@@ -505,13 +701,17 @@ impl Engine {
                 launch,
                 (
                     &mixture.predictions.traces,
+                    &mixture.predictions.authorities,
                     &mixture.sums,
+                    &mixture.residuals,
                     &candidates.traces,
+                    &candidates.authorities,
                     &candidates.corpus.device,
                     self.comparisons.as_ref().unwrap(),
                     self.partials.as_mut().unwrap(),
-                    candidates.n_bits() as u64,
-                    DEFAULT_EPS,
+                    candidates.n_bytes() as u64,
+                    mixture.len() as i32,
+                    candidates.evolved as i32,
                 ),
             )
         }
@@ -519,7 +719,7 @@ impl Engine {
         self.finish_reduction(tiles, victims.len(), candidates.n_bytes())
     }
 
-    /// Update both the live mixture denominator and the replaced resident trace.
+    /// Copy both readouts, then rebuild sums without accumulating subtraction error.
     pub fn replace(
         &mut self,
         mixture: &mut Mixture,
@@ -536,34 +736,34 @@ impl Engine {
             candidate < candidates.len(),
             "collective candidate row out of range"
         );
-        let n_bits = candidates.n_bits();
-        let function = self
-            .runtime
-            .dev
-            .get_func(MODULE, "collective_replace")
-            .ok_or_else(|| anyhow!("missing collective replacement kernel"))?;
-        unsafe {
-            function.launch(
-                self.bit_launch(n_bits),
-                (
-                    &mut mixture.predictions.traces,
-                    &mut mixture.sums,
-                    &candidates.traces,
-                    &candidates.corpus.device,
-                    n_bits as u64,
-                    slot as i32,
-                    candidate as i32,
-                    DEFAULT_EPS,
-                ),
-            )
-        }
-        .context("updating collective resident and mixture")?;
-        Ok(())
+        self.copy_rows(candidates, &[candidate], &mut mixture.predictions, slot)?;
+        self.rebuild(mixture)
     }
 
     pub fn loss(&mut self, mixture: &Mixture) -> Result<f64> {
+        self.loss_range(mixture, 0, mixture.predictions.corpus.window_bytes)
+    }
+
+    /// Score [start_byte, end_byte) within every life. A short final life
+    /// contributes only its actual included bytes, not an equal-window average.
+    pub fn loss_range(
+        &mut self,
+        mixture: &Mixture,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Result<f64> {
         let predictions = &mixture.predictions;
-        let (tiles, launch) = self.prepare_reduction(predictions.n_bits(), 1)?;
+        let window = predictions.corpus.window_bytes;
+        ensure!(
+            start_byte < end_byte && end_byte <= window,
+            "invalid collective per-life score range"
+        );
+        let full = predictions.n_bytes() / window;
+        let remainder = predictions.n_bytes() % window;
+        let scored =
+            full * (end_byte - start_byte) + remainder.min(end_byte).saturating_sub(start_byte);
+        ensure!(scored > 0, "collective score range includes no bytes");
+        let (tiles, launch) = self.prepare_reduction(predictions.n_bytes(), 1)?;
         let function = self
             .runtime
             .dev
@@ -577,27 +777,29 @@ impl Engine {
                     &mixture.sums,
                     &predictions.corpus.device,
                     self.partials.as_mut().unwrap(),
-                    predictions.n_bits() as u64,
-                    predictions.len() as i32,
+                    predictions.n_bytes() as u64,
                     0i32,
-                    DEFAULT_EPS,
+                    window as u64,
+                    start_byte as u64,
+                    end_byte as u64,
                 ),
             )
         }
         .context("scoring collective mixture loss")?;
-        Ok(self.finish_reduction(tiles, 1, predictions.n_bytes())?[0])
+        Ok(self.finish_reduction(tiles, 1, scored)?[0])
     }
 
     pub fn individual_losses(&mut self, predictions: &Predictions) -> Result<Vec<f64>> {
-        let (tiles, launch) = self.prepare_reduction(predictions.n_bits(), predictions.len())?;
+        if predictions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (tiles, launch) = self.prepare_reduction(predictions.n_bytes(), predictions.len())?;
         let function = self
             .runtime
             .dev
             .get_func(MODULE, "collective_losses")
             .ok_or_else(|| anyhow!("missing collective individual loss kernel"))?;
         unsafe {
-            // The sum pointer is unused in individual mode. A valid f64 staging
-            // pointer avoids a separate dummy allocation or nullable device ABI.
             function.launch(
                 launch,
                 (
@@ -605,10 +807,11 @@ impl Engine {
                     self.results.as_ref().unwrap(),
                     &predictions.corpus.device,
                     self.partials.as_mut().unwrap(),
-                    predictions.n_bits() as u64,
-                    predictions.len() as i32,
+                    predictions.n_bytes() as u64,
                     1i32,
-                    DEFAULT_EPS,
+                    predictions.corpus.window_bytes as u64,
+                    0u64,
+                    predictions.corpus.window_bytes as u64,
                 ),
             )
         }
@@ -616,7 +819,293 @@ impl Engine {
         self.finish_reduction(tiles, predictions.len(), predictions.n_bytes())
     }
 
-    /// Correctness fixtures only: download raw row-major f32 p(1) traces.
+    /// Device-to-device copies only; graph dynamics are not evaluated again.
+    pub fn clone_predictions(&self, predictions: &Predictions) -> Result<Predictions> {
+        Ok(Predictions {
+            traces: predictions.traces.try_clone()?,
+            authorities: predictions.authorities.try_clone()?,
+            evolved: predictions.evolved,
+            corpus: predictions.corpus.clone(),
+            rows: predictions.rows,
+            row_ids: predictions.row_ids.clone(),
+        })
+    }
+
+    pub fn snapshot(&self, mixture: &Mixture) -> Result<Predictions> {
+        self.clone_predictions(&mixture.predictions)
+    }
+
+    fn allocate_like(&self, source: &Predictions, rows: usize) -> Result<Predictions> {
+        ensure!(
+            rows <= i32::MAX as usize,
+            "collective row count exceeds CUDA indexing range"
+        );
+        let samples = rows
+            .checked_mul(source.n_bytes())
+            .ok_or_else(|| anyhow!("collective sample count overflow"))?;
+        let count = samples
+            .checked_mul(BYTE_VALUES)
+            .filter(|&count| count.checked_mul(std::mem::size_of::<f32>()).is_some())
+            .ok_or_else(|| anyhow!("collective categorical trace size overflow"))?;
+        Ok(Predictions {
+            traces: unsafe { self.runtime.dev.alloc::<f32>(count) }?,
+            authorities: unsafe { self.runtime.dev.alloc::<f32>(samples) }?,
+            evolved: source.evolved,
+            corpus: source.corpus.clone(),
+            rows,
+            row_ids: fresh_row_ids(rows)?.collect(),
+        })
+    }
+
+    fn copy_rows(
+        &mut self,
+        source: &Predictions,
+        rows: &[usize],
+        dest: &mut Predictions,
+        dest_row: usize,
+    ) -> Result<()> {
+        compatible(source, dest)?;
+        ensure!(
+            rows.iter().all(|&row| row < source.rows),
+            "collective gather row out of range"
+        );
+        ensure!(
+            dest_row <= dest.rows && rows.len() <= dest.rows - dest_row,
+            "collective copy destination out of range"
+        );
+        if rows.is_empty() {
+            return Ok(());
+        }
+        // A failed/partial device copy must not leave a stale equality proof.
+        for (id, fresh) in dest.row_ids[dest_row..dest_row + rows.len()]
+            .iter_mut()
+            .zip(fresh_row_ids(rows.len())?)
+        {
+            *id = fresh;
+        }
+        // Single-row replacements and contiguous snapshots need no index upload
+        // or gather kernel. Keep arbitrary/repeated row maps on the gather path.
+        if rows.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+            let samples = rows.len() * source.n_bytes();
+            let start = rows[0] * source.n_bytes();
+            let dest_start = dest_row * source.n_bytes();
+            self.runtime.dev.dtod_copy(
+                &source
+                    .traces
+                    .slice(start * BYTE_VALUES..(start + samples) * BYTE_VALUES),
+                &mut dest
+                    .traces
+                    .slice_mut(dest_start * BYTE_VALUES..(dest_start + samples) * BYTE_VALUES),
+            )?;
+            self.runtime.dev.dtod_copy(
+                &source.authorities.slice(start..start + samples),
+                &mut dest.authorities.slice_mut(dest_start..dest_start + samples),
+            )?;
+            dest.row_ids[dest_row..dest_row + rows.len()]
+                .copy_from_slice(&source.row_ids[rows[0]..rows[0] + rows.len()]);
+            return Ok(());
+        }
+        self.h_comparisons.clear();
+        self.h_comparisons
+            .extend(rows.iter().map(|&row| row as i32));
+        let dev = &self.runtime.dev;
+        grow(dev, &mut self.comparisons, rows.len())?;
+        dev.htod_sync_copy_into(
+            &self.h_comparisons,
+            &mut self.comparisons.as_mut().unwrap().slice_mut(..rows.len()),
+        )?;
+        let count = rows.len() * source.n_bytes();
+        let function = dev
+            .get_func(MODULE, "collective_gather")
+            .ok_or_else(|| anyhow!("missing collective gather kernel"))?;
+        unsafe {
+            function.launch(
+                self.byte_launch(count * BYTE_VALUES),
+                (
+                    &source.traces,
+                    &source.authorities,
+                    &mut dest.traces,
+                    &mut dest.authorities,
+                    self.comparisons.as_ref().unwrap(),
+                    source.n_bytes() as u64,
+                    count as u64,
+                    (dest_row * source.n_bytes()) as u64,
+                ),
+            )
+        }
+        .context("gathering cached collective rows")?;
+        for (to, &from) in dest.row_ids[dest_row..dest_row + rows.len()]
+            .iter_mut()
+            .zip(rows)
+        {
+            *to = source.row_ids[from];
+        }
+        Ok(())
+    }
+
+    pub fn gather(&mut self, predictions: &Predictions, rows: &[usize]) -> Result<Predictions> {
+        ensure!(
+            rows.iter().all(|&row| row < predictions.rows),
+            "collective gather row out of range"
+        );
+        let mut gathered = self.allocate_like(predictions, rows.len())?;
+        self.copy_rows(predictions, rows, &mut gathered, 0)?;
+        Ok(gathered)
+    }
+
+    pub fn concatenate(&mut self, batches: &[&Predictions]) -> Result<Predictions> {
+        let first = batches
+            .first()
+            .ok_or_else(|| anyhow!("collective concatenate needs a batch"))?;
+        let mut rows = 0usize;
+        for batch in batches {
+            compatible(first, batch)?;
+            rows = rows
+                .checked_add(batch.rows)
+                .ok_or_else(|| anyhow!("collective row count overflow"))?;
+        }
+        let mut combined = self.allocate_like(first, rows)?;
+        let mut offset = 0;
+        for batch in batches {
+            let count = batch.traces.len();
+            if count > 0 {
+                self.runtime.dev.dtod_copy(
+                    &batch.traces,
+                    &mut combined.traces.slice_mut(offset..offset + count),
+                )?;
+                self.runtime.dev.dtod_copy(
+                    &batch.authorities,
+                    &mut combined
+                        .authorities
+                        .slice_mut(offset / BYTE_VALUES..(offset + count) / BYTE_VALUES),
+                )?;
+                let first_row = offset / (first.n_bytes() * BYTE_VALUES);
+                combined.row_ids[first_row..first_row + batch.rows].copy_from_slice(&batch.row_ids);
+                offset += count;
+            }
+        }
+        Ok(combined)
+    }
+
+    pub fn fingerprints(&mut self, predictions: &Predictions) -> Result<Vec<[u64; 2]>> {
+        if predictions.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            predictions.rows <= self.runtime.max_grid_x,
+            "collective fingerprint rows exceed CUDA grid range"
+        );
+        let count = predictions
+            .rows
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("collective hash count overflow"))?;
+        grow(&self.runtime.dev, &mut self.hashes, count)?;
+        let function = self
+            .runtime
+            .dev
+            .get_func(MODULE, "collective_fingerprints")
+            .ok_or_else(|| anyhow!("missing collective fingerprint kernel"))?;
+        unsafe {
+            function.launch(
+                LaunchConfig {
+                    grid_dim: (predictions.rows as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (
+                    &predictions.traces,
+                    &predictions.authorities,
+                    self.hashes.as_mut().unwrap(),
+                    predictions.n_bytes() as u64,
+                ),
+            )
+        }
+        .context("fingerprinting collective rows")?;
+        let hashes = self
+            .runtime
+            .dev
+            .dtoh_sync_copy(&self.hashes.as_ref().unwrap().slice(..count))?;
+        Ok(hashes
+            .chunks_exact(2)
+            .map(|pair| [pair[0], pair[1]])
+            .collect())
+    }
+
+    /// Exact authority and full active categorical-vector equality.
+    /// Abstaining private distributions have no observable mixture effect.
+    pub fn equal_rows(
+        &mut self,
+        a: &Predictions,
+        b: &Predictions,
+        left: &[usize],
+        right: &[usize],
+    ) -> Result<Vec<bool>> {
+        compatible(a, b)?;
+        ensure!(
+            left.len() == right.len(),
+            "collective equality index counts differ"
+        );
+        ensure!(
+            left.iter().all(|&row| row < a.rows) && right.iter().all(|&row| row < b.rows),
+            "collective equality row out of range"
+        );
+        if left.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            left.len() <= self.runtime.max_grid_x,
+            "collective equality rows exceed CUDA grid range"
+        );
+        let mut equal = vec![true; left.len()];
+        self.h_comparisons.clear();
+        let mut pending = Vec::new();
+        for (index, (&l, &r)) in left.iter().zip(right).enumerate() {
+            if a.row_ids[l] != b.row_ids[r] {
+                self.h_comparisons.extend_from_slice(&[l as i32, r as i32]);
+                pending.push(index);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(equal);
+        }
+        let count = self.h_comparisons.len();
+        let dev = &self.runtime.dev;
+        grow(dev, &mut self.comparisons, count)?;
+        grow(dev, &mut self.equal, pending.len())?;
+        dev.htod_sync_copy_into(
+            &self.h_comparisons,
+            &mut self.comparisons.as_mut().unwrap().slice_mut(..count),
+        )?;
+        let function = dev
+            .get_func(MODULE, "collective_equal")
+            .ok_or_else(|| anyhow!("missing collective equality kernel"))?;
+        unsafe {
+            function.launch(
+                LaunchConfig {
+                    grid_dim: (pending.len() as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (
+                    &a.traces,
+                    &a.authorities,
+                    &b.traces,
+                    &b.authorities,
+                    self.comparisons.as_ref().unwrap(),
+                    self.equal.as_mut().unwrap(),
+                    a.n_bytes() as u64,
+                ),
+            )
+        }
+        .context("comparing collective rows exactly")?;
+        let values = dev.dtoh_sync_copy(&self.equal.as_ref().unwrap().slice(..pending.len()))?;
+        for (index, value) in pending.into_iter().zip(values) {
+            equal[index] = value != 0;
+        }
+        Ok(equal)
+    }
+
+    /// Download full categorical probabilities in f32 [row][byte][256] order.
     pub fn download_predictions(&self, predictions: &Predictions) -> Result<Vec<f32>> {
         self.runtime
             .dev
@@ -624,11 +1113,27 @@ impl Engine {
             .context("downloading collective prediction fixture")
     }
 
-    /// Correctness fixtures only: per-bit sum of clipped target probabilities.
+    /// Download frozen f32 [row][byte] authority (one in uniform mode).
+    pub fn download_authorities(&self, predictions: &Predictions) -> Result<Vec<f32>> {
+        self.runtime
+            .dev
+            .dtoh_sync_copy(&predictions.authorities)
+            .context("downloading collective authority fixture")
+    }
+
+    /// Download per-byte weighted observed-target numerators, before normalization.
     pub fn download_sums(&self, mixture: &Mixture) -> Result<Vec<f64>> {
         self.runtime
             .dev
-            .dtoh_sync_copy(&mixture.sums)
+            .dtoh_sync_copy(&mixture.sums.slice(..mixture.predictions.n_bytes()))
             .context("downloading collective mixture fixture")
+    }
+
+    /// Download per-byte total authority, before normalization.
+    pub fn download_authority_sums(&self, mixture: &Mixture) -> Result<Vec<f64>> {
+        self.runtime
+            .dev
+            .dtoh_sync_copy(&mixture.sums.slice(mixture.predictions.n_bytes()..))
+            .context("downloading collective total-authority fixture")
     }
 }

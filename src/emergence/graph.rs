@@ -92,6 +92,13 @@ impl Graph {
     }
 
     pub fn validate(&self, max_nodes: usize) -> Result<()> {
+        self.validate_nodes(max_nodes)?;
+        ensure!(self.output < self.next_id, "output ID was never allocated");
+        Ok(())
+    }
+
+    /// Collective readouts replace `output`; validate only the recurrent graph.
+    pub(super) fn validate_nodes(&self, max_nodes: usize) -> Result<()> {
         ensure!(
             !self.nodes.is_empty(),
             "graph must contain at least one node"
@@ -100,7 +107,6 @@ impl Graph {
             self.nodes.len() <= max_nodes,
             "graph exceeds node cap {max_nodes}"
         );
-        ensure!(self.output < self.next_id, "output ID was never allocated");
         let mut ids = HashSet::with_capacity(self.nodes.len());
         for node in &self.nodes {
             ensure!(
@@ -176,24 +182,34 @@ impl Graph {
         let events =
             mutation_events.floor() as usize + usize::from(rng.gen_bool(mutation_events.fract()));
         for _ in 0..events {
-            let field = rng.gen_range(0..self.nodes.len() * 8 + 1);
-            if field == self.nodes.len() * 8 {
+            let readout = self.nodes.len() * 8;
+            let field = rng.gen_range(0..readout + 1);
+            if field == readout {
                 self.output = self.nodes[rng.gen_range(0..self.nodes.len())].id;
             } else {
-                let (i, slot) = (field / 8, field % 8);
-                if slot < 2 {
-                    self.nodes[i].sources[slot] = self.random_source(rng);
-                } else {
-                    let node = &mut self.nodes[i];
-                    let value = match slot {
-                        2..=5 => &mut node.q[slot - 2],
-                        6 => &mut node.lambda,
-                        _ => &mut node.initial,
-                    };
-                    mutate_parameter(rng, value);
-                }
+                self.mutate_node_field(rng, field);
             }
         }
+        self.mutate_structure(rng, max_nodes, length_p);
+    }
+
+    /// Mutate one of the eight inherited fields per node, excluding readouts.
+    pub(super) fn mutate_node_field(&mut self, rng: &mut impl Rng, field: usize) {
+        let (i, slot) = (field / 8, field % 8);
+        if slot < 2 {
+            self.nodes[i].sources[slot] = self.random_source(rng);
+        } else {
+            let node = &mut self.nodes[i];
+            let value = match slot {
+                2..=5 => &mut node.q[slot - 2],
+                6 => &mut node.lambda,
+                _ => &mut node.initial,
+            };
+            mutate_parameter(rng, value);
+        }
+    }
+
+    pub(super) fn mutate_structure(&mut self, rng: &mut impl Rng, max_nodes: usize, length_p: f64) {
         if rng.gen_bool(length_p) {
             let i = rng.gen_range(0..self.nodes.len());
             if rng.gen_bool(0.5) {
@@ -265,14 +281,19 @@ fn reference(
     graph: &Graph,
     window: &BitSlice<'_>,
     mask_input: bool,
+    input_delay_bits: usize,
     mut trace: Option<&mut Vec<f64>>,
 ) -> Result<Score> {
     let (sources, output) = resolve(graph)?;
     let mut state: Vec<f32> = graph.nodes.iter().map(|node| node.initial).collect();
     let mut next = vec![0.0; state.len()];
-    let mut previous = 0.5;
     let mut nll = 0.0;
     for bit in 0..window.n_bits() {
+        let previous = if mask_input || bit < input_delay_bits {
+            0.5
+        } else {
+            window.bit(bit - input_delay_bits) as f32
+        };
         for (i, node) in graph.nodes.iter().enumerate() {
             let u = source_value(sources[i][0], &state, previous);
             let v = source_value(sources[i][1], &state, previous);
@@ -290,7 +311,6 @@ fn reference(
         }
         let target = window.bit(bit);
         nll += crate::chem::binary_nll_bits(target, p);
-        previous = if mask_input { 0.5 } else { target as f32 };
     }
     Ok(Score {
         bpb: if window.is_empty() {
@@ -304,7 +324,7 @@ fn reference(
     })
 }
 
-/// CPU reference only; production experiments must use evaluate_cuda.
+/// CPU next-bit reference (one-bit input delay); production uses evaluate_cuda.
 pub fn evaluate_cpu(
     graphs: &[Graph],
     window: &BitSlice<'_>,
@@ -312,14 +332,28 @@ pub fn evaluate_cpu(
 ) -> Result<Vec<Score>> {
     graphs
         .iter()
-        .map(|graph| reference(graph, window, mask_input, None))
+        .map(|graph| reference(graph, window, mask_input, 1, None))
         .collect()
 }
 
-/// CPU-reference emitted probabilities, after commit and before target reveal.
-pub fn trace_cpu(graph: &Graph, window: &BitSlice<'_>, mask_input: bool) -> Result<Vec<f64>> {
+/// CPU-reference probabilities after each synchronous commit. Before tick `t`,
+/// the sensor reads bit `t - input_delay_bits`, or neutral 0.5 before that source
+/// exists (and throughout masked lives). Standalone next-bit graphs use delay 1;
+/// categorical collectives have a separate complete-codepoint reference.
+pub fn trace_cpu(
+    graph: &Graph,
+    window: &BitSlice<'_>,
+    mask_input: bool,
+    input_delay_bits: usize,
+) -> Result<Vec<f64>> {
     let mut trace = Vec::with_capacity(window.n_bits());
-    reference(graph, window, mask_input, Some(&mut trace))?;
+    reference(
+        graph,
+        window,
+        mask_input,
+        input_delay_bits,
+        Some(&mut trace),
+    )?;
     Ok(trace)
 }
 

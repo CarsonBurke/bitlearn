@@ -3,6 +3,7 @@
 pub mod collective;
 #[cfg(feature = "cuda")]
 pub mod collective_cuda;
+pub mod collective_genome;
 
 pub mod environment;
 pub mod graph;

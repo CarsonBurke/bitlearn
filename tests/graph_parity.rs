@@ -41,14 +41,14 @@ fn tick_is_synchronous_and_output_reads_committed_state() {
         output: 20,
         next_id: 21,
     };
-    let trace = trace_cpu(&graph, &BitSlice { bytes: &[0] }, false).unwrap();
+    let trace = trace_cpu(&graph, &BitSlice { bytes: &[0] }, false, 1).unwrap();
     assert_eq!(trace, vec![0.25, 0.75, 0.25, 0.75, 0.25, 0.75, 0.25, 0.75]);
     // Physical node order must not become an implicit update schedule.
     let mut reordered = graph.clone();
     reordered.nodes.reverse();
     assert_eq!(
         trace,
-        trace_cpu(&reordered, &BitSlice { bytes: &[0] }, false).unwrap()
+        trace_cpu(&reordered, &BitSlice { bytes: &[0] }, false, 1).unwrap()
     );
 }
 
@@ -59,7 +59,7 @@ fn previous_input_and_recurrent_edge_each_add_one_bit_delay() {
     };
     let mut graph = delay();
     graph.output = 10;
-    let direct = trace_cpu(&graph, &window, false).unwrap();
+    let direct = trace_cpu(&graph, &window, false, 1).unwrap();
     assert_eq!(direct[0], 0.5);
     for bit in 1..8 {
         assert_eq!(
@@ -68,7 +68,7 @@ fn previous_input_and_recurrent_edge_each_add_one_bit_delay() {
         );
     }
     graph.output = 20;
-    let delayed = trace_cpu(&graph, &window, false).unwrap();
+    let delayed = trace_cpu(&graph, &window, false, 1).unwrap();
     assert_eq!(&delayed[..2], &[0.25, 0.5]);
     assert_eq!(&delayed[2..], &direct[1..7]);
 }
@@ -87,14 +87,14 @@ fn current_target_and_future_suffix_cannot_change_predictions() {
     let b = BitSlice {
         bytes: &[0b1010_1011, 0xff],
     };
-    let ta = trace_cpu(&graph, &a, false).unwrap();
-    let tb = trace_cpu(&graph, &b, false).unwrap();
+    let ta = trace_cpu(&graph, &a, false, 1).unwrap();
+    let tb = trace_cpu(&graph, &b, false, 1).unwrap();
     // First differing target is position 4: prediction 4 still must agree.
     assert_eq!(&ta[..5], &tb[..5]);
     assert_ne!(ta[5], tb[5]);
     assert_eq!(
-        trace_cpu(&graph, &a, true).unwrap(),
-        trace_cpu(&graph, &b, true).unwrap()
+        trace_cpu(&graph, &a, true, 1).unwrap(),
+        trace_cpu(&graph, &b, true, 1).unwrap()
     );
 }
 
@@ -104,19 +104,19 @@ fn duplicate_is_neutral_until_recruited_and_deletion_is_its_inverse() {
     let window = BitSlice {
         bytes: &[0b1001_0011, 0b0010_0011],
     };
-    let original = trace_cpu(&graph, &window, false).unwrap();
+    let original = trace_cpu(&graph, &window, false, 1).unwrap();
     let mut child = graph.clone();
     assert!(child.duplicate_node(1, 3)); // Duplicate the output itself.
     let copy_id = child.nodes[2].id;
     assert_ne!(copy_id, graph.output);
-    assert_eq!(original, trace_cpu(&child, &window, false).unwrap());
+    assert_eq!(original, trace_cpu(&child, &window, false, 1).unwrap());
     child.nodes[2].q = [1.0; 4];
-    assert_eq!(original, trace_cpu(&child, &window, false).unwrap());
+    assert_eq!(original, trace_cpu(&child, &window, false, 1).unwrap());
     child.output = copy_id;
-    assert_ne!(original, trace_cpu(&child, &window, false).unwrap());
+    assert_ne!(original, trace_cpu(&child, &window, false, 1).unwrap());
     child.output = graph.output;
     assert!(child.delete_node(2));
-    assert_eq!(original, trace_cpu(&child, &window, false).unwrap());
+    assert_eq!(original, trace_cpu(&child, &window, false, 1).unwrap());
     assert_eq!(child.nodes, graph.nodes);
     assert!(child.next_id > graph.next_id); // Never resurrect a deleted identity.
 }
@@ -129,13 +129,13 @@ fn deletion_leaves_dangling_sources_and_output_neutral() {
     let window = BitSlice {
         bytes: &[0b1110_1001],
     };
-    assert_eq!(trace_cpu(&graph, &window, false).unwrap(), vec![0.5; 8]);
+    assert_eq!(trace_cpu(&graph, &window, false, 1).unwrap(), vec![0.5; 8]);
     assert_eq!(graph.nodes[0].sources[0], Source::Node(10));
     assert!(graph.duplicate_node(0, 8));
     graph.nodes[1].q = [1.0; 4];
-    assert_eq!(trace_cpu(&graph, &window, false).unwrap(), vec![0.5; 8]);
+    assert_eq!(trace_cpu(&graph, &window, false, 1).unwrap(), vec![0.5; 8]);
     assert!(graph.delete_node(0)); // Now the output ID is also dangling.
-    assert_eq!(trace_cpu(&graph, &window, false).unwrap(), vec![0.5; 8]);
+    assert_eq!(trace_cpu(&graph, &window, false, 1).unwrap(), vec![0.5; 8]);
     assert!(!graph.delete_node(0)); // At least one node survives.
     graph.validate(8).unwrap();
 }
@@ -148,16 +148,16 @@ fn every_life_resets_without_mutating_the_germline() {
         bytes: &[0xff, 0x7f],
     };
     let other = BitSlice { bytes: &[0, 0] };
-    let expected = trace_cpu(&graph, &first, false).unwrap();
-    trace_cpu(&graph, &other, false).unwrap();
-    assert_eq!(expected, trace_cpu(&graph, &first, false).unwrap());
+    let expected = trace_cpu(&graph, &first, false, 1).unwrap();
+    trace_cpu(&graph, &other, false, 1).unwrap();
+    assert_eq!(expected, trace_cpu(&graph, &first, false, 1).unwrap());
     assert_eq!(saved, bincode::serialize(&graph).unwrap());
     let mut child = graph.clone();
     child.nodes[0].initial = 0.125;
-    let changed = trace_cpu(&child, &first, false).unwrap();
+    let changed = trace_cpu(&child, &first, false, 1).unwrap();
     assert_eq!(changed[0], 0.125);
     assert_eq!(&changed[1..], &expected[1..]);
-    assert_eq!(expected, trace_cpu(&graph, &first, false).unwrap());
+    assert_eq!(expected, trace_cpu(&graph, &first, false, 1).unwrap());
 }
 
 #[test]
