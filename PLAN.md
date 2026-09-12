@@ -169,6 +169,19 @@ both event streams are exposed under the main checkout's `runs/` directory.
 Their committed journals, frozen binaries, source manifests, audit scores and
 diagnostics remain in the worktree's ignored run artifacts.
 
+A post-hoc forecast decomposition on 32 × 256-byte audit windows identifies
+the remaining penalty. Every captured forecast sequence reproduces the real
+CUDA scorer within `1e-8` bits and its terminal field exactly. Averaging all
+within-window forecast permutations analytically gives the identity
+`actual = constant-at-window-mean + dispersion penalty − alignment gain`:
+**8.1148 = 7.9299 + 0.1863 − 0.0014 bpb**. Alignment gain is
+0.0014 ± 0.0071 bpb standard error, again unresolved. Mean prediction 0.4489
+is close to target-one frequency 0.4463, but forecast variance 0.00761 adds
+loss without demonstrated useful timing. The window-mean constant is a
+post-hoc diagnostic, not a deployable oracle or an evolved mechanism; changing
+the supplied decoder to remove that variance would not establish acquisition.
+Queued probe 6422 and `forecast_decomposition.json` preserve this evidence.
+
 The same contraction can suppress small heritable changes. Births therefore
 use local nearest-neighbor walks, mixing 75% reflected finite perturbations
 with 25% uniform scalar resets, plus optional in-world periodic segment copies.
