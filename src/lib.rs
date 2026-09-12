@@ -23,6 +23,7 @@ pub mod fitness;
 pub mod genome;
 pub mod pop;
 pub mod rng;
+pub mod substrate;
 pub mod tb;
 
 pub use config::Config;

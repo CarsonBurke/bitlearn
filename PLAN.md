@@ -81,6 +81,142 @@ for more evolutionary depth rather than automatic culling or unbounded scaling.
    substitute for the discovery process. Compression progress and optimizer
    novelty remain separate claims.
 
+## Universal soft substrate
+
+The independent `substrate` experiment removes supplied graph nodes, edge
+weights, instruction decoders and learning rules. Its inherited object is an
+initial scalar field. The boundary task and outer selection remain supplied.
+This changes the hypothesis under study, not the accounting or interpretation
+of historical native/collective runs.
+
+### Fixed physics and universality argument
+
+Let a 2×2 block have corner bits `[00,10,01,11]`, numbered least-significant bit
+first. Its Boolean update is
+`B = [0,8,4,3,2,5,9,7,1,6,10,11,12,13,14,15]`:
+single particles move to the opposite corner, diagonally opposed pairs switch
+diagonal, and all other blocks remain unchanged. This is precisely the BBM in
+[Durand-Lose, “Back to the Universality of the Billiard Ball Model”,
+§3 and Theorem 9](https://www.univ-orleans.fr/lifo/Members/Jerome.Durand-Lose/Recherche/Publications/2001_MVL-BBM.pdf).
+The cited construction embeds two-counter automata, not merely one Boolean gate.
+
+For soft blocks, use the unique multiaffine extension `P` of `B`, and update
+`F(x) = P(h(h(x₀)), …, h(h(x₃)))`, with `h(x) = 3x² − 2x³`. This is fixed
+polynomial physics on the real unit cube. Both restoration passes precede interpolation;
+moving it afterwards is a different law. CPU and CUDA use the same ordered,
+unfused f32 operations, with a symmetric evaluation of `h` near 1 to avoid
+endpoint cancellation. No post-update normalization or clipping changes the law.
+
+The periodic lattice has even axis lengths and 2, 3 or 4 dimensions. Each
+lexicographically ordered coordinate pair receives an even/even and then
+odd/odd partition; all other coordinates index independent slices. A full
+cycle therefore has 2, 6 or 12 partition phases.
+
+To embed a Boolean xy BBM computation, copy its configuration identically along
+every extra coordinate. A block involving one extra axis then contains
+`[a,b,a,b]` or `[a,a,b,b]`. For Boolean `a,b`, it is empty, full, or an adjacent
+pair, hence fixed. Blocks involving two extra axes are likewise fixed. The xy
+phases perform the original BBM transition identically in every layer. Induction
+gives exactly one 2D BBM cycle per higher-dimensional cycle. General fields that
+are not replicated still interact along every axis. This proof does not require
+a permanently disabled axis or a program-specific schedule.
+
+Universality is the standard **unbounded-space** statement. A finite torus on
+a finite-precision GPU has finite capacity; sufficiently large finite regions
+can reproduce finite computations before wraparound matters. Replicated Boolean
+layers are invariant; arbitrary replicated **soft** layers need not be.
+
+### Stability, costs and unresolved accessibility
+
+If each input lies within `ε` of a Boolean corner, one restoration pass has
+error at most `3ε²`; two passes give `27ε⁴`. Multiaffine interpolation is an
+expectation over four independent Bernoulli inputs, so output error is at most
+`108ε⁴`. Thus `e_next ≤ 108e⁴ + ν` with cube-bounded additive disturbance `ν`:
+radius `1/8` is invariant for `ν ≤ 1/16` in real arithmetic. This is a local analog-error guarantee, not
+tolerance of large symbol flips, arbitrary asynchrony, or external forcing
+through computational state. The soft law intentionally abandons global
+reversibility and particle conservation; its Boolean sector retains BBM.
+
+The second restoration pass is a measured physics choice, not an evolved
+mechanism or a proof of optimality. In a matched, training-only probe with
+128 random founders (4D, side 8, seed 1), the original `P(h(x))` retained
+1.024% mean occupancy after 96 autonomous phases; `P(h(h(x)))` retained
+34.296%. Mean loss over eight fresh 256-byte lives changed from 19.6672 to
+8.2614 bpb, and over one continuous 2048-byte life from 9.8619 to 8.1035.
+Single-site uniform resets remained expressed in 97.7% versus 98.4% of founders.
+These are untrained geometry/estimation measurements, not acquired learning.
+The original 11-minute evolutionary run reached 10.1633 calibration bpb and
+10.4301 on a disjoint 64 KiB audit, still worse than a uniform predictor.
+Its checkpoint physics identity remains distinct from the double-restoration
+law; old journals can be plotted without pretending they used the new physics.
+
+The matched 660-second double-restoration run completed 3029 generations
+(original: 2599), with identical seed, population, evidence and mutation settings.
+Calibration improved from 8.1396 to **8.0655**, reaching its best at generation
+483. On the same disjoint 64 KiB audit, it improved from 8.1631 to **8.1185**,
+versus the original law's 10.4301. This audit is already inspected development
+material, not a pristine test. Integrated throughput rose from 33.836 to
+39.424 billion block updates/s (**16.5%**), including exact Boolean-corner and
+power-of-two indexing specializations. Most predictive improvement came from
+the physics change: evolution added only **0.0446 audit bpb**.
+
+This is **not a discovered learner**: it still loses to uniform 8.0 bpb.
+The rotated-prefix minus true-prefix effect was 0.0126 ± 0.0247 bpb standard
+error over 16 windows, so useful history dependence is unresolved. Training
+stopped after the bounded comparison rather than extending a plateau.
+The original and revised runs are `substrate_seed1` and `substrate_h2_seed1`;
+both event streams are exposed under the main checkout's `runs/` directory.
+Their committed journals, frozen binaries, source manifests, audit scores and
+diagnostics remain in the worktree's ignored run artifacts.
+
+The same contraction can suppress small heritable changes. Births therefore
+use local nearest-neighbor walks, mixing 75% reflected finite perturbations
+with 25% uniform scalar resets, plus optional in-world periodic segment copies.
+No field is fitted to the corpus, and no prebuilt circuit or task-solving
+organism initializes evolution. These mutation choices remain hypotheses.
+
+Four dimensions are a tested implementation default, **not a proven optimum**.
+More dimensions shorten geometric routes at fixed site count but add coordinate
+planes, synchronization, indexing and locality costs. One phase always updates
+`volume/4` blocks; the default two phases per input bit are not a full 4D cycle.
+The fused CUDA path retains one fitting world in shared memory for a whole
+life; larger worlds use global phase launches without a physics change.
+Throughput and useful causal effects must be measured under the same budget.
+
+### Evidence, recovery and diagnostic interpretation
+
+Each individual is evaluated on the same K sequential raw-byte windows before
+birth selection. All scores are bit NLL divided by actual scored **bytes**,
+including a short final corpus window. Every life resets to inherited state
+and schedule phase zero. Within a life, prediction precedes each bit reveal;
+no target, loss or correctness indicator enters physics.
+
+Reproduction uses tie-averaged linear rank with 5% uniform exploration and
+complete generational replacement. Development never selects parents. With an
+explicit development file, every candidate is scored on that complete fixed
+file for exported-champion selection. Without one, the export is the current
+cohort's training winner: historical minima over rotating text are invalid.
+Reported bpb is predictive loss, not model-description cost or a native charged
+score. A short calibration source is development evidence, not an untouched
+test merely because its filename differs.
+
+Checkpoint commit order is durable journal → atomic initial/latest snapshot →
+derived best export. Latest carries the complete evaluated population, identities,
+source copies' hashes, generation cursor, counters and journal prefix digest.
+Recovery rejects inconsistent committed data, truncates an uncommitted journal
+suffix, and replays deterministic generation-indexed RNG. Missing first latest
+can recover from durable initial; corrupt latest is not silently bypassed.
+Implementation and PTX identity are checked, so preserve the executable with runs.
+
+The diagnostic compares the same scored suffix after actual input, all-neutral
+input, neutral prefix only, and byte-permuted prefix only. Initial state, targets
+and phase schedule are matched. Positive paired differences establish useful
+input/history dependence at that horizon, not a learned update algorithm.
+Constant prefixes can make permutation a no-op. The spatial viewer displays
+actual captured autonomous trajectories and paired perturbations, including
+fourth-coordinate slices; activity and signal spread alone earn no learning
+claim. Acquisition, generality and cumulative invention remain separate gates.
+
 ## Collective predictive contribution
 
 The collective experiment keeps predictive bpb rather than adding diversity

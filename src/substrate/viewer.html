@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Substrate · Spatial trace</title>
+<style>
+:root{font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;color:#e5edf6;background:#080d16;color-scheme:dark;font-size:14px;--muted:#94a5ba;--line:#243146;--accent:#69dbc7}
+*{box-sizing:border-box}body{margin:0}button,input,select{font:inherit}button,select{background:#182337;color:#edf4ff;border:1px solid #34455d;border-radius:7px;padding:8px 11px}button{cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{opacity:.45;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible,canvas:focus-visible{outline:2px solid var(--accent);outline-offset:3px}input[type=range]{width:100%;accent-color:var(--accent);margin:10px 0}input[type=checkbox]{accent-color:var(--accent)}select{width:100%}h1,h2,p{margin:0}h1{font-size:21px;font-weight:650;letter-spacing:-.5px}h2{font-size:11px;text-transform:uppercase;letter-spacing:1.6px;color:var(--muted);margin-bottom:17px}.muted,.help{color:var(--muted)}.help{font-size:12px;line-height:1.6}.mono,output,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}header{padding:23px 28px;border-bottom:1px solid var(--line);display:flex;gap:20px;justify-content:space-between;align-items:center}header p{margin-top:6px;color:var(--muted);font-size:12px}.eyebrow{color:var(--accent);font-size:10px;letter-spacing:2px;text-transform:uppercase;margin-bottom:6px}.badge{border:1px solid #345145;border-radius:20px;padding:7px 12px;color:var(--accent);white-space:nowrap;font-size:12px}.layout{display:grid;grid-template-columns:282px minmax(0,1fr);min-height:calc(100vh - 104px)}aside{background:#0e1521;border-right:1px solid var(--line)}section.controls{padding:23px;border-bottom:1px solid var(--line)}.field{margin-top:18px}.field:first-of-type{margin-top:0}.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.buttons{display:flex;gap:7px}.buttons button{flex:1}label{font-size:13px}output{font-size:12px;color:var(--accent);white-space:nowrap}.field .help{margin-top:6px}.check{display:flex;align-items:center;gap:8px;margin-top:14px}.main{min-width:0;padding:24px;display:flex;flex-direction:column;gap:18px}.stage{position:relative;flex:1;min-height:460px;height:62vh;overflow:hidden;background:radial-gradient(ellipse at 50% 45%,#142035,#080e18 72%);border:1px solid var(--line);border-radius:12px}canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}.stage-top{position:absolute;top:18px;left:20px;right:20px;display:flex;justify-content:space-between;gap:12px;pointer-events:none}.stage-title{font-weight:600;font-size:14px}.stage-subtitle{margin-top:5px;font-size:11px;color:var(--muted)}.stage-help{position:absolute;bottom:15px;left:20px;font-size:11px;color:#a5b3c7;pointer-events:none}.axis-label{position:absolute;pointer-events:none;font:12px ui-monospace,monospace;text-shadow:0 1px 4px #000;transform:translate(5px,-50%)}#axis0{color:#fa8985}#axis1{color:#86debd}#axis2{color:#8faeff}.notice{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);max-width:370px;width:80%;padding:18px 22px;border:1px solid #465b74;border-radius:8px;background:#101b2eed;color:#d6e4f5;text-align:center;line-height:1.6;pointer-events:none}.error{margin:20px 28px;padding:18px 22px;border:1px solid #aa5e60;border-radius:8px;background:#301b24;color:#ffd5d3;white-space:pre-wrap;line-height:1.6}.legend-panel{display:flex;gap:26px;justify-content:space-between;align-items:center;padding:17px 20px;border:1px solid var(--line);border-radius:10px;background:#0e1521}.legend{width:250px;max-width:100%;flex-shrink:0}.legend-title{font-size:12px;margin-bottom:9px}.gradient{height:9px;border-radius:5px;background:linear-gradient(90deg,#243b83,#20ada7,#f5dd67)}.ticks{display:flex;justify-content:space-between;color:var(--muted);font-size:10px;margin-top:6px}.stats{font-size:12px;line-height:1.8;color:var(--muted);text-align:right}.stats strong{color:#dce9f7;font-weight:500}.disclaimer{color:var(--muted);font-size:12px;line-height:1.7}details{border:1px solid var(--line);border-radius:8px;background:#0e1521}summary{cursor:pointer;padding:14px 18px;font-size:12px;color:#c5d2e2}pre{margin:0;padding:0 18px 18px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;line-height:1.7;color:#9fafc3;max-height:320px;overflow:auto}[hidden]{display:none!important}footer{padding-top:12px;font-size:10px;color:#75869f}
+@media(max-width:800px){header{padding:20px}.badge{font-size:10px}.layout{grid-template-columns:1fr}aside{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-right:0}.controls:last-child{grid-column:1/-1}.main{padding:16px}.stage{min-height:420px;height:60vh}.legend-panel{flex-wrap:wrap}.stats{text-align:left}section.controls{padding:18px}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<header><div><div class="eyebrow">Universal soft substrate</div><h1>Spatial trace</h1><p>Captured physical state · offline WebGL playback</p></div><span id="shapeBadge" class="badge">Validating trace</span></header>
+<div id="error" class="error" role="alert" hidden></div>
+<div class="layout" id="viewer" hidden>
+<aside aria-label="Trace controls">
+<section class="controls"><h2>01 / Observation</h2>
+<div class="field"><label for="mode">Observable</label><select id="mode"><option value="value">Physical value</option><option value="activity">Activity · saved-frame change</option><option value="difference">Paired difference · signed</option></select><p id="modeHelp" class="help"></p></div>
+<div class="field"><div class="row"><label for="threshold">Minimum magnitude</label><output id="thresholdValue" for="threshold">0.000</output></div><input id="threshold" type="range" min="0" max="1" step="0.001" value="0"><p class="help">Hide samples below this magnitude. Color scale stays fixed.</p></div>
+<div class="field"><div class="row"><label for="pointSize">Point size</label><output id="pointSizeValue" for="pointSize">1.00×</output></div><input id="pointSize" type="range" min="0.25" max="2" step="0.05" value="1"></div>
+<label class="check"><input id="axes" type="checkbox" checked> Show coordinate axes</label>
+</section>
+<section class="controls"><h2>02 / Saved frames</h2>
+<div class="row"><label for="frame">Frame</label><output id="frameValue" for="frame"></output></div><input id="frame" type="range" min="0" max="0" step="1" value="0">
+<div class="buttons"><button id="previous" type="button" aria-label="Previous frame">Back</button><button id="play" type="button">Play</button><button id="next" type="button" aria-label="Next frame">Next</button></div>
+<div class="field"><label for="speed">Playback speed</label><select id="speed"><option value="1">1 frame / second</option><option value="4" selected>4 frames / second</option><option value="12">12 frames / second</option><option value="30">30 frames / second</option></select></div><p class="help" style="margin-top:12px">Plays captured frames without interpolation or simulation. Stops at the last frame.</p>
+</section>
+<section class="controls"><h2>03 / Spatial view</h2>
+<div id="sliceField" class="field" hidden><div class="row"><label for="slice">Fourth axis · x₃ slice</label><output id="sliceValue" for="slice"></output></div><input id="slice" type="range" min="0" max="0" step="1" value="0"><p class="help">One 3D slice, not a projection or average over x₃.</p></div>
+<div class="field"><label for="clipAxis">Clip upper coordinates</label><select id="clipAxis"><option value="0">x₀</option><option value="1">x₁</option><option value="2">x₂</option></select><div class="row" style="margin-top:10px"><label for="clip">Keep through</label><output id="clipValue" for="clip"></output></div><input id="clip" type="range" min="0" max="0" step="1" value="0"></div>
+<div class="buttons" style="margin-top:16px"><button id="reset" type="button">Reset view</button><button id="fullscreen" type="button">Fullscreen</button></div><p class="help" style="margin-top:12px">Drag to orbit · wheel to zoom.<br>Arrow keys step frames; Space plays when the view is focused.</p>
+</section>
+</aside>
+<main class="main">
+<div class="stage" id="stage"><canvas id="canvas" tabindex="0" aria-label="Interactive spatial state: drag to orbit, scroll to zoom, arrow keys to step frames"></canvas><div class="stage-top"><div><div id="stageTitle" class="stage-title"></div><div id="stageSubtitle" class="stage-subtitle mono"></div></div><div id="phaseLabel" class="mono muted" style="font-size:12px"></div></div><span id="axis0" class="axis-label">x₀</span><span id="axis1" class="axis-label">x₁</span><span id="axis2" class="axis-label">x₂</span><div id="notice" class="notice" role="status" hidden></div><div class="stage-help">Periodic lattice · axes label site coordinates, not physical distance</div></div>
+<div class="legend-panel"><div class="legend"><div class="legend-title" id="legendTitle"></div><div class="gradient" id="gradient"></div><div class="ticks mono"><span id="legendLow">0</span><span id="legendMid">0.5</span><span id="legendHigh">1</span></div></div><div class="stats" id="stats" aria-live="polite"></div></div>
+<p class="disclaimer">Spatial activity is not evidence of learning. This viewer displays recorded values only; prediction quality and causal claims require the experiment’s separate measurements. Activity is an absolute difference between adjacent <em>saved</em> frames, not a derivative or a transition rate.</p>
+<details><summary>Trace provenance &amp; boundary metadata</summary><pre id="metadata"></pre></details>
+<footer>No external resources · no network requests · no physics executed in the browser</footer>
+</main>
+</div>
+<script id="trace-data" type="application/json">__SUBSTRATE_TRACE_JSON__</script>
+<script>
+'use strict';
+(() => {
+  const $ = id => document.getElementById(id);
+  let playing = false;
+  let failed = false;
+  function fail(error) {
+    failed = true;
+    playing = false;
+    $('play').textContent = 'Play';
+    $('error').hidden = false;
+    $('error').textContent = `Cannot display this trace: ${error.message || error}`;
+    $('shapeBadge').textContent = 'Viewer error';
+    document.querySelectorAll('aside input, aside select, aside button').forEach(element => { element.disabled = true; });
+  }
+  const require = (condition, message) => { if (!condition) throw new Error(message); };
+  try {
+    const trace = JSON.parse($('trace-data').textContent);
+    require(trace && trace.schema === 1 && trace.kind === 'substrate_trace', 'Unsupported trace schema or kind.');
+    const dims = trace.shape && trace.shape.dims;
+    require(Array.isArray(dims) && dims.length >= 2 && dims.length <= 4, 'Shape must have two to four axes.');
+    let volume = 1;
+    for (const dim of dims) {
+      require(Number.isSafeInteger(dim) && dim >= 2 && dim % 2 === 0, 'Each axis must have an even integer size of at least two.');
+      volume *= dim;
+      require(Number.isSafeInteger(volume), 'Shape volume exceeds exact integer range.');
+    }
+    require(Array.isArray(trace.frames) && trace.frames.length > 0, 'No captured frames.');
+    const frames = trace.frames;
+    let previousPhase = 0;
+    let hasDifference = false;
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i];
+      require(frame && Number.isSafeInteger(frame.phase) && frame.phase >= previousPhase, `Frame ${i}: phase must be a nondecreasing nonnegative safe integer.`);
+      previousPhase = frame.phase;
+      for (const name of ['values', 'difference']) {
+        if (name === 'difference' && !Object.prototype.hasOwnProperty.call(frame, name)) continue;
+        const values = frame[name];
+        require(Array.isArray(values) && values.length === volume, `Frame ${i}: ${name} length does not match shape volume ${volume}.`);
+        const lower = name === 'values' ? 0 : -1;
+        for (let site = 0; site < values.length; site++) {
+          const value = values[site];
+          require(typeof value === 'number' && Number.isFinite(value) && value >= lower && value <= 1, `Frame ${i}: ${name}[${site}] is outside [${lower}, 1] or nonfinite.`);
+        }
+        if (name === 'difference') hasDifference = true;
+      }
+    }
+    const boundary = trace.boundary;
+    require(boundary && Number.isSafeInteger(boundary.input) && boundary.input >= 0 && boundary.input < volume, 'Invalid input boundary.');
+    require(Number.isSafeInteger(boundary.output_start) && boundary.output_start >= 0 && Number.isSafeInteger(boundary.output_count) && boundary.output_count > 0 && boundary.output_start <= volume - boundary.output_count, 'Invalid output boundary.');
+    require(Number.isSafeInteger(boundary.phases_per_bit) && boundary.phases_per_bit > 0 && boundary.phases_per_bit <= 4294967295, 'Invalid phases_per_bit.');
+    require(trace.metadata && typeof trace.metadata === 'object' && !Array.isArray(trace.metadata), 'Metadata must be an object.');
+
+    $('viewer').hidden = false;
+    $('shapeBadge').textContent = `${dims.length}D · ${dims.join(' × ')} · ${volume.toLocaleString()} sites`;
+    $('metadata').textContent = JSON.stringify({schema:trace.schema, kind:trace.kind, shape:trace.shape, frame_count:frames.length, first_phase:frames[0].phase, last_phase:frames[frames.length - 1].phase, boundary, metadata:trace.metadata}, null, 2);
+    $('frame').max = frames.length - 1;
+    $('mode').querySelector('[value="difference"]').disabled = !hasDifference;
+    $('mode').querySelector('[value="activity"]').disabled = frames.length < 2;
+    $('play').disabled = frames.length < 2;
+    $('sliceField').hidden = dims.length !== 4;
+    $('slice').max = dims.length === 4 ? dims[3] - 1 : 0;
+    $('clipAxis').querySelector('[value="2"]').disabled = dims.length === 2;
+    $('fullscreen').hidden = !document.fullscreenEnabled;
+
+    const canvas = $('canvas');
+    const gl = canvas.getContext('webgl', {alpha:true, antialias:true, depth:true, preserveDrawingBuffer:false});
+    require(gl, 'WebGL is unavailable. Enable hardware acceleration or use a WebGL-capable browser.');
+    canvas.addEventListener('webglcontextlost', event => { event.preventDefault(); fail(new Error('WebGL context was lost. Reload this file to restore the view.')); });
+    const vertexSource = `
+      attribute vec3 a_position;
+      attribute float a_value;
+      uniform vec2 u_rotation;
+      uniform float u_distance, u_aspect, u_size, u_threshold, u_clip;
+      uniform int u_clipAxis;
+      uniform bool u_points;
+      varying float v_value;
+      void main() {
+        float cy=cos(u_rotation.x), sy=sin(u_rotation.x);
+        float cp=cos(u_rotation.y), sp=sin(u_rotation.y);
+        vec3 p=vec3(cy*a_position.x+sy*a_position.z,a_position.y,-sy*a_position.x+cy*a_position.z);
+        p=vec3(p.x,cp*p.y-sp*p.z,sp*p.y+cp*p.z);
+        float depth=u_distance-p.z;
+        gl_Position=vec4(2.0*p.x/u_aspect,2.0*p.y,1.002002*depth-0.2002002,depth);
+        gl_PointSize=clamp(u_size/depth,1.0,128.0);
+        float coordinate=u_clipAxis==0?a_position.x:(u_clipAxis==1?a_position.y:a_position.z);
+        if(u_points && (abs(a_value)<u_threshold || coordinate>u_clip)) gl_Position=vec4(2.0,2.0,2.0,1.0);
+        v_value=a_value;
+      }`;
+    const fragmentSource = `
+      precision mediump float;
+      uniform bool u_points, u_difference;
+      uniform vec3 u_lineColor;
+      varying float v_value;
+      void main() {
+        if(!u_points){gl_FragColor=vec4(u_lineColor,1.0);return;}
+        vec2 d=gl_PointCoord-vec2(0.5);
+        if(dot(d,d)>0.25) discard;
+        vec3 color;
+        if(u_difference) {
+          color=v_value<0.0?mix(vec3(0.86,0.89,0.93),vec3(0.28,0.53,0.93),-v_value):mix(vec3(0.86,0.89,0.93),vec3(0.96,0.43,0.27),v_value);
+        } else {
+          color=v_value<0.5?mix(vec3(0.141,0.231,0.514),vec3(0.125,0.678,0.655),2.0*v_value):mix(vec3(0.125,0.678,0.655),vec3(0.961,0.867,0.404),2.0*v_value-1.0);
+        }
+        gl_FragColor=vec4(color,1.0);
+      }`;
+    function shader(type, source) {
+      const result = gl.createShader(type);
+      require(result, 'Cannot allocate WebGL shader.');
+      gl.shaderSource(result, source);
+      gl.compileShader(result);
+      require(gl.getShaderParameter(result, gl.COMPILE_STATUS), `Shader compilation failed: ${gl.getShaderInfoLog(result)}`);
+      return result;
+    }
+    const program = gl.createProgram();
+    require(program, 'Cannot allocate WebGL program.');
+    const vertex = shader(gl.VERTEX_SHADER, vertexSource);
+    const fragment = shader(gl.FRAGMENT_SHADER, fragmentSource);
+    gl.attachShader(program, vertex);
+    gl.attachShader(program, fragment);
+    gl.linkProgram(program);
+    require(gl.getProgramParameter(program, gl.LINK_STATUS), `WebGL linking failed: ${gl.getProgramInfoLog(program)}`);
+    gl.deleteShader(vertex);
+    gl.deleteShader(fragment);
+    gl.useProgram(program);
+    const locations = {};
+    for (const name of ['rotation','distance','aspect','size','threshold','clip','clipAxis','points','difference','lineColor']) locations[name] = gl.getUniformLocation(program, `u_${name}`);
+    const positionAttribute = gl.getAttribLocation(program, 'a_position');
+    const valueAttribute = gl.getAttribLocation(program, 'a_value');
+    function buffer() {
+      const result = gl.createBuffer();
+      require(result, 'Cannot allocate WebGL buffer.');
+      return result;
+    }
+    const positionBuffer = buffer(), valueBuffer = buffer(), lineBuffer = buffer();
+    const spatial = [dims[0], dims[1], dims[2] || 1];
+    const sliceVolume = spatial[0] * spatial[1] * spatial[2];
+    const scale = Math.max(...spatial);
+    const spacing = 2 / scale;
+    const positions = new Float32Array(sliceVolume * 3);
+    const metrics = new Float32Array(sliceVolume);
+    for (let i = 0; i < sliceVolume; i++) {
+      positions[3*i] = (i % spatial[0] - (spatial[0]-1)/2) * spacing;
+      positions[3*i+1] = (Math.floor(i / spatial[0]) % spatial[1] - (spatial[1]-1)/2) * spacing;
+      positions[3*i+2] = (Math.floor(i / (spatial[0]*spatial[1])) - (spatial[2]-1)/2) * spacing;
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, valueBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, metrics.byteLength, gl.DYNAMIC_DRAW);
+    const origin = spatial.map(size => -(size-1)/2*spacing-spacing*0.65);
+    if (dims.length === 2) origin[2] = 0;
+    const endpoints = [0,1,2].map(axis => origin.map((coordinate,index) => coordinate + (index === axis ? spatial[axis]*spacing + spacing*0.3 : 0)));
+    const lines = new Float32Array(18);
+    for (let axis=0;axis<3;axis++) { lines.set(origin,axis*6); lines.set(endpoints[axis],axis*6+3); }
+    gl.bindBuffer(gl.ARRAY_BUFFER,lineBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,lines,gl.STATIC_DRAW);
+    require(gl.getError() === gl.NO_ERROR, 'WebGL could not allocate this spatial slice. Export a smaller lattice.');
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.clearColor(0,0,0,0);
+
+    let frameIndex = 0, slice = 0, mode = 'value', yaw, pitch, distance;
+    let available = true, dirty = true, lastPlayback = 0;
+    let animationRequest = null;
+    let minimum = 0, maximum = 0, mean = 0;
+    function scheduleFrame() { if (animationRequest === null && !failed) animationRequest = requestAnimationFrame(tick); }
+    const setDirty = () => { dirty = true; scheduleFrame(); };
+    function resetView() { yaw = dims.length === 2 ? 0 : -0.65; pitch = dims.length === 2 ? 0 : 0.45; distance = 4; setDirty(); }
+    resetView();
+    function clipCoordinate() { const axis=Number($('clipAxis').value); return (Number($('clip').value)-(spatial[axis]-1)/2)*spacing + spacing*0.01; }
+    function updateFiltering() {
+      const threshold = Number($('threshold').value), axis = Number($('clipAxis').value), clip = clipCoordinate();
+      let visible = 0;
+      if (available) for (let i=0;i<sliceVolume;i++) if (Math.abs(metrics[i]) >= threshold && positions[3*i+axis] <= clip) visible++;
+      $('thresholdValue').textContent = threshold.toFixed(3);
+      $('clipValue').textContent = `${$('clip').value} / ${spatial[axis]-1}`;
+      $('stats').replaceChildren();
+      const count = document.createElement('strong');
+      count.textContent = `${visible.toLocaleString()} / ${sliceVolume.toLocaleString()} slice sites visible`;
+      $('stats').append(count, document.createElement('br'));
+      $('stats').append(document.createTextNode(available ? `Slice min ${minimum.toFixed(5)} · mean ${mean.toFixed(5)} · max ${maximum.toFixed(5)}` : 'Observable unavailable for this frame'));
+      $('notice').hidden = available && visible > 0;
+      $('notice').textContent = !available ? (mode === 'activity' ? 'Activity needs a previous saved frame. Advance to frame 2 or choose physical value.' : 'This frame has no paired difference. Choose another frame or physical value.') : 'All samples are hidden by the magnitude threshold or clipping. Lower the threshold or expand the clipping range.';
+      setDirty();
+    }
+    function resetClip() {
+      const axis = Number($('clipAxis').value);
+      $('clip').max = spatial[axis]-1;
+      $('clip').value = spatial[axis]-1;
+      updateFiltering();
+    }
+    function updateFrame() {
+      const frame = frames[frameIndex];
+      available = mode === 'value' || (mode === 'activity' ? frameIndex > 0 : Array.isArray(frame.difference));
+      const offset = slice * sliceVolume;
+      minimum = Infinity; maximum = -Infinity; mean = 0;
+      if (available) {
+        for (let i=0;i<sliceVolume;i++) {
+          const index = offset+i;
+          const value = mode === 'value' ? frame.values[index] : mode === 'difference' ? frame.difference[index] : Math.abs(frame.values[index]-frames[frameIndex-1].values[index]);
+          metrics[i] = value;
+          minimum = Math.min(minimum,value); maximum = Math.max(maximum,value); mean += value;
+        }
+        mean /= sliceVolume;
+        gl.bindBuffer(gl.ARRAY_BUFFER,valueBuffer);
+        gl.bufferSubData(gl.ARRAY_BUFFER,0,metrics);
+        require(gl.getError() === gl.NO_ERROR, 'WebGL failed to upload frame data.');
+      }
+      $('frame').value = frameIndex;
+      $('frameValue').textContent = `${frameIndex+1} / ${frames.length}`;
+      $('previous').disabled = frameIndex === 0;
+      $('next').disabled = frameIndex === frames.length-1;
+      $('sliceValue').textContent = `${slice} / ${dims.length === 4 ? dims[3]-1 : 0}`;
+      $('phaseLabel').textContent = `phase ${frame.phase.toLocaleString()}`;
+      $('stageTitle').textContent = mode === 'value' ? 'Physical value' : mode === 'activity' ? 'Absolute saved-frame change' : 'Signed paired difference';
+      $('stageSubtitle').textContent = `${spatial.slice(0,Math.min(dims.length,3)).join(' × ')} spatial sites${dims.length === 4 ? ` · x₃ = ${slice}` : dims.length === 2 ? ' · planar view' : ''}${mode === 'activity' && frameIndex > 0 ? ` · Δphase = ${frame.phase-frames[frameIndex-1].phase}` : ''}`;
+      $('modeHelp').textContent = mode === 'value' ? 'Recorded physical scalar at every site, on its original [0, 1] scale.' : mode === 'activity' ? '|s(t) − s(previous saved frame)|. No phase-rate normalization; frame intervals may differ.' : 'Paired state minus original state, supplied by the trace. Blue is negative; orange is positive. See provenance for pair identity.';
+      $('legendTitle').textContent = mode === 'value' ? 'Site value · s' : mode === 'activity' ? 'Absolute saved-frame change · |Δs|' : 'Trace-provided paired difference · Δs';
+      $('gradient').style.background = mode === 'difference' ? 'linear-gradient(90deg,#4787ed,#dbe3ed,#f56e45)' : 'linear-gradient(90deg,#243b83,#20ada7,#f5dd67)';
+      $('legendLow').textContent = mode === 'difference' ? '−1' : '0';
+      $('legendMid').textContent = mode === 'difference' ? '0' : '0.5';
+      updateFiltering();
+    }
+    function stopPlayback() { playing=false; $('play').textContent='Play'; }
+    function setFrame(index) { frameIndex=Math.max(0,Math.min(frames.length-1,index)); updateFrame(); }
+    function togglePlayback() {
+      if (frames.length < 2 || failed) return;
+      if (playing) stopPlayback();
+      else { if (frameIndex === frames.length-1) setFrame(0); playing=true; lastPlayback=performance.now(); $('play').textContent='Pause'; scheduleFrame(); }
+    }
+    // Event exceptions use the same visible error surface as load/render failures.
+    function on(id,event,fn) { $(id).addEventListener(event, e => { if (!failed) try { fn(e); } catch(error) { fail(error); } }); }
+    on('frame','input',()=>{stopPlayback();setFrame(Number($('frame').value));});
+    on('previous','click',()=>{stopPlayback();setFrame(frameIndex-1);});
+    on('next','click',()=>{stopPlayback();setFrame(frameIndex+1);});
+    on('play','click',togglePlayback);
+    on('mode','change',()=>{mode=$('mode').value;updateFrame();});
+    on('slice','input',()=>{slice=Number($('slice').value);updateFrame();});
+    on('threshold','input',updateFiltering);
+    on('clipAxis','change',resetClip);
+    on('clip','input',updateFiltering);
+    on('axes','change',setDirty);
+    on('pointSize','input',()=>{$('pointSizeValue').textContent=`${Number($('pointSize').value).toFixed(2)}×`;setDirty();});
+    on('reset','click',()=>{resetView();$('threshold').value=0;$('pointSize').value=1;$('pointSizeValue').textContent='1.00×';resetClip();});
+    on('fullscreen','click',()=>{$('stage').requestFullscreen().catch(error=>{$('notice').textContent=`Fullscreen unavailable: ${error.message}`;$('notice').hidden=false;});});
+    on('canvas','keydown',event=>{
+      if(event.key==='ArrowRight'||event.key==='ArrowLeft'){event.preventDefault();stopPlayback();setFrame(frameIndex+(event.key==='ArrowRight'?1:-1));}
+      else if(event.code==='Space'){event.preventDefault();togglePlayback();}
+    });
+    let pointer = null;
+    on('canvas','pointerdown',event=>{if(pointer || (event.pointerType==='mouse' && event.button!==0))return;pointer={id:event.pointerId,x:event.clientX,y:event.clientY};canvas.setPointerCapture(event.pointerId);canvas.focus({preventScroll:true});});
+    on('canvas','pointermove',event=>{if(!pointer || pointer.id!==event.pointerId)return;yaw+=(event.clientX-pointer.x)*0.008;pitch=Math.max(-1.55,Math.min(1.55,pitch+(event.clientY-pointer.y)*0.008));pointer.x=event.clientX;pointer.y=event.clientY;setDirty();});
+    on('canvas','pointerup',event=>{if(pointer && pointer.id===event.pointerId)pointer=null;});
+    on('canvas','pointercancel',()=>{pointer=null;});
+    canvas.addEventListener('wheel',event=>{event.preventDefault();const pixels=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?canvas.clientHeight:1);distance=Math.max(2.2,Math.min(14,distance*Math.exp(Math.max(-1,Math.min(1,pixels*0.001)))));setDirty();},{passive:false});
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)stopPlayback();});
+    new ResizeObserver(setDirty).observe($('stage'));
+    function project(position,width,height) {
+      const x=Math.cos(yaw)*position[0]+Math.sin(yaw)*position[2];
+      const z=-Math.sin(yaw)*position[0]+Math.cos(yaw)*position[2];
+      const y=Math.cos(pitch)*position[1]-Math.sin(pitch)*z;
+      const depth=distance-(Math.sin(pitch)*position[1]+Math.cos(pitch)*z);
+      return [(0.5+x/(width/height)/depth)*width,(0.5-y/depth)*height];
+    }
+    function render() {
+      const width=canvas.clientWidth,height=canvas.clientHeight,dpr=Math.min(window.devicePixelRatio||1,2);
+      if(!width||!height)return;
+      const pixelWidth=Math.max(1,Math.round(width*dpr)),pixelHeight=Math.max(1,Math.round(height*dpr));
+      if(canvas.width!==pixelWidth||canvas.height!==pixelHeight){canvas.width=pixelWidth;canvas.height=pixelHeight;}
+      gl.viewport(0,0,canvas.width,canvas.height);
+      gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+      gl.uniform2f(locations.rotation,yaw,pitch);
+      gl.uniform1f(locations.distance,distance);
+      gl.uniform1f(locations.aspect,width/height);
+      gl.uniform1f(locations.size,Math.min(128*distance,spacing*canvas.height*Number($('pointSize').value)*0.78));
+      gl.uniform1f(locations.threshold,Number($('threshold').value));
+      gl.uniform1f(locations.clip,clipCoordinate());
+      gl.uniform1i(locations.clipAxis,Number($('clipAxis').value));
+      gl.uniform1i(locations.difference,mode==='difference');
+      gl.enableVertexAttribArray(positionAttribute);
+      if(available){
+        gl.uniform1i(locations.points,true);
+        gl.bindBuffer(gl.ARRAY_BUFFER,positionBuffer);gl.vertexAttribPointer(positionAttribute,3,gl.FLOAT,false,0,0);
+        gl.bindBuffer(gl.ARRAY_BUFFER,valueBuffer);gl.enableVertexAttribArray(valueAttribute);gl.vertexAttribPointer(valueAttribute,1,gl.FLOAT,false,0,0);
+        gl.drawArrays(gl.POINTS,0,sliceVolume);
+      }
+      gl.disableVertexAttribArray(valueAttribute);
+      gl.vertexAttrib1f(valueAttribute,0);
+      gl.uniform1i(locations.points,false);
+      gl.bindBuffer(gl.ARRAY_BUFFER,lineBuffer);gl.vertexAttribPointer(positionAttribute,3,gl.FLOAT,false,0,0);
+      const colors=[[0.98,0.54,0.52],[0.53,0.87,0.74],[0.56,0.68,1]];
+      for(let axis=0;axis<3;axis++){
+        const show=$('axes').checked && axis<dims.length;
+        $(`axis${axis}`).hidden=!show;
+        if(show){gl.uniform3fv(locations.lineColor,colors[axis]);gl.drawArrays(gl.LINES,axis*2,2);const point=project(endpoints[axis],width,height);$(`axis${axis}`).style.left=`${point[0]}px`;$(`axis${axis}`).style.top=`${point[1]}px`;$(`axis${axis}`).textContent=`x${'₀₁₂'[axis]} 0…${spatial[axis]-1}`;}
+      }
+    }
+    function tick(now) {
+      animationRequest = null;
+      if(failed)return;
+      try {
+        if(playing && now-lastPlayback>=1000/Number($('speed').value)){lastPlayback=now;setFrame(frameIndex+1);if(frameIndex===frames.length-1)stopPlayback();}
+        if(dirty){render();dirty=false;}
+        if(playing) scheduleFrame();
+      } catch(error) { fail(error); }
+    }
+    resetClip();
+    updateFrame();
+    scheduleFrame();
+  } catch(error) { fail(error); }
+})();
+</script>
+</body>
+</html>

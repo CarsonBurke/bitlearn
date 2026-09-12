@@ -17,6 +17,125 @@ Discovery experiments may challenge that representation; alternative substrates
 must disclose their priors and cannot contain a supplied task-solving learner.
 Historical native results retain their original physics and accounting.
 
+## Universal soft substrate
+
+`substrate` is a separate **homogeneous scalar lattice**, not a graph of supplied
+neurons or a tape of supplied opcodes. Every site is one writable `f32` in
+`[0,1]`. Evolution changes initial conditions; the local physics never learns
+parameters or receives gradients, losses, or correctness signals.
+
+The rule is the multiaffine extension of the Boolean billiard-ball permutation,
+preceded by two passes of `h(x) = 3x² − 2x³` restoration. Disjoint 2×2 blocks alternate between
+even and odd partitions in every coordinate plane. Supported dimensions are
+2–4; default **4D, side 8 = 4096 scalar sites**. The published universal 2D BBM
+embeds exactly in every higher dimension by copying its Boolean configuration
+along extra axes. Extra-plane blocks are then fixed adjacent pairs. See
+[the construction and its limits](./PLAN.md#universal-soft-substrate).
+
+**Universality is not a learning result or an optimality claim.** Restoration
+protects sufficiently small analog errors near Boolean computations, but also
+makes small inherited perturbations potentially silent. Births therefore mix
+local reflected perturbations with 25% finite uniform resets and optional
+spatial segment copies. All founder fields are corpus-blind random values;
+there are no task-solving seeds.
+
+**Measured status:** a matched 660-second CUDA run reached **8.0655 calibration
+bpb / 8.1185 audit bpb**, compared with 10.1633 / 10.4301 under the original
+single-restoration law. Evolution itself improved the revised random start by
+only 0.0446 audit bpb and plateaued at generation 483. This still loses to
+uniform **8.0 bpb**; useful history dependence has not been demonstrated.
+See `PLAN.md` for the matched comparison and diagnostic limitations.
+
+The task boundary predicts each raw stream bit **before revealing it**, MSB
+first, then advances `--phases-per-bit` partition phases (default 2). Probability
+is the arithmetic mean of up to 32 fixed observation sites, mixed with endpoint
+support `ε = 1/65536`; there are no fitted readout weights. Input overwrites one
+fixed site. These ports, periodic geometry, schedule, decoder, and fresh-window
+resets are explicit harness priors—not evolved organization. A 4D full cycle is
+12 partition phases, not one default prediction step.
+
+Every candidate receives the same `--trials` complete training windows before
+reproduction (default 8 × 256 bytes, with corpus-tail byte weighting). Selection
+uses tie-averaged linear rank plus 5% uniform exploration; there are no elites.
+`--development` evaluates the **entire explicitly supplied file for every
+candidate**, only to select the exported champion. Use a deliberately sized
+calibration file; passing a large corpus increases every generation's cost.
+Without development, `best.json` exports the **current training-cohort winner**,
+never the historical minimum across incomparable rotating windows.
+
+```bash
+cargo build --release
+mlq submit --name bitlearn-substrate --max-parallel-runs 1 \
+  --time-limit 12m --cwd "$PWD" -- \
+  target/release/bitlearn substrate \
+  --train /absolute/path/train.utf8 \
+  --development /absolute/path/calibration.utf8 \
+  --run-dir runs/substrate --time-limit-seconds 660
+
+mlq submit --name bitlearn-substrate-resume --max-parallel-runs 1 \
+  --time-limit 12m --cwd "$PWD" -- \
+  target/release/bitlearn substrate-resume --run-dir runs/substrate
+
+mlq submit --name bitlearn-substrate-diagnose --max-parallel-runs 1 \
+  --time-limit 12m --cwd "$PWD" -- \
+  target/release/bitlearn substrate-diagnose \
+  --checkpoint runs/substrate/best.json --data /absolute/path/probe.utf8 \
+  --report runs/substrate/trace.json --html runs/substrate/viewer.html
+```
+
+TensorBoard logs live to `RUN_DIR/tb`. Pass `--tb-logdir` to place a run under
+another checkout's existing TensorBoard root; the path is preserved on resume.
+The main curves are `fitness/{best,mean,median}_bpb`,
+`development/best_bpb` (when calibration is supplied), and
+`baseline/uniform_bpb`. Work, evidence, mutation and state-variance counters
+are also logged. Resume rebuilds the projection from the committed journal,
+discarding stale uncommitted events and recovering missing event history.
+Each log directory has one active writer; backfill refuses a live destination
+rather than interrupting its curves. Export to a different directory or wait
+until that writer closes.
+
+Backfill an existing run without GPU execution:
+
+```bash
+target/release/bitlearn substrate-tensorboard \
+  --run-dir runs/substrate \
+  --log-dir /absolute/path/main/runs/substrate/tb
+```
+
+Backfilled events use export-time wall timestamps. Use generation steps or
+`time/elapsed_seconds` for the original trajectory, not the relative wall axis.
+
+Open the exported HTML locally: orbit/zoom, time playback, fourth-coordinate
+slicing, clipping, physical values, saved-frame activity, and signed paired
+differences. It displays captured states, not a different browser simulation.
+Autonomous activity does not establish prediction. Diagnostic paired losses
+hold targets and timing fixed while removing all input, neutralizing only the
+prefix, or permuting only the prefix; useful dependence is still weaker evidence
+than acquisition of a learning procedure.
+Paired state interventions report their realized signed `f32` change;
+requested perturbations that round to no change are rejected.
+
+CUDA uses fused shared-memory lives for fitting worlds and device-resident,
+global partition launches for larger worlds. The latter avoids a shared-memory
+shape ceiling but incurs per-phase launch overhead. There is **no production
+CPU inference fallback**. CPU code is the deterministic correctness oracle.
+`block_updates` reports actual dense 2×2 updates; predictive bpb excludes model
+description and compute rent and is not a charged native-VM score.
+
+Schema-1 checkpoints contain the complete evaluated population, ancestry,
+cursor, champion, immutable configuration, source identities, implementation/PTX
+digest, and journal commit offset/digest. Replay uses isolated source copies;
+metrics after the last committed checkpoint are discarded. `latest.json` is
+authoritative, `best.json` a derived export. Resume requires the original
+implementation; keep the executable with long-running experiments. Frozen
+`substrate-eval --checkpoint ... --data ...` rejects training/development source
+identity and scores every byte of the explicitly supplied file without changing
+the run. Distinct files alone do not certify an untouched scientific test set.
+
+Correctness fixtures: `tests/substrate_physics.rs`, `tests/substrate_cuda.rs`,
+and `tests/substrate_cli.rs`. Real-device fixtures are ignored by default and
+must run through exclusive `mlq` with `BITLEARN_REQUIRE_CUDA=1`.
+
 ## Collective predictive contribution
 
 `collective` evolves a **population with free births and prediction-driven
