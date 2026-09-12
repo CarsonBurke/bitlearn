@@ -24,35 +24,48 @@ neurons or a tape of supplied opcodes. Every site is one writable `f32` in
 `[0,1]`. Evolution changes initial conditions; the local physics never learns
 parameters or receives gradients, losses, or correctness signals.
 
-The rule is the multiaffine extension of the Boolean billiard-ball permutation,
-preceded by two passes of `h(x) = 3x² − 2x³` restoration. Disjoint 2×2 blocks alternate between
+The rule is the **conservative multiaffine extension `P(x)`** of the Boolean
+billiard-ball permutation, with no restoration. Disjoint 2×2 blocks alternate between
 even and odd partitions in every coordinate plane. Supported dimensions are
 2–4; default **4D, side 8 = 4096 scalar sites**. The published universal 2D BBM
 embeds exactly in every higher dimension by copying its Boolean configuration
 along extra axes. Extra-plane blocks are then fixed adjacent pairs. See
 [the construction and its limits](./PLAN.md#universal-soft-substrate).
 
-**Universality is not a learning result or an optimality claim.** Restoration
-protects sufficiently small analog errors near Boolean computations, but also
-makes small inherited perturbations potentially silent. Births therefore mix
-local reflected perturbations with 25% finite uniform resets and optional
-spatial segment copies. All founder fields are corpus-blind random values;
-there are no task-solving seeds.
+In real arithmetic, every block conserves its scalar sum and every uniform field
+is fixed; `f32` execution has rounding drift. Mixed Boolean structures can retain
+graded values, but generic soft fields homogenize. **Universality and available
+storage are not learning results or optimality claims.** Births still mix local
+reflected perturbations with 25% finite uniform resets and optional spatial
+segment copies. All founder fields are corpus-blind random values; there are no
+task-solving seeds.
 
-**Measured status:** a matched 660-second CUDA run reached **8.0655 calibration
-bpb / 8.1185 audit bpb**, compared with 10.1633 / 10.4301 under the original
-single-restoration law. Evolution itself improved the revised random start by
-only 0.0446 audit bpb and plateaued at generation 483. This still loses to
-uniform **8.0 bpb**; useful history dependence has not been demonstrated.
-See `PLAN.md` for the matched comparison and diagnostic limitations.
+**Measured status:** conservative physics reached **7.9320 audit bpb**, versus
+historical h2's **8.1185**, on the same previously inspected 64 KiB slice.
+The new 660-second runs reached 7.9330 at two phases/bit and 7.9320 at twelve;
+evolution contributed 0.0286 and 0.0261 bpb beyond their respective random
+starts. Forecast dispersion cost fell from 0.1863 to 0.0029 bpb without changing
+the decoder. **This is still not a discovered learner:** a mean-only initial
+field reproduces the evolved field's later history benefits, and autonomous
+spatial structure vanishes. Most gain is density calibration plus physical
+smoothing, not an invented update rule. A separate stable-material initializer
+probe did not improve the predictive foothold and was not integrated.
+See `PLAN.md` for paired ablations, frozen artifacts, timing costs and the
+remaining construction barrier. The two current runs appear in main TensorBoard
+as `substrate_v3_p2_seed1/tb` and `substrate_v3_p12_seed1/tb`.
 
 The task boundary predicts each raw stream bit **before revealing it**, MSB
-first, then advances `--phases-per-bit` partition phases (default 2). Probability
-is the arithmetic mean of up to 32 fixed observation sites, mixed with endpoint
+first, then advances `--phases-per-bit` partition phases. The default `0` means
+one whole all-plane cycle: **12 phases in default 4D**, 6 in 3D, 2 in 2D.
+Probability is the arithmetic mean of up to 32 fixed observation sites, mixed with endpoint
 support `ε = 1/65536`; there are no fitted readout weights. Input overwrites one
 fixed site. These ports, periodic geometry, schedule, decoder, and fresh-window
-resets are explicit harness priors—not evolved organization. A 4D full cycle is
-12 partition phases, not one default prediction step.
+resets are explicit harness priors—not evolved organization. Explicit
+`--phases-per-bit 2` remains a diagnostic comparison; the 4D default costs six
+times as many block updates per bit. At the default ports, two-phase stepping
+has earliest structural input-to-output lags of `[5,4,3,3,2,4]` bits across its
+six schedule classes. Full-cycle stepping permits an effect on the next bit,
+but a structural path does not guarantee a numerical effect.
 
 Every candidate receives the same `--trials` complete training windows before
 reproduction (default 8 × 256 bytes, with corpus-tail byte weighting). Selection
@@ -70,7 +83,7 @@ mlq submit --name bitlearn-substrate --max-parallel-runs 1 \
   target/release/bitlearn substrate \
   --train /absolute/path/train.utf8 \
   --development /absolute/path/calibration.utf8 \
-  --run-dir runs/substrate --time-limit-seconds 660
+  --run-dir runs/substrate --phases-per-bit 0 --time-limit-seconds 660
 
 mlq submit --name bitlearn-substrate-resume --max-parallel-runs 1 \
   --time-limit 12m --cwd "$PWD" -- \
@@ -127,8 +140,10 @@ cursor, champion, immutable configuration, source identities, implementation/PTX
 digest, and journal commit offset/digest. Replay uses isolated source copies;
 metrics after the last committed checkpoint are discarded. `latest.json` is
 authoritative, `best.json` a derived export. Resume requires the original
-implementation; keep the executable with long-running experiments. Frozen
-`substrate-eval --checkpoint ... --data ...` rejects training/development source
+implementation; keep the executable with long-running experiments. Current
+physics is `conservative-multiaffine-bbm-all-planes-v3`; old h1/h2 checkpoints
+require their original binaries and cannot be reinterpreted as conservative runs.
+Frozen `substrate-eval --checkpoint ... --data ...` rejects training/development source
 identity and scores every byte of the explicitly supplied file without changing
 the run. Distinct files alone do not certify an untouched scientific test set.
 

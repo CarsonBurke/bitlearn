@@ -100,12 +100,19 @@ diagonal, and all other blocks remain unchanged. This is precisely the BBM in
 §3 and Theorem 9](https://www.univ-orleans.fr/lifo/Members/Jerome.Durand-Lose/Recherche/Publications/2001_MVL-BBM.pdf).
 The cited construction embeds two-counter automata, not merely one Boolean gate.
 
-For soft blocks, use the unique multiaffine extension `P` of `B`, and update
-`F(x) = P(h(h(x₀)), …, h(h(x₃)))`, with `h(x) = 3x² − 2x³`. This is fixed
-polynomial physics on the real unit cube. Both restoration passes precede interpolation;
-moving it afterwards is a different law. CPU and CUDA use the same ordered,
-unfused f32 operations, with a symmetric evaluation of `h` near 1 to avoid
-endpoint cancellation. No post-update normalization or clipping changes the law.
+For soft blocks, use the unique multiaffine extension `P` of `B`, with current
+update **`F(x) = P(x)`** and physics identity
+`conservative-multiaffine-bbm-all-planes-v3`. There is no restoration or `restore()`
+API. This is fixed polynomial physics on the real unit cube. CPU and CUDA use
+the same ordered, unfused `f32` operations; no post-update normalization or
+clipping changes the law.
+
+Because every Boolean collision preserves particle count, multiaffine
+interpolation gives `Σ Pᵢ(x) = Σ xᵢ` exactly in real arithmetic. Corner symmetry
+also gives `P(q,q,q,q) = (q,q,q,q)` for every `q ∈ [0,1]`: the uniform mode is
+neutral, not amplified. Autonomous partition updates therefore preserve total
+mass; input overwrites do not. Finite-precision execution has rounding drift,
+not an exact floating-point conservation guarantee.
 
 The periodic lattice has even axis lengths and 2, 3 or 4 dimensions. Each
 lexicographically ordered coordinate pair receives an even/even and then
@@ -128,16 +135,165 @@ layers are invariant; arbitrary replicated **soft** layers need not be.
 
 ### Stability, costs and unresolved accessibility
 
-If each input lies within `ε` of a Boolean corner, one restoration pass has
-error at most `3ε²`; two passes give `27ε⁴`. Multiaffine interpolation is an
-expectation over four independent Bernoulli inputs, so output error is at most
-`108ε⁴`. Thus `e_next ≤ 108e⁴ + ν` with cube-bounded additive disturbance `ν`:
-radius `1/8` is invariant for `ν ≤ 1/16` in real arithmetic. This is a local analog-error guarantee, not
-tolerance of large symbol flips, arbitrary asynchrony, or external forcing
-through computational state. The soft law intentionally abandons global
-reversibility and particle conservation; its Boolean sector retains BBM.
+The removed double restoration `h(h(x))`, where `h(x) = 3x² − 2x³`, had
+derivative `9/4` at `x = 1/2`. Because `P` fixes uniform inputs, this amplified
+the neutral uniform mode by `9/4` per phase instead of preserving it. Restoration
+drove graded values toward Boolean endpoints and destroyed otherwise available
+analog storage. For example, `P(a,1,1,1) = (a,1,1,1)` for any graded `a`, whereas
+the old law replaced it with `h(h(a))`. A mixed Boolean/graded lattice fixture
+can retain independent analog values across complete all-plane cycles. It is a
+conditional capability construction, never an evolutionary seed or proof of
+discoverability.
 
-The second restoration pass is a measured physics choice, not an evolved
+The tradeoff is important: bare `P` does not provide analog-error contraction
+around Boolean computation, and generic random soft fields homogenize rather
+than preserving arbitrary spatial information. Conservation preserves a global
+quantity, not automatically useful local memories. The h2 plateau is consistent
+with restoration converting rich analog dynamics into approximately Boolean
+gas-like activity whose forecast fluctuations add noise. The measured Boolean
+readout moments below support this interpretation, but neither prove statistical
+independence nor identify every microscopic cause of the plateau.
+
+### Paired conservative-law evidence (training only)
+
+Queued GPU job **6440**, recorded in
+`runs/substrate_conservation_probe/results.json`, compared the old h2 law with
+`P(x)` on the same 64 corpus-blind founders and their single-site uniform-reset
+mutants (4D, side 8, seed 1, explicit **two phases per bit**). It used the first
+16,384 training bytes as 64 fresh 256-byte lives, not development or an untouched
+test. The candidate CUDA trajectory matched an independent scalar oracle exactly
+after 19 phases.
+
+| Paired measurement | Historical `P(h(h(x)))` | Conservative `P(x)` |
+|---|---:|---:|
+| Founder mean bpb ± SE, 64 founders | 8.33122 ± 0.02245 | 7.97488 ± 0.00115 |
+| Mean autonomous mass drift, 96 phases | −661.048 | −0.00002850 |
+| Mean autonomous spatial variance, 96 phases | 0.221047 | `1.4782e-8` |
+| Mean autonomous spatial variance, 768 phases | 0.221136 | `3.9346e-16` |
+| Mean terminal per-site parent/mutant L1, 768 phases | 0.445835 | 0.00008215 |
+| Mutant-minus-parent bpb, first 32 lives, mean ± SE | −0.04370 ± 0.03389 | 0.00002733 ± 0.00002849 |
+| Mutant-minus-parent bpb, second 32 lives, mean ± SE | −0.00967 ± 0.02017 | 0.00002464 ± 0.00002562 |
+| Mutation-effect sign agreement between halves | 78.125% | 100% |
+| Rotated-prefix minus true-prefix bpb, mean ± SE | −0.14707 ± 0.12447 | −0.00003774 ± 0.00014332 |
+
+Dynamics averages include all 128 parent/mutant worlds. At 768 phases,
+conservative total-mass drift ranged from −0.003503 to 0.003249 scalar units,
+consistent with a real-arithmetic invariant subject to `f32` rounding. Prefix
+comparisons score the second 128 bytes after rotating the first 128 bytes by
+61 positions, averaging eight founders in each of 32 matched windows.
+Neither law demonstrates a useful prefix benefit here. The conservative
+mutation effects are much smaller despite their consistent signs; neither sign
+agreement nor persistence of a global mass difference proves an accessible
+learning mechanism. The near-uniform untrained loss is a smoothing benefit,
+not evolved predictive efficacy or acquisition, and the spatial-variance collapse
+is a serious memory/localization tradeoff. This paired result isolates the law
+at two phases per bit; it does not measure the new full-cycle timing default.
+
+### Conservative-law evolution and remaining construction barrier
+
+Runs **6446** (`substrate_v3_p2_seed1`) and **6445**
+(`substrate_v3_p12_seed1`) used the same seed, 128 random founders, eight
+256-byte training lives, calibration source, mutation and selection settings
+as h2. Each had a native 660-second budget and a 15-minute queue limit.
+Both were submitted with `max-parallel-runs=1`; no decoder, fitted initializer
+or supplied learning computation was added.
+
+| Law / phases per bit | Generations | Initial calibration | Best calibration | Initial audit | Best audit |
+|---|---:|---:|---:|---:|---:|
+| Historical h2 / 2 | 3029 | 8.1396 | 8.0655 | 8.1631 | 8.1185 |
+| Conservative / 2 | 2890 | 7.9660 | 7.9401 | 7.9616 | 7.9330 |
+| Conservative / 12 | 845 | 7.9635 | 7.9395 | 7.9582 | **7.9320** |
+
+These audit scores cover the same previously inspected 65,536 bytes in 256
+fresh lives; they are not an untouched-test claim. Evolution contributed
+**0.02855 ± 0.00160** audit bpb at two phases and
+**0.02615 ± 0.00145** at twelve (paired SE across windows).
+The twelve-phase run's best was generation 836; the two-phase run improved at
+its terminal generation 2890. They stopped on the declared budget, not a
+demonstrated plateau. At the matched generation 845, calibration was 7.94110
+versus 7.93954. This is a narrow difference, not evidence that six times the
+per-bit work buys a large predictive gain.
+
+**Benchmark contamination disclosed:** a default release-test invocation
+inadvertently ran native GPU parity tests outside the queue during job 6445.
+Its elapsed throughput is therefore not a clean exclusive benchmark and is
+not used to claim a speedup. Frozen-state scores and generation-matched
+comparisons remain interpretable. The incident is recorded in
+`runs/substrate_v3_experiment/verification_overlap.json`; subsequent GPU
+verification was queued explicitly.
+
+Frozen causal attribution jobs **6451/6452** separate the repaired noise floor
+from learning. At twelve phases, on the same 32-window forecast-decomposition
+slice as h2, dispersion cost fell from **0.18632 to 0.00293 bpb**.
+Alignment gain was **0.00485 ± 0.00046**, but the stronger mechanism control
+shows why that is not discovered learning:
+
+- Replacing the entire evolved initial field with its single mean value gives
+  **7.93500 audit bpb**, only **0.00296** worse than the real 7.93205.
+  Shuffling its sites across 32 permutations costs **0.00310**.
+- In the second half of lives, true-input bpb is **7.93689780** for the
+  evolved field and **7.93689784** for the mean-only control. Their neutral-
+  prefix benefits are **0.00438406** and **0.00438161**; their rotated-prefix
+  effects are likewise effectively identical. The physical averaging
+  response explains the useful history effect without an evolved update rule.
+- The evolved autonomous field has **zero spatial variance after 768 phases**.
+  Its inherited mean is 0.44959. Most search gain is density calibration;
+  the measurable spatial advantage is transient, not demonstrated persistent
+  acquired knowledge. Mean-only and shuffled fields were post-hoc ablations,
+  never founders or parents.
+
+The two-phase control reaches the same conclusion: mean-only costs 0.00238
+bpb, shuffling costs 0.00244, and the second-half history effects match.
+All captured forecast sequences reproduce real CUDA scoring within `1e-8`
+bits and terminal state exactly. Source, executable, journals, per-window
+attribution and commands live in `runs/substrate_v3_experiment/`.
+Main TensorBoard exposes both `substrate_v3_p2_seed1/tb` and
+`substrate_v3_p12_seed1/tb`.
+
+A further training-only material probe (**6453**) tested whether merely
+starting with correlated stable material solves the remaining problem.
+Unbiased random Boolean slabs along a randomly chosen axis are exactly
+stationary before input, and retain mean spatial variance 0.1910 after eight
+local mutation events versus 0.2228 before mutation. But the 16 founders
+selected on 32 training windows score **8.0043** on 32 disjoint training
+windows, and their children lose **0.1726 ± 0.0697 bpb** on average.
+Independent soft founders selected the same way score 7.9582. The slab
+initializer is therefore **not integrated**: it supplies a spatial prior,
+not a predictor, but its stable structure did not provide a better predictive
+foothold in this measurement. This is not an impossibility proof.
+
+**Resolved:** restoration-induced loss of graded storage, excessive Boolean
+readout noise, and the default geometry's next-bit causal barrier.
+**Not resolved:** evolutionary construction of persistent, useful local
+computation. Generic soft mixing versus stable-but-unhelpful Boolean material
+is now the measured barrier. Neither a longer run nor a supplied circuit is
+presented as its solution; acquisition and cumulative-invention gates remain
+unmet.
+
+Verification: the new conservation/storage and causal-boundary regressions
+failed before correction and passed afterwards. The final release suite passed
+**323 tests** (51 ignored); the no-default-features build passed. Queued
+**6456**, with `BITLEARN_REQUIRE_CUDA=1`, passed all **7 substrate CLI** and
+**3 CUDA parity** tests, including shared/global execution, neutral input
+interventions and checkpoint recovery. The first queued verification, 6450,
+failed its explicit opt-in guard because that environment variable was omitted;
+it was corrected rather than bypassed. An independent read-only review found
+no actionable production defects. Both completed TensorBoard curves were
+visually verified in the main server; temporary probes were archived under
+ignored run artifacts, not installed as production features.
+
+### Historical restoration-law evidence (h1/h2, two phases per bit)
+
+The following measurements retain their original laws and timing:
+`restored-multiaffine-bbm-all-planes-v1` was `P(h(x))` (h1);
+`double-restored-multiaffine-bbm-all-planes-v2` was `P(h(h(x)))` (h2).
+They are not evidence from the current conservative law. Historically, h2 gave
+the local real-arithmetic bound `e_next ≤ 108e⁴ + ν`, with radius `1/8`
+invariant for cube-bounded additive disturbance `ν ≤ 1/16`. That restoration
+guarantee does **not** apply to `P(x)`; even for h2 it did not cover symbol flips,
+arbitrary asynchrony or external forcing through computational state.
+
+The second restoration pass was a measured physics choice, not an evolved
 mechanism or a proof of optimality. In a matched, training-only probe with
 128 random founders (4D, side 8, seed 1), the original `P(h(x))` retained
 1.024% mean occupancy after 96 autonomous phases; `P(h(h(x)))` retained
@@ -182,8 +338,30 @@ post-hoc diagnostic, not a deployable oracle or an evolved mechanism; changing
 the supplied decoder to remove that variance would not establish acquisition.
 Queued probe 6422 and `forecast_decomposition.json` preserve this evidence.
 
-The same contraction can suppress small heritable changes. Births therefore
-use local nearest-neighbor walks, mixing 75% reflected finite perturbations
+Training-only GPU probe **6443** (`substrate_conservation_probe/boundary_results.json`)
+measured the frozen h2 champion over 3,072 predictions after a 1,024-bit warmup.
+Its observed output sites were **100% exactly Boolean**. Forecast variance was
+0.00744784, compared with 0.00770887 from the sum of individual site variances
+divided by `32²`; covariance contributed only −0.00026103. This supports a
+nearly independent Boolean-gas readout account of the fluctuations, not a
+useful predictor or a proof that all underlying dynamics are independent.
+
+Training-only mutation probe **6444** (`substrate_bottleneck_probe/results.json`)
+also used frozen h2 physics and explicit two-phase timing. Parent/child fitness
+correlation across matched uniform founders on independent window set B was
+0.02078 at mutation dose 8, versus 0.15565 at dose 1. At dose 8, champion
+children averaged **+0.04355 ± 0.01270 SE bpb** relative to the parent on B
+(SE across 32 children). The child selected as best on set A improved there by
+0.00964 bpb but was 0.000076 bpb worse on B. At dose 1, the A-selected child
+was 0.01875 bpb worse on B. A and B are disjoint sampled windows of already-used
+training data, not pristine holdouts. This supports weak heritable fitness and
+selection noise as additional bottlenecks; it does not show that simply reducing
+mutation dose resolves the plateau. Initialization, mutation and selection remain
+unchanged by the conservative-law correction.
+
+### Current search priors and timing costs
+
+Births continue to use local nearest-neighbor walks, mixing 75% reflected finite perturbations
 with 25% uniform scalar resets, plus optional in-world periodic segment copies.
 No field is fitted to the corpus, and no prebuilt circuit or task-solving
 organism initializes evolution. These mutation choices remain hypotheses.
@@ -191,7 +369,27 @@ organism initializes evolution. These mutation choices remain hypotheses.
 Four dimensions are a tested implementation default, **not a proven optimum**.
 More dimensions shorten geometric routes at fixed site count but add coordinate
 planes, synchronization, indexing and locality costs. One phase always updates
-`volume/4` blocks; the default two phases per input bit are not a full 4D cycle.
+`volume/4` blocks. `--phases-per-bit 0` is the default and resolves to a complete
+all-plane cycle: 2, 6 or 12 phases in 2D, 3D or 4D. Explicit
+`--phases-per-bit 2` remains a diagnostic control, not the 4D default. Twelve
+phases cost **six times the block updates per bit** of two phases; a matched
+wall budget therefore trades evolutionary throughput for causal reach.
+
+With the default 4D side-8 geometry, input site 0 and observation sites
+2048–2079, the earliest structural input-to-output lags under two-phase
+stepping are **`[5,4,3,3,2,4]` bits**, for input reveals beginning at phase
+indices `[0,2,4,6,8,10]` respectively. Each life resets at phase zero, so its
+first revealed bit has lower lag 5. Full-cycle stepping permits that bit to
+affect the next prediction and removes the six bit-dependent schedule classes.
+These are structural light-cone bounds: a path permits, but does not guarantee,
+a nonzero numerical response in a particular state or the mean decoder.
+
+Probe 6443 tested next-bit input interventions at all six old schedule classes:
+the measured NLL effect was exactly zero with two phases under both laws,
+but nonzero with twelve phases in all six cases (h2: 0.110–0.210 bits;
+`P`: 0.000284–0.000287 bits). This is measured causal bandwidth in the probed
+states, not useful target alignment or acquisition.
+
 The fused CUDA path retains one fitting world in shared memory for a whole
 life; larger worlds use global phase launches without a physics change.
 Throughput and useful causal effects must be measured under the same budget.
@@ -220,6 +418,9 @@ Recovery rejects inconsistent committed data, truncates an uncommitted journal
 suffix, and replays deterministic generation-indexed RNG. Missing first latest
 can recover from durable initial; corrupt latest is not silently bypassed.
 Implementation and PTX identity are checked, so preserve the executable with runs.
+Old h1/h2 checkpoints require their frozen original binaries; the removed
+restoration API and new physics identity are a clean cutover, not a replay shim.
+Historical journals can still be plotted without loading them as current physics.
 
 The diagnostic compares the same scored suffix after actual input, all-neutral
 input, neutral prefix only, and byte-permuted prefix only. Initial state, targets

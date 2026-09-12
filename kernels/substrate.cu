@@ -12,13 +12,7 @@ struct KernelConfig {
 };
 static_assert(sizeof(KernelConfig) == 200, "substrate host/device config ABI");
 
-__device__ __forceinline__ float restore(float x) {
-    if (x <= 0.5f) return (x * x) * (3.0f - 2.0f * x);
-    const float y = 1.0f - x;
-    return 1.0f - (y * y) * (3.0f - 2.0f * y);
-}
-
-// P(h(h(x))) uses explicitly nested interpolation in the reference's f32 order.
+// Conservative multiaffine BBM, in the reference's explicit f32 order.
 // Build with --fmad=false: fusion changes this physical trajectory.
 __device__ __forceinline__ void update_block(float* state, uint64_t block,
                                              uint32_t phase, const KernelConfig& c) {
@@ -61,14 +55,12 @@ __device__ __forceinline__ void update_block(float* state, uint64_t block,
         word |= uint32_t(x[i] == 1.0f) << i;
     }
     if (binary) {
-        // h fixes 0 and 1 exactly. Nibble i is BBM[i], lowest nibble first.
+        // Exact Boolean sector. Nibble i is BBM[i], lowest nibble first.
         const uint32_t output = (0xfedcba6179523480ull >> (4 * word)) & 15u;
         #pragma unroll
         for (int i = 0; i < 4; ++i) state[indices[i]] = float((output >> i) & 1u);
         return;
     }
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) x[i] = restore(restore(x[i]));
     const uint8_t table[16] = {0, 8, 4, 3, 2, 5, 9, 7, 1, 6, 10, 11, 12, 13, 14, 15};
     #pragma unroll
     for (int out = 0; out < 4; ++out) {

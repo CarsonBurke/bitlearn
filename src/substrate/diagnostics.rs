@@ -107,8 +107,8 @@ pub fn proof_report() -> Result<Value> {
         }
     }
     ensure!(
-        max_error <= 108.0 * epsilon.powi(4) + 2.0 * f32::EPSILON,
-        "restoration error bound failed"
+        max_error <= 4.0 * epsilon + 2.0 * f32::EPSILON,
+        "multiaffine perturbation bound failed"
     );
     let plane = Shape::uniform(2, 4)?;
     let base: Vec<u8> = (0..plane.volume()).map(|_| rng.gen_range(0..=1)).collect();
@@ -137,10 +137,10 @@ pub fn proof_report() -> Result<Value> {
         "perturbation_samples":2048,
         "input_error":epsilon,
         "observed_max_output_error":max_error,
-        "real_arithmetic_bound":108.0 * epsilon.powi(4),
+        "real_arithmetic_bound":4.0 * epsilon,
         "theorem":"Boolean BBM correspondence plus replicated-layer embedding; universality uses unbounded space, not a finite GPU",
         "reference":"https://www.univ-orleans.fr/lifo/Members/Jerome.Durand-Lose/Recherche/Publications/2001_MVL-BBM.pdf",
-        "limitation":"Small analog-error restoration does not establish evolutionary accessibility, acquisition, or tolerance to symbol flips."
+        "limitation":"The conservative law has no analog-error contraction guarantee. Generic soft fields can homogenize; exact Boolean computation and graded storage do not establish evolutionary accessibility or acquisition."
     }))
 }
 
@@ -253,7 +253,7 @@ pub fn run(args: DiagnoseArgs) -> Result<()> {
         (shape, boundary, Some(state))
     } else {
         let shape = Shape::uniform(args.dimensions, args.side)?;
-        let boundary = Boundary::for_shape(&shape, 2);
+        let boundary = Boundary::for_shape(&shape, 0);
         (shape, boundary, None)
     };
     let frames_count = args

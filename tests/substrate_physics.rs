@@ -53,11 +53,71 @@ fn continuous_rule_stays_in_cube_and_respects_local_lipschitz_bound() {
         let changed = block_update(perturbed);
         for (a, b) in actual.into_iter().zip(changed) {
             assert!((0.0..=1.0).contains(&a));
-            assert!((a - b).abs() <= 0.0009 + 4.0 * f32::EPSILON);
+            assert!((a - b).abs() <= 0.0004 + 4.0 * f32::EPSILON);
         }
     }
     let soft = block_update([0.23, 0.37, 0.61, 0.84]);
     assert!(soft.iter().all(|v| *v > 0.0 && *v < 1.0));
+}
+
+#[test]
+fn soft_collisions_conserve_mass_without_destroying_graded_memory() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x4d415353);
+    for _ in 0..1024 {
+        let input: [f32; 4] = std::array::from_fn(|_| rng.gen());
+        let before: f64 = input.iter().map(|&v| v as f64).sum();
+        let after: f64 = block_update(input).iter().map(|&v| v as f64).sum();
+        assert!((before - after).abs() <= 4.0 * f32::EPSILON as f64);
+    }
+
+    // Independent analog values shielded by Boolean cells are stationary.
+    // This is a capability fixture, never an evolutionary initializer.
+    let shape = Shape::uniform(3, 4).unwrap();
+    let strides = shape.strides();
+    let initial: Vec<f32> = (0..shape.volume())
+        .map(|i| {
+            if strides.iter().all(|&s| (i / s) % 4 % 2 == 0) {
+                rng.gen_range(0.1..0.9)
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let mut state = initial.clone();
+    advance_reference(&shape, &mut state, 0, 48).unwrap();
+    for (before, after) in initial.iter().zip(state) {
+        assert!((before - after).abs() <= 2.0 * f32::EPSILON);
+    }
+}
+
+#[test]
+fn automatic_boundary_allows_the_previous_bit_to_affect_prediction() {
+    let shape = Shape::uniform(4, 8).unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(0x504f5254);
+    let state: Vec<f32> = (0..shape.volume()).map(|_| rng.gen()).collect();
+    let request = ScoreRequest {
+        boundary: Boundary::for_shape(&shape, 0),
+        neutral_prefix_bits: 0,
+        score_start_bit: 1,
+        score_end_bit: 2,
+        capture_terminal: false,
+    };
+    let a = score_reference(&shape, &state, &[0], &[0], &request).unwrap();
+    let b = score_reference(&shape, &state, &[128], &[0], &request).unwrap();
+    assert_ne!(
+        a.0, b.0,
+        "the previous revealed bit cannot reach prediction"
+    );
+    let old_boundary = ScoreRequest {
+        boundary: Boundary::for_shape(&shape, 2),
+        ..request
+    };
+    let a = score_reference(&shape, &state, &[0], &[0], &old_boundary).unwrap();
+    let b = score_reference(&shape, &state, &[128], &[0], &old_boundary).unwrap();
+    assert_eq!(
+        a.0, b.0,
+        "the explicit slow boundary has a two-phase light cone"
+    );
 }
 
 #[test]

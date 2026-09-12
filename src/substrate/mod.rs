@@ -1,6 +1,6 @@
 //! Homogeneous, writable polynomial cellular computation.
 //!
-//! Each phase applies the restored multiaffine billiard-ball rule to disjoint
+//! Each phase applies the conservative multiaffine billiard-ball rule to disjoint
 //! 2x2 blocks in one coordinate plane. Every plane receives both Margolus
 //! partitions. Boolean configurations reproduce the published universal BBM.
 //! Copying a Boolean 2D configuration identically along extra coordinates makes
@@ -20,7 +20,7 @@ pub mod viewer;
 
 pub const BBM: [u8; 16] = [0, 8, 4, 3, 2, 5, 9, 7, 1, 6, 10, 11, 12, 13, 14, 15];
 pub const EPS: f64 = 1.0 / 65536.0;
-pub const PHYSICS: &str = "double-restored-multiaffine-bbm-all-planes-v2";
+pub const PHYSICS: &str = "conservative-multiaffine-bbm-all-planes-v3";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shape {
@@ -137,21 +137,13 @@ impl Shape {
     }
 }
 
-/// The symmetric evaluation avoids cancellation at the upper endpoint.
-/// This is restoration in the physical law, not post-hoc clamping.
-pub fn restore(x: f32) -> f32 {
-    if x <= 0.5 {
-        (x * x) * (3.0 - 2.0 * x)
-    } else {
-        let y = 1.0 - x;
-        1.0 - (y * y) * (3.0 - 2.0 * y)
-    }
-}
-
 /// Successive affine interpolation defines an unambiguous f32 operation order.
 /// The rule is polynomial in real arithmetic; corners are exact in f32.
+/// Conserves the sum in real arithmetic, as every Boolean collision does.
+/// No restoration: graded data can travel through or remain inside Boolean
+/// structures without being forced to an endpoint. Generic soft fields can mix;
+/// neither conservation nor Boolean universality establishes discoverability.
 pub fn block_update(input: [f32; 4]) -> [f32; 4] {
-    let input = input.map(|x| restore(restore(x)));
     let mut values = [[0.0f32; 4]; 16];
     for (word, row) in values.iter_mut().enumerate() {
         for (bit, value) in row.iter_mut().enumerate() {
@@ -241,6 +233,13 @@ impl Boundary {
 
     pub fn for_shape(shape: &Shape, phases_per_bit: u32) -> Self {
         let output_count = 32.min(shape.volume() / 2);
+        // A whole all-plane cycle removes bit-dependent schedule aliasing.
+        // In the default 4D side-8 world it also spans the port light cone.
+        let phases_per_bit = if phases_per_bit == 0 {
+            (shape.dims.len() * (shape.dims.len() - 1)) as u32
+        } else {
+            phases_per_bit
+        };
         Self {
             input: 0,
             output_start: shape.volume() / 2,

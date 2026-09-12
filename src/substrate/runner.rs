@@ -39,7 +39,8 @@ pub struct RunArgs {
     /// Identical complete evaluation windows per candidate before reproduction.
     #[arg(long, default_value_t = 8)]
     pub trials: usize,
-    #[arg(long, default_value_t = 2)]
+    /// Partition phases per revealed bit; 0 selects one complete all-plane cycle.
+    #[arg(long, default_value_t = 0)]
     pub phases_per_bit: u32,
     #[arg(long, default_value_t = 10000)]
     pub generations: u64,
@@ -86,7 +87,6 @@ impl RunArgs {
             self.trials > 0 && self.trials.checked_mul(self.window_bytes).is_some(),
             "trials must be positive and fit evidence indexing"
         );
-        ensure!(self.phases_per_bit > 0, "phases-per-bit must be positive");
         ensure!(
             self.checkpoint_seconds > 0,
             "checkpoint-seconds must be positive"
@@ -744,7 +744,7 @@ mod runtime {
             let mut site = rng.gen_range(0..world.len());
             for _ in 0..state.args.mutation_sites {
                 world[site] = if rng.gen_bool(0.25) {
-                    // Finite jumps allow departures from restored Boolean basins.
+                    // Finite jumps allow departures from a local soft configuration.
                     rng.gen::<f32>()
                 } else {
                     let value = world[site]
