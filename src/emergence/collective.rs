@@ -583,10 +583,7 @@ mod runtime {
 
     fn rebuild_tb(args: &RunArgs) -> Result<TbLogger> {
         let root = args.run_dir.join("tb");
-        if root.exists() {
-            fs::remove_dir_all(&root)?;
-        }
-        let mut tb = TbLogger::create(&root)?;
+        let mut tb = TbLogger::create(&root, 0)?;
         for record in BufReader::new(File::open(args.run_dir.join("metrics.jsonl"))?).lines() {
             log_tb(&mut tb, &serde_json::from_str::<Value>(&record?)?)?;
         }
