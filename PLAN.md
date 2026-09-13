@@ -81,7 +81,226 @@ for more evolutionary depth rather than automatic culling or unbounded scaling.
    substitute for the discovery process. Compression progress and optimizer
    novelty remain separate claims.
 
-## Universal soft substrate
+## Parallel soft-sphere substrate
+
+The scalar quartic run was stopped by the user: its 32 numerical updates per
+bit cost about 550 billion site updates per generation. It is not restarted.
+The replacement makes discrete local time fundamental: **one stream-and-collide
+update per bit**, with no integration substeps.
+
+### Physical rule and disclosed priors
+
+Use Margolus's mirrorless soft-sphere lattice gas, not a neural update network.
+Each site holds particle-presence bits. For every coordinate plane there are
+four unit-mass diagonal velocities and four mass-two axial compounds.
+A stationary rest particle is the remaining channel. Particles stream by their
+velocities; each destination then applies the same reversible local reaction:
+two perpendicular diagonal particles ↔ their mass-two moving compound.
+All other encounters pass through unchanged, including those with an extra
+particle. A rest particle therefore suppresses collisions without being a
+special wire, mirror or gate opcode.
+
+The domain is a periodic rectangular lattice in 2–4 dimensions. There are
+`1 + 8·C(d,2)` occupancy bits per site: 9, 25 or 49, stored in one `u64`.
+Compound orientation retains its collision plane, necessary for reversibility
+in higher dimensions. Collisions never mix planes; particles in another plane
+can inhibit a collision by occupying the same site. This is a declared model
+choice, not a claim of isotropic continuous Newtonian mechanics.
+
+Every update is local and synchronous. Streaming is a permutation of channel
+bits and collision is an involution. Autonomous evolution therefore preserves
+all information, integer mass and integer momentum exactly. Input overwrites
+one moving channel and is deliberately not reversible. Reversibility prevents
+numerical homogenization; it does not guarantee useful memory or mutation
+tolerance. Occupancy is discrete: no continuous interpolation is used to borrow
+a Boolean universality proof while changing its trajectories.
+
+### Expressivity argument and its boundary
+
+[Margolus, *Universal CA's Based on the Collisions of Soft Spheres*,
+§§3 and 5](https://people.csail.mit.edu/nhm/cca.pdf) constructs mirrorless
+universal computation using particle streams, rest particles, dual-rail signal
+encodings and reusable routing resources. Those circuits are **proof
+configurations, not supplied founders or primitives**. Our 2D collision/streaming
+law is that model. Confine particles to the first coordinate plane, leaving
+other channels empty, to embed it exactly in 3D or 4D. Tests check that
+embedding over complete trajectories, not merely individual collision cases.
+
+This establishes scalable computational capacity under constructed encoding,
+not universal approximation under the current fixed observation patch or
+one-tick online latency. Any finite torus has finite state. Readout precision,
+signal travel time, construction size and evolutionary accessibility remain
+separate limits. No learned prediction algorithm or discovered learner is claimed.
+
+### Inheritance, task boundary and compute acceptance
+
+Founders have independent Bernoulli-1/8 occupancy in every channel. Each local
+mutation event toggles one uniformly chosen channel, including rest; spatial
+copy transfers whole site masks. There are no hand-built signal patterns.
+Predict MSB-first before setting input channel 1 to the revealed bit, preserving
+every other channel. Observation is the unweighted occupied fraction of moving
+channels over a fixed patch, with endpoint support `ε=1/65536`. Neutral input
+clears the injected channel, changing particle flux; it is not an equal-energy
+intervention. The decoder and founder distribution changed with the physics.
+
+Default geometry is 2D side 16 (256 sites), population 128, eight fresh 256-byte
+training lives, and one update per bit. With a 2048-byte calibration file this
+is **1,073,741,824 site updates per generation**, 512 times fewer than the
+cancelled scalar configuration. A site now contains nine occupancy bits, so
+this is an accounting comparison, not a claimed FLOP or wall-time speedup.
+The performance gate is a measured full generation-equivalent scoring workload
+below one second on the exclusive local GPU. It passed; no evolution run was
+launched during this implementation task.
+
+Acceptance also requires exact CPU/CUDA trajectories, mass/momentum conservation,
+reversible collision and streaming, planar embedding, causal input/target
+isolation, checkpoint replay, actual signed-difference/particle visualization,
+and measured transfer of local mutation effects across independent windows.
+If performance or heritability fails, report the failure rather than increase
+the computation budget or seed a circuit.
+
+### Measured capability and verification
+
+Exclusive GPU job **6557** measured the actual Engine on 128 candidates:
+eight fresh 256-byte training lives plus a 2048-byte calibration life.
+Three warmed measurements were **70.0–77.1 ms in 2D (16×16)** and
+**83.4–89.5 ms in 4D (4×4×4×4)**. These include scoring API transfers and
+loss downloads, but exclude reproduction, journal and checkpoint I/O. The old
+run's 15–17 seconds were full generation times, not a matched isolated kernel
+benchmark. This is not a claim that changing geometry preserved model quality.
+
+The same job evaluated 64 unstructured founders and 64 eight-toggle children on
+64 fresh 256-byte windows, split into independent 32-window halves.
+The 2D mutation-effect sign agreement was 100%, but its permutation null was
+also 100%: adding particles to sparse founders improved density calibration.
+That number is **not** evidence for useful inherited organization.
+
+Job **6571** therefore moved eight existing particles to neighboring empty
+slots of the **same channel**, preserving every channel count and hence total
+mass and momentum. This is a diagnostic control, not a changed birth operator.
+The 2D effect sign agreement was **67.2% over 64 nonzero pairs versus a 49.7%
+cyclic-permutation null**, with split-effect correlation **0.5714**.
+In 4D it was **100% over 54 pairs versus 52.5%**, correlation **0.99995**.
+This establishes repeatable geometry-sensitive fitness effects beyond total
+particle count, not acquisition, useful long-term memory or a learning algorithm.
+Random-founder mean losses remain poor: **10.2615 bpb (2D)** and
+**11.3518 bpb (4D)**. The first future evolutionary gain may still be density
+calibration; do not interpret a drop toward 8 bpb as invented computation.
+
+Autonomous mass/momentum remained exact after 4096 GPU steps. Job **6554**:
+`cargo test --release`, **324 passed, 51 ignored**. Job **6555** explicitly ran
+**6 substrate CLI/recovery and 3 CUDA tests**, all passed, including global
+2D/3D/4D trajectories and independent-target interventions. The scalar oracle
+also exhausts all 512 2D local masks and checks inverse evolution and exact
+planar embedding. Job **6560** generated the 4D trace; actual browser checks
+covered channel 48, raw 49-bit masks, paired differences, frame stepping,
+fourth-axis slicing, magnitude filtering and timed playback.
+
+All these jobs used `--max-parallel-runs 1`; verification had a 15-minute limit,
+explicit CUDA/CLI five minutes, and probes/capture three minutes each. Two fresh
+read-only reviews found no actionable defects. Raw results, frozen executables,
+source hashes, probe sources and screenshots are in `runs/substrate_gas_probe`.
+The cancelled quartic experiment and its archived binaries remain historical
+artifacts; its checkpoint cannot be resumed under the gas implementation.
+
+## Historical scalar field: design and implementation plan
+
+The latest design objective is **simple, uniform, chemistry-like interactions**,
+not a catalogue of computational structures. No encoded gates, wires, routing
+cases, cell types, threshold decoders or fitted prediction circuit. The BBM
+universality construction below is historical evidence, not a requirement that
+justifies keeping its hand-selected collision table.
+
+### Abstract choice
+
+The useful objective is retained, locally editable information and nonlinear
+interaction per unit of evolutionary compute. Universality, conservation and
+activity alone do not establish this. Averaging contracts distinctions;
+restoration amplifies disturbances. A nontrivial polynomial map also cannot be
+exactly the identity on an open neighborhood of local states, so insisting on
+both globally polynomial dynamics and robust open-set inactivity is not a
+neutral design constraint.
+
+The first candidate used one complex scalar, onsite intensity-dependent
+rotation and unitary neighbor exchange. A bounded GPU probe rejected it:
+an isolated amplitude-4 pulse retained 93.96% of its norm within radius one
+after 1024 ticks, but random Gaussian founders were chaotic, and mutation
+effect signs transferred between independent text halves only 53.1% of the
+time versus a 50.4% permutation null. A constructed capability did not make
+useful, heritable material accessible to random founders.
+
+Three simpler relaxing laws were compared on the same random fields and
+64 fresh 256-byte training windows. A damped quartic double-well wave collapsed
+to spatially uniform states. Competing short-range forces retained structure
+with or without momentum. Removing momentum left **one real scalar per site**
+and improved mutation-effect sign agreement to 95.3% versus a 49.7% null.
+This selected the scalar law, not a computational architecture.
+
+### Selected discrete physics
+
+Let `Δ` be the nearest-neighbor periodic lattice Laplacian. Every site carries
+one finite signed `f32` value `q`; no cells have different types or roles.
+For dimension `d`, set `h = 1/(16d²)`. One synchronous step is:
+
+1. `q ← R(q,h)` at every site, where `R(q,h)=q/√(1+hq²)`.
+2. `lap ← Δq`.
+3. `q ← R(q + h(−Δlap − 2lap),h)`.
+
+`R` is the exact half-flow of cubic relaxation `q̇=−q³`. Large magnitudes use
+the algebraically identical reciprocal expression to avoid overflow, not a
+clamp, normalization or different interaction. The competing spatial forces
+come from the bounded-below energy
+`U = Σ[½(q+Δq)² + ¼q⁴ − ½q²]`.
+The implementation is a **first-order discrete law**, not an exact PDE solver,
+a second-order Strang scheme, or a guarantee of monotone energy at every step.
+Its stiffest linear Euler multiplier is positive, `1/(2d)`, avoiding an
+alternating checkerboard instability; stiff modes remain more damped than
+in the continuous flow. Vacuum is fixed and the rule is odd under sign reversal.
+Neither energy nor mass is conserved. Geometry, cubic relaxation, force
+coefficients and numerical time scale are explicit physical priors.
+
+Default `2d²` steps per bit give a reference duration `1/8` (32 steps in 4D).
+There are no hand-selected collision tables, gates, wires, memory cells,
+threshold decoders or task-specific update rules. No global optimum,
+computational universality, or evolved learning is claimed.
+
+### Boundary and inheritance
+
+For the unweighted mean `m` at the fixed observation patch,
+`p(bit=1)=ε+(1−2ε)·(1+m/√(1+m²))/2`, with `ε=1/65536`.
+Prediction precedes input overwrite with `−1` or `+1`; neutral writes zero.
+The symbols have equal squared amplitude, but neutral input changes forcing
+power. Rotated-prefix controls preserve the source symbols and are stronger
+than neutralization for attributing useful history dependence.
+
+Founders are independent standard-normal scalars. Local mutations are 25%
+standard-normal resets and 75% additive Gaussian perturbations; spatial copies
+remain external inheritance operations. Nothing is fitted or seeded with an
+algorithm. The state distribution and decoder changed alongside the law, so
+old text results are not a law-only matched intervention.
+
+### Execution and acceptance
+
+1. Completed bounded GPU physical probes: jobs 6466 and 6479, each exclusive
+   (`max-parallel-runs=1`, five-minute limit). Raw artifacts and probe sources
+   are in `runs/substrate_field_probe` and `runs/substrate_relaxation_probe`.
+   The selected scalar retained spatial variance 0.5823 after 1024 ticks.
+   Its random-founder mean was 8.7448 bpb: stable material is not prediction.
+   Sampled energy fell; no general discrete descent theorem follows.
+2. Integrate a supported candidate into CPU correctness oracle and CUDA shared/
+   global paths, then migrate checkpoint schema, diagnostics, viewer and work
+   accounting. Remove the old model law rather than retain parallel semantics.
+3. Run bounded evolution with live main TensorBoard logging. Attribute any gain
+   against initial, shuffled and mean-field controls and altered experience.
+4. Verify exact operation-order parity where feasible, numerical invariants,
+   actual CLI/recovery behavior and the visible viewer. Report failures and
+   scientific limits; do not call waves, stable patterns or lower bpb learning.
+
+No global optimum or computational-universality claim is made for this field.
+The choice minimizes explicitly supplied computational structure while exposing
+testable physical ingredients; whether evolution can use them is experimental.
+
+## Historical Boolean and soft BBM substrate (v1–v3)
 
 The independent `substrate` experiment removes supplied graph nodes, edge
 weights, instruction decoders and learning rules. Its inherited object is an
@@ -100,7 +319,7 @@ diagonal, and all other blocks remain unchanged. This is precisely the BBM in
 §3 and Theorem 9](https://www.univ-orleans.fr/lifo/Members/Jerome.Durand-Lose/Recherche/Publications/2001_MVL-BBM.pdf).
 The cited construction embeds two-counter automata, not merely one Boolean gate.
 
-For soft blocks, use the unique multiaffine extension `P` of `B`, with current
+For soft blocks, v3 used the unique multiaffine extension `P` of `B`, with
 update **`F(x) = P(x)`** and physics identity
 `conservative-multiaffine-bbm-all-planes-v3`. There is no restoration or `restore()`
 API. This is fixed polynomial physics on the real unit cube. CPU and CUDA use

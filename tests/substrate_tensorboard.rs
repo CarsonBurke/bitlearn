@@ -30,7 +30,7 @@ impl Fixture {
             bytes.push(b'\n');
         }
         let footer = json!({
-            "schema": 1,
+            "schema": rows.last().unwrap()["schema"],
             "kind": "substrate_checkpoint",
             "generation": rows.last().unwrap()["generation"],
             "metrics_bytes": bytes.len(),
@@ -74,7 +74,7 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 
 fn row(event: &str, generation: u64) -> Value {
     json!({
-        "schema": 1,
+        "schema": 3,
         "kind": "substrate_metrics",
         "event": event,
         "generation": generation,
@@ -86,7 +86,7 @@ fn row(event: &str, generation: u64) -> Value {
         "evidence_windows_per_candidate": 3,
         "scored_bytes_per_candidate": 15,
         "evaluated_bytes": 60,
-        "block_updates": 1920,
+        "site_steps": 7680,
         "mutation_dose": 0,
         "copied_sites": 0,
         "elapsed_seconds": 2.0,
@@ -94,6 +94,139 @@ fn row(event: &str, generation: u64) -> Value {
         "best_bpb": 7.0,
         "best_selection_source": "training_windows",
     })
+}
+
+fn varint(bytes: &mut &[u8]) -> u64 {
+    let mut value = 0;
+    for shift in (0..70).step_by(7) {
+        let byte = bytes[0];
+        *bytes = &bytes[1..];
+        value |= u64::from(byte & 127) << shift;
+        if byte & 128 == 0 {
+            return value;
+        }
+    }
+    panic!("invalid protobuf varint")
+}
+
+fn fields(mut bytes: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut result = Vec::new();
+    while !bytes.is_empty() {
+        let key = varint(&mut bytes);
+        let len = match key & 7 {
+            0 => {
+                varint(&mut bytes);
+                continue;
+            }
+            1 => 8,
+            2 => usize::try_from(varint(&mut bytes)).unwrap(),
+            5 => 4,
+            wire => panic!("unsupported protobuf wire type {wire}"),
+        };
+        let (value, rest) = bytes.split_at(len);
+        result.push((key >> 3, value));
+        bytes = rest;
+    }
+    result
+}
+
+fn scalars(dir: &Path) -> std::collections::BTreeMap<String, f64> {
+    let mut scalars = std::collections::BTreeMap::new();
+    for (path, bytes) in files(dir) {
+        if !path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("events.out.tfevents.")
+        {
+            continue;
+        }
+        let mut records = bytes.as_slice();
+        while !records.is_empty() {
+            let len = u64::from_le_bytes(records[..8].try_into().unwrap()) as usize;
+            for (_, summary) in fields(&records[12..12 + len])
+                .into_iter()
+                .filter(|(n, _)| *n == 5)
+            {
+                for (_, value) in fields(summary).into_iter().filter(|(n, _)| *n == 1) {
+                    let value = fields(value);
+                    let tag = value.iter().find(|(n, _)| *n == 1).unwrap().1;
+                    let scalar = if let Some((_, bytes)) = value.iter().find(|(n, _)| *n == 2) {
+                        f32::from_le_bytes((*bytes).try_into().unwrap()) as f64
+                    } else {
+                        let tensor = fields(value.iter().find(|(n, _)| *n == 8).unwrap().1);
+                        f64::from_le_bytes(
+                            tensor
+                                .iter()
+                                .find(|(n, _)| *n == 6)
+                                .unwrap()
+                                .1
+                                .try_into()
+                                .unwrap(),
+                        )
+                    };
+                    let tag = std::str::from_utf8(tag).unwrap().to_owned();
+                    assert!(scalars.insert(tag, scalar).is_none());
+                }
+            }
+            records = &records[16 + len..];
+        }
+    }
+    scalars
+}
+
+#[test]
+fn archived_scalar_field_variance_survives_tensorboard_export() {
+    let fixture = Fixture::new();
+    let mut large = row("initial", 0);
+    large["schema"] = json!(2);
+    large["mean_site_variance"] = json!(1e60);
+    fixture.commit(&[large], b"");
+    fixture.export("charts").unwrap();
+    assert_eq!(
+        scalars(&fixture.0.join("charts"))["state/mean_site_variance"],
+        1e60
+    );
+}
+
+#[test]
+fn current_and_archived_journals_preserve_distinct_work_units() {
+    let current = Fixture::new();
+    current.commit(&[row("initial", 0), row("stop", 0)], b"");
+    current.export("charts").unwrap();
+    let current_scalars = scalars(&current.0.join("charts"));
+    assert_eq!(current_scalars["compute/site_steps"], 7680.0);
+    assert_eq!(current_scalars["compute/site_steps_per_second"], 3840.0);
+    assert!(!current_scalars.contains_key("compute/block_updates"));
+    assert!(!current_scalars.contains_key("compute/block_updates_per_second"));
+
+    // Archive projection requires neither an executable nor a model state.
+    let archived = Fixture::new();
+    let mut old = row("initial", 0);
+    old["schema"] = json!(1);
+    old.as_object_mut().unwrap().remove("site_steps");
+    old["block_updates"] = json!(1920);
+    archived.commit(&[old.clone()], b"{uncommitted append");
+    archived.export("charts").unwrap();
+    let archived_scalars = scalars(&archived.0.join("charts"));
+    assert_eq!(archived_scalars["compute/block_updates"], 1920.0);
+    assert_eq!(archived_scalars["compute/block_updates_per_second"], 960.0);
+    assert!(!archived_scalars.contains_key("compute/site_steps"));
+    assert!(!archived_scalars.contains_key("compute/site_steps_per_second"));
+
+    let mut live = bitlearn::tb::TbLogger::create(archived.0.join("live"), 0).unwrap();
+    assert!(bitlearn::substrate::tensorboard::write_row(&mut live, &old).is_err());
+
+    let scalar_archive = Fixture::new();
+    let mut scalar = row("initial", 0);
+    scalar["schema"] = json!(2);
+    scalar_archive.commit(&[scalar.clone()], b"");
+    scalar_archive.export("charts").unwrap();
+    let scalar_scalars = scalars(&scalar_archive.0.join("charts"));
+    assert_eq!(scalar_scalars["compute/site_steps"], 7680.0);
+    assert_eq!(scalar_scalars["compute/site_steps_per_second"], 3840.0);
+    assert!(!scalar_scalars.contains_key("compute/block_updates"));
+    assert!(bitlearn::substrate::tensorboard::write_row(&mut live, &scalar).is_err());
 }
 
 #[test]
@@ -112,12 +245,19 @@ fn malformed_committed_rows_cannot_purge_existing_charts_or_create_output() {
     let mut invalid_stop = row("stop", 0);
     invalid_stop["round_seconds"] = Value::Null;
     let mut overflow_throughput = row("round", 1);
-    overflow_throughput["elapsed_seconds"] = json!(1e-100);
+    overflow_throughput["elapsed_seconds"] = json!(1e-308);
+    let mut old_counter = row("round", 1);
+    old_counter.as_object_mut().unwrap().remove("site_steps");
+    old_counter["block_updates"] = json!(1920);
+    let mut mixed_schema = row("round", 1);
+    mixed_schema["schema"] = json!(1);
     for invalid in [
         missing_selected,
         invalid_step,
         invalid_stop,
         overflow_throughput,
+        old_counter,
+        mixed_schema,
     ] {
         f.commit(&[initial.clone(), invalid], b"");
         assert!(f.export("charts").is_err());

@@ -1,5 +1,5 @@
 //! GPU-only substrate execution. Small worlds run fused in shared memory;
-//! larger worlds retain their state on device across all partition launches.
+//! larger worlds retain two particle-mask fields on device between launches.
 
 use std::sync::{Arc, LazyLock};
 
@@ -16,12 +16,12 @@ const MODULE: &str = "bitlearn_substrate";
 const FUNCTIONS: &[&str] = &[
     "substrate_advance_shared",
     "substrate_score_shared",
-    "substrate_phase_global",
+    "substrate_advance_global",
     "substrate_observe_reveal",
 ];
 const THREADS: u32 = 256;
 
-/// Must match kernels/substrate.cu, including trailing u32 schedule entries.
+/// Must match kernels/substrate.cu, including explicit trailing padding.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct KernelConfig {
@@ -36,15 +36,20 @@ struct KernelConfig {
     score_start_bit: u64,
     score_end_bit: u64,
     total_bits: u64,
-    phases_per_bit: u64,
+    steps_per_bit: u32,
     dimensions: u32,
-    phase_count: u32,
-    schedule: [u32; 12],
+    channels: u32,
+    reserved: u32,
 }
 
 // SAFETY: repr(C), only fixed-size scalar arrays/scalars, and no host pointers.
 unsafe impl DeviceRepr for KernelConfig {}
-const _: () = assert!(std::mem::size_of::<KernelConfig>() == 200);
+const _: () = {
+    assert!(std::mem::size_of::<KernelConfig>() == 152);
+    assert!(std::mem::offset_of!(KernelConfig, total_bits) == 128);
+    assert!(std::mem::offset_of!(KernelConfig, steps_per_bit) == 136);
+    assert!(std::mem::offset_of!(KernelConfig, channels) == 144);
+};
 
 struct Runtime {
     dev: Arc<CudaDevice>,
@@ -52,7 +57,7 @@ struct Runtime {
     grid_x: u32,
     advance_shared: CudaFunction,
     score_shared: CudaFunction,
-    phase_global: CudaFunction,
+    advance_global: CudaFunction,
     observe_reveal: CudaFunction,
 }
 
@@ -86,7 +91,7 @@ static RUNTIME: LazyLock<Result<Arc<Runtime>, String>> = LazyLock::new(|| {
         Ok(Arc::new(Runtime {
             advance_shared: function(FUNCTIONS[0])?,
             score_shared: function(FUNCTIONS[1])?,
-            phase_global: function(FUNCTIONS[2])?,
+            advance_global: function(FUNCTIONS[2])?,
             observe_reveal: function(FUNCTIONS[3])?,
             dev,
             shared_bytes: shared_bytes as usize,
@@ -99,18 +104,19 @@ static RUNTIME: LazyLock<Result<Arc<Runtime>, String>> = LazyLock::new(|| {
 
 /// Grow-only allocations and host staging are reused across generations/windows.
 /// The public calls upload each fresh initial population exactly once. There are
-/// no host transfers between phases or bits, and scoring downloads only losses
+/// no host transfers between steps or bits, and scoring downloads only losses
 /// unless terminal capture was explicitly requested.
 pub struct Engine {
     runtime: Arc<Runtime>,
     shape: Shape,
     config: KernelConfig,
     shared_bytes: u32,
-    states: Option<CudaSlice<f32>>,
+    states: Option<CudaSlice<u64>>,
+    next: Option<CudaSlice<u64>>,
     inputs: Option<CudaSlice<u8>>,
     targets: Option<CudaSlice<u8>>,
     losses: Option<CudaSlice<f64>>,
-    host_states: Vec<f32>,
+    host_states: Vec<u64>,
     host_inputs: Vec<u8>,
     host_targets: Vec<u8>,
 }
@@ -172,10 +178,37 @@ fn upload_cached(
     Ok(())
 }
 
+fn advance_global(
+    runtime: &Runtime,
+    states: &mut CudaSlice<u64>,
+    next: &mut CudaSlice<u64>,
+    config: KernelConfig,
+    launch: LaunchConfig,
+    steps: u64,
+) -> Result<()> {
+    for _ in 0..steps {
+        // SAFETY: disjoint buffers cover every world. Each launch completes a
+        // synchronous stream-collide step before the same stream reads its output.
+        unsafe {
+            runtime
+                .advance_global
+                .clone()
+                .launch(launch, (&*states, &mut *next, config))
+        }
+        .context("advancing global substrate stream-collide step")?;
+        std::mem::swap(states, next);
+    }
+    Ok(())
+}
+
 impl Engine {
     pub fn new(shape: &Shape) -> Result<Self> {
         shape.validate()?;
-        let bytes = checked_bytes::<f32>(shape.volume())?;
+        let shared_count = shape
+            .volume()
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("substrate shared field size overflow"))?;
+        let bytes = checked_bytes::<u64>(shared_count)?;
         let runtime = RUNTIME
             .as_ref()
             .map_err(|error| anyhow!("substrate CUDA unavailable: {error}"))?
@@ -192,19 +225,14 @@ impl Engine {
             score_start_bit: 0,
             score_end_bit: 0,
             total_bits: 0,
-            phases_per_bit: 0,
+            steps_per_bit: 0,
             dimensions: shape.dims.len() as u32,
-            phase_count: 0,
-            schedule: [0; 12],
+            channels: shape.channel_count() as u32,
+            reserved: 0,
         };
         for (axis, stride) in shape.strides().into_iter().enumerate() {
             config.dims[axis] = shape.dims[axis] as u64;
             config.strides[axis] = stride as u64;
-        }
-        for (slot, phase) in shape.schedule().into_iter().enumerate() {
-            config.schedule[slot] =
-                phase.axis_a as u32 | ((phase.axis_b as u32) << 2) | ((phase.parity as u32) << 4);
-            config.phase_count += 1;
         }
         let shared_bytes = if bytes <= runtime.shared_bytes {
             bytes as u32
@@ -217,6 +245,7 @@ impl Engine {
             config,
             shared_bytes,
             states: None,
+            next: None,
             inputs: None,
             targets: None,
             losses: None,
@@ -247,7 +276,7 @@ impl Engine {
         }
     }
 
-    fn upload_states(&mut self, states: &[Vec<f32>]) -> Result<KernelConfig> {
+    fn upload_states(&mut self, states: &[Vec<u64>]) -> Result<KernelConfig> {
         ensure!(
             !states.is_empty(),
             "substrate batch must contain at least one world"
@@ -256,7 +285,7 @@ impl Engine {
             .len()
             .checked_mul(self.shape.volume())
             .ok_or_else(|| anyhow!("substrate population size overflow"))?;
-        checked_bytes::<f32>(count)?;
+        checked_bytes::<u64>(count)?;
         for state in states {
             validate_state(&self.shape, state)?;
         }
@@ -265,6 +294,9 @@ impl Engine {
             .try_reserve_exact(count)
             .context("reserving substrate population staging")?;
         grow(&self.runtime.dev, &mut self.states, count)?;
+        if self.shared_bytes == 0 {
+            grow(&self.runtime.dev, &mut self.next, count)?;
+        }
         for state in states {
             self.host_states.extend_from_slice(state);
         }
@@ -280,7 +312,7 @@ impl Engine {
         Ok(config)
     }
 
-    fn download_states(&mut self) -> Result<Vec<Vec<f32>>> {
+    fn download_states(&mut self) -> Result<Vec<Vec<u64>>> {
         self.runtime
             .dev
             .dtoh_sync_copy_into(
@@ -309,48 +341,35 @@ impl Engine {
         Ok(result)
     }
 
-    pub fn advance(
-        &mut self,
-        states: &[Vec<f32>],
-        start_phase: u64,
-        phases: u64,
-    ) -> Result<Vec<Vec<f32>>> {
-        ensure!(
-            start_phase.checked_add(phases).is_some(),
-            "phase counter overflow"
-        );
+    pub fn advance(&mut self, states: &[Vec<u64>], steps: u64) -> Result<Vec<Vec<u64>>> {
         let config = self.upload_states(states)?;
         if self.shared_bytes > 0 {
             let launch = self.launch_config(config.worlds, true);
             // SAFETY: validated config/buffers; each block owns one disjoint world.
             unsafe {
-                self.runtime.advance_shared.clone().launch(
-                    launch,
-                    (self.states.as_mut().unwrap(), config, start_phase, phases),
-                )
+                self.runtime
+                    .advance_shared
+                    .clone()
+                    .launch(launch, (self.states.as_mut().unwrap(), config, steps))
             }
             .context("advancing shared-memory substrate")?;
         } else {
-            let launch = self.launch_config(config.worlds * (config.volume / 4), false);
-            let mut slot = (start_phase % config.phase_count as u64) as usize;
-            for _ in 0..phases {
-                // SAFETY: a phase partitions each validated world into disjoint blocks.
-                unsafe {
-                    self.runtime.phase_global.clone().launch(
-                        launch,
-                        (self.states.as_mut().unwrap(), config, config.schedule[slot]),
-                    )
-                }
-                .context("advancing global-memory substrate phase")?;
-                slot = (slot + 1) % config.phase_count as usize;
-            }
+            let launch = self.launch_config(config.worlds * config.volume, false);
+            advance_global(
+                &self.runtime,
+                self.states.as_mut().unwrap(),
+                self.next.as_mut().unwrap(),
+                config,
+                launch,
+                steps,
+            )?;
         }
         self.download_states()
     }
 
     pub fn score(
         &mut self,
-        states: &[Vec<f32>],
+        states: &[Vec<u64>],
         inputs: &[u8],
         targets: &[u8],
         request: &ScoreRequest,
@@ -370,7 +389,7 @@ impl Engine {
         config.score_start_bit = request.score_start_bit as u64;
         config.score_end_bit = request.score_end_bit as u64;
         config.total_bits = (inputs.len() * 8) as u64;
-        config.phases_per_bit = request.boundary.phases_per_bit as u64;
+        config.steps_per_bit = request.boundary.steps_per_bit;
         let device_targets = if inputs == targets {
             self.inputs.as_ref().unwrap()
         } else {
@@ -396,8 +415,7 @@ impl Engine {
             .context("scoring fused substrate raw-bit lives")?;
         } else {
             let observe = self.launch_config(config.worlds, false);
-            let phase = self.launch_config(config.worlds * (config.volume / 4), false);
-            let mut slot = 0usize;
+            let step = self.launch_config(config.worlds * config.volume, false);
             for bit in 0..config.total_bits {
                 // SAFETY: one thread per world, with loss initialized at bit zero.
                 unsafe {
@@ -414,17 +432,14 @@ impl Engine {
                     )
                 }
                 .context("observing and revealing substrate raw bit")?;
-                for _ in 0..config.phases_per_bit {
-                    // Same stream launch order is the inter-phase global barrier.
-                    unsafe {
-                        self.runtime.phase_global.clone().launch(
-                            phase,
-                            (self.states.as_mut().unwrap(), config, config.schedule[slot]),
-                        )
-                    }
-                    .context("advancing substrate scored phase")?;
-                    slot = (slot + 1) % config.phase_count as usize;
-                }
+                advance_global(
+                    &self.runtime,
+                    self.states.as_mut().unwrap(),
+                    self.next.as_mut().unwrap(),
+                    config,
+                    step,
+                    config.steps_per_bit as u64,
+                )?;
             }
         }
         let loss_bits = dev

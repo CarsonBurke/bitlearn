@@ -19,7 +19,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Evolve continuous initial conditions in a universal soft lattice (CUDA only).
+    /// Evolve initial particle occupancies in a homogeneous soft-sphere lattice gas (CUDA only).
     Substrate(bitlearn::substrate::runner::RunArgs),
     /// Resume the latest complete substrate generation.
     SubstrateResume {

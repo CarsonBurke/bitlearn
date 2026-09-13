@@ -17,55 +17,52 @@ Discovery experiments may challenge that representation; alternative substrates
 must disclose their priors and cannot contain a supplied task-solving learner.
 Historical native results retain their original physics and accounting.
 
-## Universal soft substrate
+## Parallel soft-sphere substrate
 
-`substrate` is a separate **homogeneous scalar lattice**, not a graph of supplied
-neurons or a tape of supplied opcodes. Every site is one writable `f32` in
-`[0,1]`. Evolution changes initial conditions; the local physics never learns
-parameters or receives gradients, losses, or correctness signals.
+`substrate` evolves the initial particle configuration of a homogeneous,
+reversible lattice gas. Each site applies the same local physics:
+**stream particles, then reversibly combine a compatible pair into a moving
+compound or split that compound**. Other encounters pass through. There are
+no seeded circuits, fitted readout weights, learning algorithms, fixed mirrors,
+or gate/wire cell types.
 
-The rule is the **conservative multiaffine extension `P(x)`** of the Boolean
-billiard-ball permutation, with no restoration. Disjoint 2×2 blocks alternate between
-even and odd partitions in every coordinate plane. Supported dimensions are
-2–4; default **4D, side 8 = 4096 scalar sites**. The published universal 2D BBM
-embeds exactly in every higher dimension by copying its Boolean configuration
-along extra axes. Extra-plane blocks are then fixed adjacent pairs. See
-[the construction and its limits](./PLAN.md#universal-soft-substrate).
+The periodic lattice supports 2–4 dimensions and odd rectangular shapes.
+Every coordinate plane contributes four diagonal particles and four mass-two
+compounds; a rest particle is the remaining channel. All 9/25/49 occupancy bits
+fit in one `u64` per site. Simultaneous occupancy inhibits reactions, so material
+arrangements can change signal interactions. Autonomous mass and momentum are
+exactly conserved, and the entire autonomous dynamics is reversible.
 
-In real arithmetic, every block conserves its scalar sum and every uniform field
-is fixed; `f32` execution has rounding drift. Mixed Boolean structures can retain
-graded values, but generic soft fields homogenize. **Universality and available
-storage are not learning results or optimality claims.** Births still mix local
-reflected perturbations with 25% finite uniform resets and optional spatial
-segment copies. All founder fields are corpus-blind random values; there are no
-task-solving seeds.
+The 2D subsystem is [Margolus's mirrorless soft-sphere model](https://people.csail.mit.edu/nhm/cca.pdf),
+with a published construction of universal computation. It embeds exactly into
+each higher-dimensional model. **This is not a proof of universal approximation
+with our fixed online ports, nor evidence of evolved learning.** The proof
+uses constructed particle arrangements; evolution receives only random founders.
+See [the rule, proof scope and compute budget](./PLAN.md#parallel-soft-sphere-substrate).
 
-**Measured status:** conservative physics reached **7.9320 audit bpb**, versus
-historical h2's **8.1185**, on the same previously inspected 64 KiB slice.
-The new 660-second runs reached 7.9330 at two phases/bit and 7.9320 at twelve;
-evolution contributed 0.0286 and 0.0261 bpb beyond their respective random
-starts. Forecast dispersion cost fell from 0.1863 to 0.0029 bpb without changing
-the decoder. **This is still not a discovered learner:** a mean-only initial
-field reproduces the evolved field's later history benefits, and autonomous
-spatial structure vanishes. Most gain is density calibration plus physical
-smoothing, not an invented update rule. A separate stable-material initializer
-probe did not improve the predictive foothold and was not integrated.
-See `PLAN.md` for paired ablations, frozen artifacts, timing costs and the
-remaining construction barrier. The two current runs appear in main TensorBoard
-as `substrate_v3_p2_seed1/tb` and `substrate_v3_p12_seed1/tb`.
+Default **2D, side 16, 256 sites**, with **one update per revealed bit**.
+`--steps-per-bit 0` selects one, independent of dimension. There are no numerical
+integration substeps. At population 128, eight 256-byte training windows and a
+2048-byte calibration file, one generation costs 1.074 billion site updates:
+512 times fewer than the cancelled quartic-field configuration. Work per site
+also changed; this is not a measured wall-time speedup.
 
-The task boundary predicts each raw stream bit **before revealing it**, MSB
-first, then advances `--phases-per-bit` partition phases. The default `0` means
-one whole all-plane cycle: **12 phases in default 4D**, 6 in 3D, 2 in 2D.
-Probability is the arithmetic mean of up to 32 fixed observation sites, mixed with endpoint
-support `ε = 1/65536`; there are no fitted readout weights. Input overwrites one
-fixed site. These ports, periodic geometry, schedule, decoder, and fresh-window
-resets are explicit harness priors—not evolved organization. Explicit
-`--phases-per-bit 2` remains a diagnostic comparison; the 4D default costs six
-times as many block updates per bit. At the default ports, two-phase stepping
-has earliest structural input-to-output lags of `[5,4,3,3,2,4]` bits across its
-six schedule classes. Full-cycle stepping permits an effect on the next bit,
-but a structural path does not guarantee a numerical effect.
+Founders have independent Bernoulli-1/8 occupancy in all channels. A mutation
+toggles one channel at a local-walk site; optional spatial copies move whole
+site masks. Prediction precedes reveal, MSB first. Revealing a bit changes only
+input channel 1, leaving all other particles intact. The probability decoder is
+the occupied fraction of moving channels over the observation patch, mixed
+with endpoint support `ε=1/65536`. Neutral input clears the injected channel
+and therefore changes particle flux. These ports, decoder, occupancy prior,
+periodic geometry and fresh-window resets remain explicit harness choices.
+
+**Measured:** generation-equivalent scoring takes **70–77 ms in 2D** and
+**83–89 ms in 4D**, both at 256 sites and the evidence budget above, excluding
+reproduction/checkpoint I/O. Mass-preserving local particle relocations produce
+repeatable fitness changes: split-window sign agreement 67.2% versus a 49.7%
+permutation null in 2D. Random founders still score poorly (10.26 bpb in 2D,
+11.35 in 4D). This is a fast, programmable physical substrate—not a discovered
+learner. No evolution run was launched for this cutover.
 
 Every candidate receives the same `--trials` complete training windows before
 reproduction (default 8 × 256 bytes, with corpus-tail byte weighting). Selection
@@ -83,7 +80,7 @@ mlq submit --name bitlearn-substrate --max-parallel-runs 1 \
   target/release/bitlearn substrate \
   --train /absolute/path/train.utf8 \
   --development /absolute/path/calibration.utf8 \
-  --run-dir runs/substrate --phases-per-bit 0 --time-limit-seconds 660
+  --run-dir runs/substrate --steps-per-bit 0 --time-limit-seconds 660
 
 mlq submit --name bitlearn-substrate-resume --max-parallel-runs 1 \
   --time-limit 12m --cwd "$PWD" -- \
@@ -125,24 +122,25 @@ Autonomous activity does not establish prediction. Diagnostic paired losses
 hold targets and timing fixed while removing all input, neutralizing only the
 prefix, or permuting only the prefix; useful dependence is still weaker evidence
 than acquisition of a learning procedure.
-Paired state interventions report their realized signed `f32` change;
-requested perturbations that round to no change are rejected.
+Paired state interventions toggle one `--particle` channel and report both
+raw masks and the signed occupancy change. The viewer can isolate a particle
+channel or display moving-particle density and differences.
 
-CUDA uses fused shared-memory lives for fitting worlds and device-resident,
-global partition launches for larger worlds. The latter avoids a shared-memory
-shape ceiling but incurs per-phase launch overhead. There is **no production
-CPU inference fallback**. CPU code is the deterministic correctness oracle.
-`block_updates` reports actual dense 2×2 updates; predictive bpb excludes model
-description and compute rent and is not a charged native-VM score.
+CUDA uses fused shared-memory lives with two mask buffers for fitting worlds,
+and one ordered stream-and-collide launch per step for larger worlds.
+There is **no production CPU inference fallback**; CPU is the correctness oracle.
+`site_steps` counts complete dense site updates, not particle operations or FLOPs.
+Predictive bpb excludes description and compute rent; it is not a native-VM score.
 
-Schema-1 checkpoints contain the complete evaluated population, ancestry,
+Schema-3 checkpoints contain the complete evaluated population, ancestry,
 cursor, champion, immutable configuration, source identities, implementation/PTX
 digest, and journal commit offset/digest. Replay uses isolated source copies;
 metrics after the last committed checkpoint are discarded. `latest.json` is
 authoritative, `best.json` a derived export. Resume requires the original
-implementation; keep the executable with long-running experiments. Current
-physics is `conservative-multiaffine-bbm-all-planes-v3`; old h1/h2 checkpoints
-require their original binaries and cannot be reinterpreted as conservative runs.
+implementation; preserve experiment executables. Current physics is
+`soft-sphere-lattice-gas-v5`; old BBM and quartic checkpoints require their
+original binaries. Historical schema-1/2 journals can still be exported to
+TensorBoard with their original work units, never reinterpreted as gas runs.
 Frozen `substrate-eval --checkpoint ... --data ...` rejects training/development source
 identity and scores every byte of the explicitly supplied file without changing
 the run. Distinct files alone do not certify an untouched scientific test set.

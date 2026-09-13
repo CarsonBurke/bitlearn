@@ -72,14 +72,14 @@ impl Fixture {
             "--dimensions",
             "2",
             "--side",
-            "4",
+            "3",
             "--population",
             "4",
             "--window-bytes",
             "5",
             "--trials",
             "3",
-            "--phases-per-bit",
+            "--steps-per-bit",
             "1",
             "--generations",
             generations,
@@ -176,11 +176,20 @@ fn resume_preserves_equal_evidence_births_rng_and_isolated_sources() {
     );
     assert_eq!(full.train_cursor, split.train_cursor);
     assert_eq!(full.evaluated_bytes, split.evaluated_bytes);
-    assert_eq!(full.block_updates, split.block_updates);
+    assert_eq!(full.site_steps, split.site_steps);
+    assert_eq!(
+        full.site_steps,
+        full.evaluated_bytes * 8 * full.boundary.steps_per_bit as u64 * full.shape.volume() as u64
+    );
     assert_eq!(full.mutation_dose, split.mutation_dose);
     assert_eq!(full.copied_sites, split.copied_sites);
     assert_eq!(split.generation, 3);
     assert_eq!(split.mutation_dose, 3 * 4 * 3);
+    assert!(split
+        .population
+        .iter()
+        .flat_map(|p| &p.state)
+        .all(|mask| mask & !split.shape.valid_mask() == 0));
     for p in &split.population {
         assert_eq!(p.trials, 3);
         assert_eq!(p.scored_bytes, 13);
@@ -243,7 +252,7 @@ fn recovery_discards_uncommitted_rounds_and_repairs_best_export() {
         serde_json::to_value(&expected.best).unwrap(),
         serde_json::to_value(&recovered.best).unwrap()
     );
-    assert_eq!(recovered.block_updates, expected.block_updates);
+    assert_eq!(recovered.site_steps, expected.site_steps);
     assert_eq!(
         fs::read(f.0.join("run/latest.json")).unwrap(),
         fs::read(f.0.join("run/best.json")).unwrap()
@@ -267,7 +276,8 @@ fn incompatible_checkpoints_corrupt_sources_and_metrics_fail_without_committing(
     let metrics = fs::read(f.0.join("run/metrics.jsonl")).unwrap();
     let source = fs::read(f.0.join("run/sources/train.bin")).unwrap();
     let mut changed: Value = serde_json::from_slice(&snapshot).unwrap();
-    changed["population"][0]["state"][0] = serde_json::json!(0.125);
+    changed["population"][0]["state"][0] =
+        serde_json::json!(changed["population"][0]["state"][0].as_u64().unwrap() ^ 1);
     fs::write(
         f.0.join("run/latest.json"),
         serde_json::to_vec(&changed).unwrap(),
@@ -279,16 +289,37 @@ fn incompatible_checkpoints_corrupt_sources_and_metrics_fail_without_committing(
         "integrity digest mismatch",
     );
     assert_eq!(before, f.committed_files("run"));
-    changed["schema"] = serde_json::json!(99);
+    for schema in [1, 2] {
+        changed["schema"] = serde_json::json!(schema);
+        fs::write(
+            f.0.join("run/latest.json"),
+            serde_json::to_vec(&changed).unwrap(),
+        )
+        .unwrap();
+        failed(
+            f.command(&["substrate-resume", "--run-dir", "run"]),
+            "unsupported substrate checkpoint",
+        );
+    }
+    let mut invalid: Snapshot = serde_json::from_slice(&snapshot).unwrap();
+    invalid.population[0].state[0] |= 1u64 << invalid.shape.channel_count();
+    let mut payload = serde_json::to_value(&invalid).unwrap();
+    payload.as_object_mut().unwrap().remove("state_sha256");
+    invalid.state_sha256 = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).unwrap())
+    );
     fs::write(
         f.0.join("run/latest.json"),
-        serde_json::to_vec(&changed).unwrap(),
+        serde_json::to_vec(&invalid).unwrap(),
     )
     .unwrap();
+    let before = f.committed_files("run");
     failed(
         f.command(&["substrate-resume", "--run-dir", "run"]),
-        "unsupported substrate checkpoint",
+        "invalid particle channel",
     );
+    assert_eq!(before, f.committed_files("run"));
     fs::write(f.0.join("run/latest.json"), &snapshot).unwrap();
     fs::write(
         f.0.join("run/sources/train.bin"),
@@ -444,19 +475,27 @@ fn frozen_evaluation_is_read_only_byte_weighted_and_rejects_source_leakage() {
 #[test]
 fn invalid_substrate_arguments_do_not_create_run_directories() {
     let f = Fixture::new();
-    failed(
-        f.command(&[
-            "substrate",
-            "--train",
-            "train.bin",
-            "--run-dir",
-            "invalid",
-            "--trials",
-            "0",
-        ]),
-        "trials must be positive",
-    );
-    assert!(!f.0.join("invalid").exists());
+    for option in [
+        ["--trials", "0"],
+        ["--side", "1"],
+        ["--mutation-sites", "0"],
+        ["--spatial-copy-probability", "NaN"],
+        ["--phases-per-bit", "1"],
+    ] {
+        failed(
+            f.command(&[
+                "substrate",
+                "--train",
+                "train.bin",
+                "--run-dir",
+                "invalid",
+                option[0],
+                option[1],
+            ]),
+            "invalid configuration",
+        );
+        assert!(!f.0.join("invalid").exists());
+    }
 }
 
 #[test]
@@ -467,19 +506,19 @@ fn paired_diagnostics_require_and_report_a_realized_intervention() {
     failed(
         f.command(&[
             "substrate-diagnose",
-            "--perturbation",
-            "1e-20",
+            "--particle",
+            "99",
             "--report",
-            "rounded-away.json",
+            "invalid-particle.json",
         ]),
-        "unrepresentable paired intervention",
+        "invalid particle channel",
     );
-    assert!(!f.0.join("rounded-away.json").exists());
+    assert!(!f.0.join("invalid-particle.json").exists());
     success(f.command(&[
         "substrate-diagnose",
-        "--perturbation",
-        "0.01",
-        "--phases",
+        "--particle",
+        "1",
+        "--steps",
         "1",
         "--frame-every",
         "1",
@@ -487,13 +526,19 @@ fn paired_diagnostics_require_and_report_a_realized_intervention() {
         "paired.json",
     ]));
     let trace: Value = serde_json::from_slice(&fs::read(f.0.join("paired.json")).unwrap()).unwrap();
-    let delta = trace["metadata"]["paired_perturbation_delta"]
-        .as_f64()
-        .unwrap();
+    let particle = trace["metadata"]["paired_particle"].as_u64().unwrap();
     let site = trace["metadata"]["paired_perturbation_site"]
         .as_u64()
         .unwrap() as usize;
-    let observed = trace["frames"][0]["difference"][site].as_f64().unwrap() as f32;
-    assert_ne!(delta, 0.0);
-    assert_eq!((delta as f32).to_bits(), observed.to_bits());
+    let before = trace["frames"][0]["values"][site].as_u64().unwrap();
+    let after = trace["frames"][0]["paired_values"][site].as_u64().unwrap();
+    assert_eq!(before ^ after, 1u64 << particle);
+    assert_eq!(trace["metadata"]["paired_before_mask"], before);
+    assert_eq!(trace["metadata"]["paired_after_mask"], after);
+    let expected_delta = if after & (1u64 << particle) != 0 {
+        1
+    } else {
+        -1
+    };
+    assert_eq!(trace["metadata"]["paired_delta_occupancy"], expected_delta);
 }

@@ -19,7 +19,7 @@ pub struct ExportArgs {
     pub log_dir: PathBuf,
 }
 
-const SCALARS: [(&str, &str); 13] = [
+const SCALARS: [(&str, &str); 12] = [
     ("train_best_bpb", "fitness/best_bpb"),
     ("train_mean_bpb", "fitness/mean_bpb"),
     ("train_median_bpb", "fitness/median_bpb"),
@@ -31,7 +31,6 @@ const SCALARS: [(&str, &str); 13] = [
     ),
     ("scored_bytes_per_candidate", "evidence/bytes_per_candidate"),
     ("evaluated_bytes", "compute/evaluated_bytes"),
-    ("block_updates", "compute/block_updates"),
     ("mutation_dose", "birth/mutation_events"),
     ("copied_sites", "birth/copied_sites"),
     ("elapsed_seconds", "time/elapsed_seconds"),
@@ -43,6 +42,9 @@ const SCALARS: [(&str, &str); 13] = [
 pub(super) struct MetricRow {
     step: i64,
     scalars: [f64; SCALARS.len()],
+    work: f64,
+    work_tag: &'static str,
+    throughput_tag: &'static str,
     selected: f64,
     selection_tag: &'static str,
     throughput: Option<f64>,
@@ -52,17 +54,15 @@ fn scalar(row: &Value, key: &str) -> Result<f64> {
     let value = row[key]
         .as_f64()
         .with_context(|| format!("metric lacks {key}"))?;
-    ensure!(
-        (value as f32).is_finite(),
-        "metric {key} exceeds finite TensorBoard scalar range"
-    );
+    ensure!(value.is_finite(), "metric {key} must be finite");
     Ok(value)
 }
 
 impl MetricRow {
-    fn parse(row: &Value) -> Result<Option<Self>> {
+    fn parse(row: &Value, schema: u32) -> Result<Option<Self>> {
         ensure!(
-            row["schema"].as_u64() == Some(1) && row["kind"].as_str() == Some("substrate_metrics"),
+            row["schema"].as_u64() == Some(schema as u64)
+                && row["kind"].as_str() == Some("substrate_metrics"),
             "not a substrate metric row"
         );
         let event = row["event"].as_str().context("metric lacks event")?;
@@ -79,6 +79,20 @@ impl MetricRow {
         for (value, (key, _)) in scalars.iter_mut().zip(SCALARS) {
             *value = scalar(row, key)?;
         }
+        let (work_key, work_tag, throughput_tag) = match schema {
+            1 => (
+                "block_updates",
+                "compute/block_updates",
+                "compute/block_updates_per_second",
+            ),
+            2 | 3 => (
+                "site_steps",
+                "compute/site_steps",
+                "compute/site_steps_per_second",
+            ),
+            _ => anyhow::bail!("unsupported substrate metric schema"),
+        };
+        let work = scalar(row, work_key)?;
         let selected = scalar(row, "best_bpb")?;
         let selection_tag = match row["best_selection_source"].as_str() {
             Some("development") => "development/best_bpb",
@@ -87,10 +101,10 @@ impl MetricRow {
         };
         let elapsed = scalar(row, "elapsed_seconds")?;
         let throughput = if elapsed > 0.0 {
-            let value = scalar(row, "block_updates")? / elapsed;
+            let value = work / elapsed;
             ensure!(
-                (value as f32).is_finite(),
-                "metric block-update throughput exceeds finite TensorBoard scalar range"
+                value.is_finite(),
+                "metric {work_key} throughput must be finite"
             );
             Some(value)
         } else {
@@ -100,6 +114,9 @@ impl MetricRow {
         Ok((event != "stop").then_some(Self {
             step,
             scalars,
+            work,
+            work_tag,
+            throughput_tag,
             selected,
             selection_tag,
             throughput,
@@ -110,17 +127,18 @@ impl MetricRow {
         for (value, (_, tag)) in self.scalars.iter().zip(SCALARS) {
             tb.add_scalar(tag, *value, self.step)?;
         }
+        tb.add_scalar(self.work_tag, self.work, self.step)?;
         tb.add_scalar(self.selection_tag, self.selected, self.step)?;
         tb.add_scalar("baseline/uniform_bpb", 8.0, self.step)?;
         if let Some(throughput) = self.throughput {
-            tb.add_scalar("compute/block_updates_per_second", throughput, self.step)?;
+            tb.add_scalar(self.throughput_tag, throughput, self.step)?;
         }
         Ok(())
     }
 }
 
 pub fn write_row(tb: &mut TbLogger, row: &Value) -> Result<()> {
-    if let Some(row) = MetricRow::parse(row)? {
+    if let Some(row) = MetricRow::parse(row, super::runner::SCHEMA)? {
         row.write(tb)?;
     }
     tb.flush()?;
@@ -133,6 +151,7 @@ pub(super) fn read_committed(
     journal: &mut File,
     committed: u64,
     expected: &str,
+    schema: u32,
 ) -> Result<(Sha256, Vec<MetricRow>)> {
     ensure!(
         journal.metadata()?.len() >= committed,
@@ -154,7 +173,7 @@ pub(super) fn read_committed(
     for (index, line) in text.lines().enumerate() {
         let value: Value = serde_json::from_str(line)
             .with_context(|| format!("invalid committed metric row {}", index + 1))?;
-        if let Some(row) = MetricRow::parse(&value)
+        if let Some(row) = MetricRow::parse(&value, schema)
             .with_context(|| format!("invalid committed metric row {}", index + 1))?
         {
             rows.push(row);
@@ -184,7 +203,7 @@ pub fn export(args: ExportArgs) -> Result<()> {
     };
     let footer: Value = serde_json::from_reader(File::open(checkpoint)?)?;
     ensure!(
-        footer["schema"].as_u64() == Some(1)
+        matches!(footer["schema"].as_u64(), Some(1 | 2 | 3))
             && footer["kind"].as_str() == Some("substrate_checkpoint"),
         "unsupported substrate checkpoint"
     );
@@ -195,7 +214,8 @@ pub fn export(args: ExportArgs) -> Result<()> {
         .as_str()
         .context("checkpoint lacks journal digest")?;
     let mut journal = File::open(args.run_dir.join("metrics.jsonl"))?;
-    let (_, rows) = read_committed(&mut journal, committed, expected)?;
+    let schema = footer["schema"].as_u64().unwrap() as u32;
+    let (_, rows) = read_committed(&mut journal, committed, expected, schema)?;
     replay(&args.log_dir, &rows)?;
     println!(
         "{}",

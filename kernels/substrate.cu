@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // ABI mirrored by KernelConfig in src/substrate/cuda.rs. Axis zero is fastest.
@@ -7,147 +8,150 @@ struct KernelConfig {
     uint64_t volume, worlds;
     uint64_t input, output_start, output_count;
     uint64_t neutral_prefix_bits, score_start_bit, score_end_bit;
-    uint64_t total_bits, phases_per_bit;
-    uint32_t dimensions, phase_count, schedule[12];
+    uint64_t total_bits;
+    uint32_t steps_per_bit, dimensions, channels, reserved;
 };
-static_assert(sizeof(KernelConfig) == 200, "substrate host/device config ABI");
+static_assert(sizeof(KernelConfig) == 152, "substrate host/device config ABI");
+static_assert(offsetof(KernelConfig, total_bits) == 128, "substrate total_bits ABI");
+static_assert(offsetof(KernelConfig, steps_per_bit) == 136, "substrate steps ABI");
+static_assert(offsetof(KernelConfig, channels) == 144, "substrate channels ABI");
 
-// Conservative multiaffine BBM, in the reference's explicit f32 order.
-// Build with --fmad=false: fusion changes this physical trajectory.
-__device__ __forceinline__ void update_block(float* state, uint64_t block,
-                                             uint32_t phase, const KernelConfig& c) {
-    const uint32_t a = phase & 3u, b = (phase >> 2) & 3u;
-    const uint32_t parity = phase >> 4;
-    uint64_t origin = 0;
-    int64_t da = 0, db = 0;
+__device__ __forceinline__ uint64_t collide(uint64_t mask) {
+    if (mask == 0 || (mask & 1)) return mask;
+    // The least occupied channel identifies the plane. Exact whole-mask matches
+    // make any extra particle, including one in another plane, pass through.
+    const uint32_t base = 1 + ((uint32_t(__ffsll((long long)mask)) - 2) & ~7u);
+    uint64_t replacement;
+    switch (mask >> base) {
+        case 0x03: replacement = 0x10; break;
+        case 0x10: replacement = 0x03; break;
+        case 0x0c: replacement = 0x20; break;
+        case 0x20: replacement = 0x0c; break;
+        case 0x05: replacement = 0x40; break;
+        case 0x40: replacement = 0x05; break;
+        case 0x0a: replacement = 0x80; break;
+        case 0x80: replacement = 0x0a; break;
+        default: return mask;
+    }
+    return replacement << base;
+}
+
+__device__ __forceinline__ uint64_t stream_collide(const uint64_t* state,
+        uint64_t site, const KernelConfig& c, bool reveal = false, bool input = false) {
+    int64_t lo[4], hi[4];
+    uint64_t remainder = site;
     #pragma unroll
     for (uint32_t axis = 0; axis < 4; ++axis) {
         if (axis < c.dimensions) {
-            const bool paired = axis == a || axis == b;
-            const uint64_t radix = paired ? c.dims[axis] / 2 : c.dims[axis];
+            const uint64_t radix = c.dims[axis];
             uint64_t coordinate;
-            // Validated shapes have nonzero radices, including radix one.
             if ((radix & (radix - 1)) == 0) {
-                coordinate = block & (radix - 1);
-                block >>= __ffsll(static_cast<long long>(radix)) - 1;
+                coordinate = remainder & (radix - 1);
+                remainder >>= __ffsll((long long)radix) - 1;
             } else {
-                coordinate = block % radix;
-                block /= radix;
+                coordinate = remainder % radix;
+                remainder /= radix;
             }
-            if (paired) coordinate = 2 * coordinate + parity;
-            origin += coordinate * c.strides[axis];
-            const int64_t delta = coordinate + 1 == c.dims[axis]
-                ? -int64_t((c.dims[axis] - 1) * c.strides[axis])
-                : int64_t(c.strides[axis]);
-            if (axis == a) da = delta;
-            if (axis == b) db = delta;
+            const int64_t stride = (int64_t)c.strides[axis];
+            const int64_t wrap = (int64_t)(radix - 1) * stride;
+            lo[axis] = coordinate == 0 ? wrap : -stride;
+            hi[axis] = coordinate + 1 == radix ? -wrap : stride;
         }
     }
-    const uint64_t indices[4] = {origin, uint64_t(int64_t(origin) + da),
-        uint64_t(int64_t(origin) + db), uint64_t(int64_t(origin) + da + db)};
-    float x[4];
-    bool binary = true;
-    uint32_t word = 0;
+    const int64_t i = (int64_t)site;
+    uint64_t mask = state[site] & 1;
+    uint32_t base = 1;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        x[i] = state[indices[i]];
-        binary &= x[i] == 0.0f || x[i] == 1.0f;
-        word |= uint32_t(x[i] == 1.0f) << i;
-    }
-    if (binary) {
-        // Exact Boolean sector. Nibble i is BBM[i], lowest nibble first.
-        const uint32_t output = (0xfedcba6179523480ull >> (4 * word)) & 15u;
+    for (uint32_t a = 0; a < 3; ++a) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) state[indices[i]] = float((output >> i) & 1u);
-        return;
-    }
-    const uint8_t table[16] = {0, 8, 4, 3, 2, 5, 9, 7, 1, 6, 10, 11, 12, 13, 14, 15};
-    #pragma unroll
-    for (int out = 0; out < 4; ++out) {
-        float values[16];
-        #pragma unroll
-        for (int word = 0; word < 16; ++word)
-            values[word] = float((table[word] >> out) & 1);
-        #pragma unroll
-        for (int axis = 0; axis < 4; ++axis) {
-            #pragma unroll
-            for (int row = 0; row < (8 >> axis); ++row) {
-                const float low = values[2 * row], high = values[2 * row + 1];
-                values[row] = low + (high - low) * x[axis];
+        for (uint32_t b = a + 1; b < 4; ++b) {
+            if (b < c.dimensions) {
+                const uint64_t source = uint64_t(i + lo[a] + lo[b]);
+                // A read-only overlay on channel 1 implements the causal reveal
+                // without mutating a source while another thread still reads it.
+                const uint64_t first = reveal && base == 1 && source == c.input
+                    ? (input ? 2 : 0) : state[source];
+                mask |= first & (uint64_t(1) << base);
+                mask |= state[i + lo[a] + hi[b]] & (uint64_t(1) << (base + 1));
+                mask |= state[i + hi[a] + lo[b]] & (uint64_t(1) << (base + 2));
+                mask |= state[i + hi[a] + hi[b]] & (uint64_t(1) << (base + 3));
+                mask |= state[i + lo[a]] & (uint64_t(1) << (base + 4));
+                mask |= state[i + hi[a]] & (uint64_t(1) << (base + 5));
+                mask |= state[i + lo[b]] & (uint64_t(1) << (base + 6));
+                mask |= state[i + hi[b]] & (uint64_t(1) << (base + 7));
+                base += 8;
             }
         }
-        state[indices[out]] = values[0];
+    }
+    return collide(mask);
+}
+
+__device__ __forceinline__ void advance_shared(uint64_t*& state, uint64_t*& next,
+        uint64_t steps, const KernelConfig& c, bool reveal = false, bool input = false) {
+    for (uint64_t step = 0; step < steps; ++step) {
+        for (uint64_t i = threadIdx.x; i < c.volume; i += blockDim.x)
+            next[i] = stream_collide(state, i, c, reveal && step == 0, input);
+        // Sources stay immutable for the whole step; destinations are independent.
+        __syncthreads();
+        uint64_t* previous = state;
+        state = next;
+        next = previous;
     }
 }
 
-__device__ __forceinline__ double observed_loss(const float* state,
+__device__ __forceinline__ double observed_loss(const uint64_t* state,
         const uint8_t* targets, uint64_t bit, const KernelConfig& c) {
-    // Serial f64 accumulation intentionally matches the oracle, including for
-    // user-selected output regions. Targets are read here and nowhere in physics.
-    double total = 0.0;
+    // Count exactly before the single f64 division, matching the CPU oracle.
+    // Targets are read here and nowhere in the physical state transitions.
+    uint64_t occupied = 0;
     for (uint64_t i = 0; i < c.output_count; ++i)
-        total += double(state[c.output_start + i]);
+        occupied += __popcll(state[c.output_start + i] >> 1);
+    const double mean = double(occupied) / (double(c.output_count) * double(c.channels - 1));
     constexpr double eps = 1.0 / 65536.0;
-    const double p = eps + (1.0 - 2.0 * eps) * total / double(c.output_count);
+    const double p = eps + (1.0 - 2.0 * eps) * mean;
     const uint32_t target = (targets[bit / 8] >> (7 - bit % 8)) & 1;
     return -log2(target ? p : 1.0 - p);
 }
 
-__device__ __forceinline__ float revealed_input(const uint8_t* inputs,
+__device__ __forceinline__ bool revealed_input(const uint8_t* inputs,
         uint64_t bit, const KernelConfig& c) {
-    return bit < c.neutral_prefix_bits ? 0.5f
-        : float((inputs[bit / 8] >> (7 - bit % 8)) & 1);
+    return bit >= c.neutral_prefix_bits && ((inputs[bit / 8] >> (7 - bit % 8)) & 1);
 }
 
-// Small worlds live entirely in shared memory for the whole requested advance.
-extern "C" __global__ void substrate_advance_shared(float* states, KernelConfig c,
-        uint64_t start_phase, uint64_t phases) {
-    extern __shared__ float state[];
+// Small worlds use exactly two N-word fields in shared memory.
+extern "C" __global__ void substrate_advance_shared(uint64_t* states, KernelConfig c,
+        uint64_t steps) {
+    extern __shared__ uint64_t storage[];
     for (uint64_t world = blockIdx.x; world < c.worlds; world += gridDim.x) {
-        float* global = states + world * c.volume;
+        uint64_t* state = storage;
+        uint64_t* next = storage + c.volume;
+        uint64_t* global = states + world * c.volume;
         for (uint64_t i = threadIdx.x; i < c.volume; i += blockDim.x) state[i] = global[i];
         __syncthreads();
-        uint32_t slot = uint32_t(start_phase % c.phase_count);
-        for (uint64_t step = 0; step < phases; ++step) {
-            const uint32_t phase = c.schedule[slot];
-            for (uint64_t block = threadIdx.x; block < c.volume / 4; block += blockDim.x)
-                update_block(state, block, phase, c);
-            __syncthreads();
-            if (++slot == c.phase_count) slot = 0;
-        }
+        advance_shared(state, next, steps, c);
         for (uint64_t i = threadIdx.x; i < c.volume; i += blockDim.x) global[i] = state[i];
-        // Protect shared storage if a physical block executes another world.
         __syncthreads();
     }
 }
 
-// One fused, causal raw-bit life per world. A barrier completes each partition;
-// no atomics, global intermediate states, or target-dependent state transitions.
-extern "C" __global__ void substrate_score_shared(float* states,
+// One fused, causal raw-bit life per world, with no target-dependent dynamics.
+extern "C" __global__ void substrate_score_shared(uint64_t* states,
         const uint8_t* inputs, const uint8_t* targets, double* losses,
         KernelConfig c, uint32_t capture) {
-    extern __shared__ float state[];
+    extern __shared__ uint64_t storage[];
     for (uint64_t world = blockIdx.x; world < c.worlds; world += gridDim.x) {
-        float* global = states + world * c.volume;
+        uint64_t* state = storage;
+        uint64_t* next = storage + c.volume;
+        uint64_t* global = states + world * c.volume;
         for (uint64_t i = threadIdx.x; i < c.volume; i += blockDim.x) state[i] = global[i];
         __syncthreads();
         double loss = 0.0;
-        uint32_t slot = 0;
         for (uint64_t bit = 0; bit < c.total_bits; ++bit) {
-            if (threadIdx.x == 0) {
-                if (bit >= c.score_start_bit && bit < c.score_end_bit)
-                    loss += observed_loss(state, targets, bit, c);
-                // Prediction always precedes the corresponding input reveal.
-                state[c.input] = revealed_input(inputs, bit, c);
-            }
-            __syncthreads();
-            for (uint64_t step = 0; step < c.phases_per_bit; ++step) {
-                const uint32_t phase = c.schedule[slot];
-                for (uint64_t block = threadIdx.x; block < c.volume / 4; block += blockDim.x)
-                    update_block(state, block, phase, c);
-                __syncthreads();
-                if (++slot == c.phase_count) slot = 0;
-            }
+            if (threadIdx.x == 0 && bit >= c.score_start_bit && bit < c.score_end_bit)
+                loss += observed_loss(state, targets, bit, c);
+            // Prediction reads the old field while streaming reads its revealed
+            // overlay. The step barrier also completes prediction before reuse.
+            advance_shared(state, next, c.steps_per_bit, c, true, revealed_input(inputs, bit, c));
         }
         if (threadIdx.x == 0) losses[world] = loss;
         if (capture) {
@@ -157,32 +161,31 @@ extern "C" __global__ void substrate_score_shared(float* states,
     }
 }
 
-// Large worlds use in-place disjoint partitions and a launch-order phase fence.
-// Flattening world and block avoids CUDA's grid-y and per-world size limits.
-extern "C" __global__ void substrate_phase_global(float* states, KernelConfig c,
-                                                  uint32_t phase) {
-    const uint64_t per_world = c.volume / 4;
-    const uint64_t count = per_world * c.worlds;
+// One launch per synchronous step, with cached global ping-pong buffers.
+extern "C" __global__ void substrate_advance_global(const uint64_t* states,
+        uint64_t* next, KernelConfig c) {
+    const uint64_t count = c.volume * c.worlds;
     const uint64_t step = uint64_t(blockDim.x) * gridDim.x;
     for (uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          index < count; index += step) {
-        update_block(states + (index / per_world) * c.volume,
-                     index % per_world, phase, c);
+        const uint64_t site = (c.volume & (c.volume - 1)) == 0
+            ? index & (c.volume - 1) : index % c.volume;
+        next[index] = stream_collide(states + (index - site), site, c);
     }
 }
 
-// Separate launches provide the global causal barrier before the next phase.
-extern "C" __global__ void substrate_observe_reveal(float* states,
+// One thread owns each world's observation and channel-1 reveal before streaming.
+extern "C" __global__ void substrate_observe_reveal(uint64_t* states,
         const uint8_t* inputs, const uint8_t* targets, double* losses,
         KernelConfig c, uint64_t bit) {
     const uint64_t step = uint64_t(blockDim.x) * gridDim.x;
     for (uint64_t world = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          world < c.worlds; world += step) {
-        float* state = states + world * c.volume;
+        uint64_t* state = states + world * c.volume;
         double loss = bit == 0 ? 0.0 : losses[world];
         if (bit >= c.score_start_bit && bit < c.score_end_bit)
             loss += observed_loss(state, targets, bit, c);
         losses[world] = loss;
-        state[c.input] = revealed_input(inputs, bit, c);
+        state[c.input] = (state[c.input] & ~uint64_t(2)) | (revealed_input(inputs, bit, c) ? 2 : 0);
     }
 }

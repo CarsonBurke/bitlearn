@@ -1,147 +1,159 @@
 use bitlearn::substrate::{
-    advance_reference, block_update,
-    diagnostics::{advance_boolean, proof_report},
-    score_reference, Boundary, ScoreRequest, Shape, BBM,
+    advance_reference, collide, conserved, sample_state, score_reference, validate_state, Boundary,
+    ScoreRequest, Shape,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 #[test]
-fn every_partition_is_disjoint_and_covers_rectangular_torus() {
-    for dims in [vec![6, 4], vec![6, 4, 2], vec![6, 4, 2, 8]] {
+fn every_two_dimensional_collision_is_reversible_and_conservative() {
+    let shape = Shape::uniform(2, 2).unwrap();
+    for word in 0..=shape.valid_mask() {
+        let next = collide(word);
+        assert_eq!(collide(next), word);
+        let mut a = vec![0; 4];
+        a[0] = word;
+        let mut b = vec![0; 4];
+        b[0] = next;
+        assert_eq!(
+            conserved(&shape, &a).unwrap(),
+            conserved(&shape, &b).unwrap()
+        );
+        if word & 1 != 0 {
+            assert_eq!(next, word, "a rest particle must inhibit interaction");
+        }
+    }
+}
+
+#[test]
+fn every_plane_has_the_same_reversible_two_body_reaction() {
+    for d in 2..=4 {
+        let shape = Shape::uniform(d, 3).unwrap();
+        for plane in 0..d * (d - 1) / 2 {
+            let base = 1 + 8 * plane;
+            for (pair, compound) in [(3u64, 4), (12, 5), (5, 6), (10, 7)] {
+                assert_eq!(collide(pair << base), 1 << (base + compound));
+                assert_eq!(collide(1 << (base + compound)), pair << base);
+                assert_eq!(collide((pair << base) | 1), (pair << base) | 1);
+            }
+        }
+        let mut rng = ChaCha8Rng::seed_from_u64(d as u64);
+        for _ in 0..1024 {
+            let word = rng.r#gen::<u64>() & shape.valid_mask();
+            assert_eq!(collide(collide(word)), word);
+        }
+    }
+}
+
+#[test]
+fn integer_mass_momentum_and_inverse_hold_on_odd_rectangular_tori() {
+    for dims in [vec![5, 4], vec![3, 4, 5], vec![3, 2, 4, 3]] {
         let shape = Shape { dims };
-        shape.validate().unwrap();
-        for phase in shape.schedule() {
-            let mut visits = vec![0; shape.volume()];
-            for block in 0..shape.volume() / 4 {
-                for site in shape.corners(block, phase) {
-                    visits[site] += 1;
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        let initial = sample_state(&shape, &mut rng);
+        let mut state = initial.clone();
+        let conserved_initial = conserved(&shape, &initial).unwrap();
+        let velocities = shape.velocities();
+        for _ in 0..19 {
+            advance_reference(&shape, &mut state, 1).unwrap();
+            assert_eq!(conserved(&shape, &state).unwrap(), conserved_initial);
+        }
+        for _ in 0..19 {
+            let collisions: Vec<_> = state.iter().map(|&w| collide(w)).collect();
+            for (site, word) in state.iter_mut().enumerate() {
+                *word = 0;
+                for (channel, velocity) in velocities.iter().enumerate() {
+                    let mut source = site;
+                    for (axis, &v) in velocity.iter().enumerate() {
+                        if v != 0 {
+                            source = shape.neighbor(source, axis, v > 0);
+                        }
+                    }
+                    *word |= collisions[source] & (1 << channel);
                 }
             }
-            assert!(visits.iter().all(|&v| v == 1), "{shape:?} {phase:?}");
+        }
+        assert_eq!(state, initial);
+    }
+}
+
+#[test]
+fn two_dimensional_dynamics_embed_exactly_in_higher_dimensions() {
+    let small = Shape { dims: vec![4, 5] };
+    let mut rng = ChaCha8Rng::seed_from_u64(43);
+    let initial = sample_state(&small, &mut rng);
+    let mut expected = initial.clone();
+    advance_reference(&small, &mut expected, 17).unwrap();
+    for dims in [vec![4, 5, 3], vec![4, 5, 3, 2]] {
+        let shape = Shape { dims };
+        let mut actual = vec![0; shape.volume()];
+        actual[..initial.len()].copy_from_slice(&initial);
+        advance_reference(&shape, &mut actual, 17).unwrap();
+        assert_eq!(&actual[..initial.len()], expected);
+        assert!(actual[initial.len()..].iter().all(|&w| w == 0));
+    }
+}
+
+#[test]
+fn synchronous_steps_commute_with_translation_and_chunking() {
+    let shape = Shape {
+        dims: vec![3, 4, 5],
+    };
+    let mut rng = ChaCha8Rng::seed_from_u64(11);
+    let initial = sample_state(&shape, &mut rng);
+    let mut whole = initial.clone();
+    advance_reference(&shape, &mut whole, 29).unwrap();
+    let mut split = initial.clone();
+    advance_reference(&shape, &mut split, 11).unwrap();
+    advance_reference(&shape, &mut split, 18).unwrap();
+    assert_eq!(whole, split);
+    for axis in 0..3 {
+        let mut shifted: Vec<_> = (0..shape.volume())
+            .map(|i| initial[shape.neighbor(i, axis, true)])
+            .collect();
+        advance_reference(&shape, &mut shifted, 29).unwrap();
+        for i in 0..shape.volume() {
+            assert_eq!(shifted[i], whole[shape.neighbor(i, axis, true)]);
         }
     }
 }
 
 #[test]
-fn boolean_correspondence_and_higher_dimensional_embedding_hold() {
-    proof_report().unwrap();
-    for (word, &output) in BBM.iter().enumerate() {
-        assert_eq!(BBM[output as usize] as usize, word);
-        assert_eq!(word.count_ones(), output.count_ones());
-    }
-}
-
-#[test]
-fn singleton_routes_through_every_coordinate_axis() {
-    let shape = Shape::uniform(4, 8).unwrap();
-    let mut state = vec![0u8; shape.volume()];
-    state[0] = 1;
-    advance_boolean(&shape, &mut state, 0, 12).unwrap();
-    let expected = 6 * (1 + 8 + 64 + 512);
-    assert_eq!(state.iter().position(|&v| v == 1), Some(expected));
-    assert_eq!(state.iter().map(|&v| v as usize).sum::<usize>(), 1);
-}
-
-#[test]
-fn continuous_rule_stays_in_cube_and_respects_local_lipschitz_bound() {
-    let mut rng = ChaCha8Rng::seed_from_u64(3);
-    for _ in 0..10_000 {
-        let input: [f32; 4] = std::array::from_fn(|_| rng.gen());
-        let perturbed = input.map(|x| if x <= 0.5 { x + 0.0001 } else { x - 0.0001 });
-        let actual = block_update(input);
-        let changed = block_update(perturbed);
-        for (a, b) in actual.into_iter().zip(changed) {
-            assert!((0.0..=1.0).contains(&a));
-            assert!((a - b).abs() <= 0.0004 + 4.0 * f32::EPSILON);
-        }
-    }
-    let soft = block_update([0.23, 0.37, 0.61, 0.84]);
-    assert!(soft.iter().all(|v| *v > 0.0 && *v < 1.0));
-}
-
-#[test]
-fn soft_collisions_conserve_mass_without_destroying_graded_memory() {
-    let mut rng = ChaCha8Rng::seed_from_u64(0x4d415353);
-    for _ in 0..1024 {
-        let input: [f32; 4] = std::array::from_fn(|_| rng.gen());
-        let before: f64 = input.iter().map(|&v| v as f64).sum();
-        let after: f64 = block_update(input).iter().map(|&v| v as f64).sum();
-        assert!((before - after).abs() <= 4.0 * f32::EPSILON as f64);
-    }
-
-    // Independent analog values shielded by Boolean cells are stationary.
-    // This is a capability fixture, never an evolutionary initializer.
-    let shape = Shape::uniform(3, 4).unwrap();
-    let strides = shape.strides();
-    let initial: Vec<f32> = (0..shape.volume())
-        .map(|i| {
-            if strides.iter().all(|&s| (i / s) % 4 % 2 == 0) {
-                rng.gen_range(0.1..0.9)
-            } else {
-                1.0
-            }
-        })
-        .collect();
-    let mut state = initial.clone();
-    advance_reference(&shape, &mut state, 0, 48).unwrap();
-    for (before, after) in initial.iter().zip(state) {
-        assert!((before - after).abs() <= 2.0 * f32::EPSILON);
-    }
-}
-
-#[test]
-fn automatic_boundary_allows_the_previous_bit_to_affect_prediction() {
-    let shape = Shape::uniform(4, 8).unwrap();
-    let mut rng = ChaCha8Rng::seed_from_u64(0x504f5254);
-    let state: Vec<f32> = (0..shape.volume()).map(|_| rng.gen()).collect();
+fn default_observation_receives_a_particle_after_physical_travel_time() {
+    let shape = Shape::uniform(2, 16).unwrap();
+    let state = vec![0; shape.volume()];
     let request = ScoreRequest {
         boundary: Boundary::for_shape(&shape, 0),
         neutral_prefix_bits: 0,
-        score_start_bit: 1,
-        score_end_bit: 2,
+        score_start_bit: 8,
+        score_end_bit: 9,
         capture_terminal: false,
     };
-    let a = score_reference(&shape, &state, &[0], &[0], &request).unwrap();
-    let b = score_reference(&shape, &state, &[128], &[0], &request).unwrap();
-    assert_ne!(
-        a.0, b.0,
-        "the previous revealed bit cannot reach prediction"
-    );
-    let old_boundary = ScoreRequest {
-        boundary: Boundary::for_shape(&shape, 2),
+    let a = score_reference(&shape, &state, &[0, 0], &[0, 0], &request).unwrap();
+    let b = score_reference(&shape, &state, &[128, 0], &[0, 0], &request).unwrap();
+    assert_ne!(a.0, b.0);
+    let earlier = ScoreRequest {
+        score_start_bit: 0,
+        score_end_bit: 8,
         ..request
     };
-    let a = score_reference(&shape, &state, &[0], &[0], &old_boundary).unwrap();
-    let b = score_reference(&shape, &state, &[128], &[0], &old_boundary).unwrap();
     assert_eq!(
-        a.0, b.0,
-        "the explicit slow boundary has a two-phase light cone"
+        score_reference(&shape, &state, &[0, 0], &[0, 0], &earlier)
+            .unwrap()
+            .0,
+        score_reference(&shape, &state, &[128, 0], &[0, 0], &earlier)
+            .unwrap()
+            .0
     );
 }
 
 #[test]
-fn phase_cursor_preserves_partition_schedule_across_resume() {
-    let shape = Shape::uniform(3, 4).unwrap();
-    let initial: Vec<f32> = (0..shape.volume())
-        .map(|i| ((i * 31 % 97) as f32 + 0.5) / 98.0)
-        .collect();
-    let mut whole = initial.clone();
-    let mut split = initial;
-    advance_reference(&shape, &mut whole, 7, 29).unwrap();
-    advance_reference(&shape, &mut split, 7, 11).unwrap();
-    advance_reference(&shape, &mut split, 18, 18).unwrap();
-    assert_eq!(whole, split);
-}
-
-#[test]
-fn prediction_is_before_reveal_and_targets_cannot_change_state() {
+fn prediction_precedes_reveal_and_targets_never_change_state() {
     let shape = Shape::uniform(2, 4).unwrap();
-    let state: Vec<f32> = (0..shape.volume())
-        .map(|i| (i as f32 + 1.0) / 18.0)
-        .collect();
+    let mut rng = ChaCha8Rng::seed_from_u64(55);
+    let state = sample_state(&shape, &mut rng);
     let request = ScoreRequest {
-        boundary: Boundary::for_shape(&shape, 2),
+        boundary: Boundary::for_shape(&shape, 1),
         neutral_prefix_bits: 0,
         score_start_bit: 0,
         score_end_bit: 1,
@@ -149,33 +161,35 @@ fn prediction_is_before_reveal_and_targets_cannot_change_state() {
     };
     let a = score_reference(&shape, &state, &[0, 0], &[0, 0], &request).unwrap();
     let b = score_reference(&shape, &state, &[255, 255], &[0, 0], &request).unwrap();
-    assert_eq!(a.0, b.0, "unrevealed input influenced its prediction");
-    assert_ne!(a.1, b.1, "revealed input had no effect on the world");
-    let alternate_targets =
-        score_reference(&shape, &state, &[0, 0], &[255, 255], &request).unwrap();
+    assert_eq!(a.0, b.0);
+    assert_ne!(a.1, b.1);
     assert_eq!(
-        a.1, alternate_targets.1,
-        "targets leaked into state updates"
+        a.1,
+        score_reference(&shape, &state, &[0, 0], &[255, 255], &request)
+            .unwrap()
+            .1
     );
     let neutral = ScoreRequest {
         neutral_prefix_bits: 16,
         ..request
     };
-    let a = score_reference(&shape, &state, &[0, 0], &[0, 0], &neutral).unwrap();
-    let b = score_reference(&shape, &state, &[255, 255], &[0, 0], &neutral).unwrap();
-    assert_eq!(a, b, "neutral intervention still depended on source bits");
+    assert_eq!(
+        score_reference(&shape, &state, &[0, 0], &[0, 0], &neutral).unwrap(),
+        score_reference(&shape, &state, &[255, 255], &[0, 0], &neutral).unwrap()
+    );
 }
 
 #[test]
-fn malformed_shapes_states_and_scored_intervals_are_rejected() {
+fn unsupported_particle_bits_and_malformed_shapes_are_rejected() {
     assert!(Shape {
         dims: vec![usize::MAX, 4]
     }
     .validate()
     .is_err());
-    assert!(Shape::uniform(4, 3).is_err());
+    assert!(Shape::uniform(4, 1).is_err());
     let shape = Shape::uniform(2, 2).unwrap();
-    assert!(advance_reference(&shape, &mut [0.0, f32::NAN, 0.0, 0.0], 0, 1).is_err());
+    assert!(validate_state(&shape, &[512, 0, 0, 0]).is_err());
+    assert!(validate_state(&shape, &[0; 3]).is_err());
     let request = ScoreRequest {
         boundary: Boundary::for_shape(&shape, 1),
         neutral_prefix_bits: 0,
@@ -183,5 +197,5 @@ fn malformed_shapes_states_and_scored_intervals_are_rejected() {
         score_end_bit: 9,
         capture_terminal: false,
     };
-    assert!(score_reference(&shape, &[0.5; 4], &[0], &[0], &request).is_err());
+    assert!(score_reference(&shape, &[0; 4], &[0], &[0], &request).is_err());
 }

@@ -1,6 +1,6 @@
 //! Minimal TensorBoard event-file writer (scalars only, no TensorFlow dep).
 //!
-//! Writes the standard TF record framing + Event protobuf with Summary.simple_value.
+//! Writes TF records with scalar summaries; large values use DT_DOUBLE tensors.
 //! Compatible with `tensorboard --logdir <dir>`.
 
 use std::fs::{File, OpenOptions};
@@ -76,7 +76,7 @@ impl TbLogger {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let event = encode_scalar_event(wall, step, tag, value as f32);
+        let event = encode_scalar_event(wall, step, tag, value);
         write_tf_record(&mut self.file, &event)?;
         Ok(())
     }
@@ -145,13 +145,27 @@ fn crc32c(data: &[u8]) -> u32 {
     !crc
 }
 
-fn encode_scalar_event(wall_time: f64, step: i64, tag: &str, value: f32) -> Vec<u8> {
+fn encode_scalar_event(wall_time: f64, step: i64, tag: &str, value: f64) -> Vec<u8> {
     // Event { wall_time=1, step=2, summary=5 }
     // Summary { value=1 repeated }
     // Value { tag=1, simple_value=2 }
     let mut value_msg = Vec::new();
     write_proto_string(&mut value_msg, 1, tag);
-    write_proto_float(&mut value_msg, 2, value);
+    if (value as f32).is_finite() {
+        write_proto_float(&mut value_msg, 2, value as f32);
+    } else {
+        // A rank-zero DT_DOUBLE tensor preserves valid values outside simple_value's range.
+        let mut tensor = Vec::new();
+        write_proto_varint_field(&mut tensor, 1, 2); // DT_DOUBLE
+        write_proto_bytes(&mut tensor, 2, &[]); // scalar TensorShapeProto
+        write_proto_double(&mut tensor, 6, value); // double_val
+        write_proto_bytes(&mut value_msg, 8, &tensor);
+        let mut plugin = Vec::new();
+        write_proto_string(&mut plugin, 1, "scalars");
+        let mut metadata = Vec::new();
+        write_proto_bytes(&mut metadata, 1, &plugin);
+        write_proto_bytes(&mut value_msg, 9, &metadata);
+    }
 
     let mut summary = Vec::new();
     write_proto_bytes(&mut summary, 1, &value_msg);

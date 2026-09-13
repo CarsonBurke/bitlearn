@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{validate_state, Boundary, Shape};
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 3;
 const KIND: &str = "substrate_checkpoint";
 
 #[derive(Args, Debug, Clone, Serialize, Deserialize)]
@@ -28,9 +28,9 @@ pub struct RunArgs {
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tb_logdir: Option<PathBuf>,
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 2)]
     pub dimensions: usize,
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 16)]
     pub side: usize,
     #[arg(long, default_value_t = 128)]
     pub population: usize,
@@ -39,9 +39,9 @@ pub struct RunArgs {
     /// Identical complete evaluation windows per candidate before reproduction.
     #[arg(long, default_value_t = 8)]
     pub trials: usize,
-    /// Partition phases per revealed bit; 0 selects one complete all-plane cycle.
+    /// Complete stream-and-collide lattice steps per revealed bit; 0 selects one.
     #[arg(long, default_value_t = 0)]
-    pub phases_per_bit: u32,
+    pub steps_per_bit: u32,
     #[arg(long, default_value_t = 10000)]
     pub generations: u64,
     /// Per-invocation wall budget; 0 disables. Finish the current evidence round.
@@ -51,11 +51,9 @@ pub struct RunArgs {
     pub checkpoint_seconds: u64,
     #[arg(long, default_value_t = 1)]
     pub seed: u64,
-    /// Local-walk mutation events per birth: 25% uniform resets, 75% perturbations.
+    /// Local-walk mutation events per birth; each toggles one random channel.
     #[arg(long, default_value_t = 8)]
     pub mutation_sites: usize,
-    #[arg(long, default_value_t = 0.1)]
-    pub mutation_step: f32,
     /// Probability of also copying one periodic spatial segment within a world.
     #[arg(long, default_value_t = 0.25)]
     pub spatial_copy_probability: f64,
@@ -68,7 +66,7 @@ impl RunArgs {
         ensure!(
             self.population
                 .checked_mul(shape.volume())
-                .and_then(|n| n.checked_mul(4))
+                .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()))
                 .is_some(),
             "population storage overflows"
         );
@@ -92,10 +90,6 @@ impl RunArgs {
             "checkpoint-seconds must be positive"
         );
         ensure!(self.mutation_sites > 0, "mutation-sites must be positive");
-        ensure!(
-            self.mutation_step.is_finite() && self.mutation_step > 0.0 && self.mutation_step <= 1.0,
-            "mutation-step must be in (0,1]"
-        );
         ensure!(
             self.spatial_copy_probability.is_finite()
                 && (0.0..=1.0).contains(&self.spatial_copy_probability),
@@ -124,7 +118,7 @@ pub struct Source {
 pub struct Individual {
     pub id: u64,
     pub parent: Option<u64>,
-    pub state: Vec<f32>,
+    pub state: Vec<u64>,
     pub train_bpb: f64,
     pub trials: usize,
     pub scored_bytes: usize,
@@ -156,7 +150,8 @@ pub struct Snapshot {
     pub population: Vec<Individual>,
     pub best: Champion,
     pub evaluated_bytes: u64,
-    pub block_updates: u64,
+    /// Complete lattice-site updates, not particle updates or FLOPs.
+    pub site_steps: u64,
     pub mutation_dose: u64,
     pub copied_sites: u64,
     pub elapsed_seconds: f64,
@@ -218,7 +213,7 @@ impl Snapshot {
             "shape disagrees with configuration"
         );
         self.boundary.validate(&self.shape)?;
-        let expected = Boundary::for_shape(&self.shape, self.args.phases_per_bit);
+        let expected = Boundary::for_shape(&self.shape, self.args.steps_per_bit);
         ensure!(
             serde_json::to_value(&self.boundary)? == serde_json::to_value(expected)?,
             "boundary disagrees with configuration"
@@ -367,7 +362,7 @@ pub fn evaluate(checkpoint: &Path, data: &Path) -> Result<()> {
 }
 
 /// Read a frozen champion without opening or changing its training run.
-pub fn load_champion(path: &Path) -> Result<(Shape, Boundary, Vec<f32>)> {
+pub fn load_champion(path: &Path) -> Result<(Shape, Boundary, Vec<u64>)> {
     let state = read_snapshot(path)?;
     Ok((state.shape, state.boundary, state.best.individual.state))
 }
@@ -376,7 +371,7 @@ pub fn load_champion(path: &Path) -> Result<(Shape, Boundary, Vec<f32>)> {
 mod runtime {
     use super::*;
     use crate::rng::stream_rng;
-    use crate::substrate::{cuda::Engine, ScoreRequest};
+    use crate::substrate::{cuda::Engine, sample_state, ScoreRequest};
     use rand::Rng;
     use serde_json::{json, Value};
     use std::{
@@ -469,6 +464,7 @@ mod runtime {
                 &mut file,
                 snapshot.metrics_bytes,
                 &snapshot.metrics_sha256,
+                SCHEMA,
             )?;
             file.set_len(snapshot.metrics_bytes)?;
             file.seek(SeekFrom::Start(snapshot.metrics_bytes))?;
@@ -513,25 +509,27 @@ mod runtime {
         let bytes = (bytes_per_world as u64)
             .checked_mul(worlds as u64)
             .context("byte counter overflow")?;
-        let blocks = bytes
+        let steps = bytes
             .checked_mul(8)
-            .and_then(|n| n.checked_mul(state.boundary.phases_per_bit as u64))
-            .and_then(|n| n.checked_mul((state.shape.volume() / 4) as u64))
-            .context("block-update counter overflow")?;
-        state.evaluated_bytes = state
+            .and_then(|n| n.checked_mul(state.boundary.steps_per_bit as u64))
+            .and_then(|n| n.checked_mul(state.shape.volume() as u64))
+            .context("site-step counter overflow")?;
+        let evaluated_bytes = state
             .evaluated_bytes
             .checked_add(bytes)
             .context("byte counter overflow")?;
-        state.block_updates = state
-            .block_updates
-            .checked_add(blocks)
-            .context("block-update counter overflow")?;
+        let site_steps = state
+            .site_steps
+            .checked_add(steps)
+            .context("site-step counter overflow")?;
+        state.evaluated_bytes = evaluated_bytes;
+        state.site_steps = site_steps;
         Ok(())
     }
 
     fn losses(
         engine: &mut Engine,
-        worlds: &[Vec<f32>],
+        worlds: &[Vec<u64>],
         bytes: &[u8],
         boundary: &Boundary,
     ) -> Result<Vec<f64>> {
@@ -557,7 +555,7 @@ mod runtime {
 
     fn full_source(
         engine: &mut Engine,
-        worlds: &[Vec<f32>],
+        worlds: &[Vec<u64>],
         bytes: &[u8],
         window: usize,
         boundary: &Boundary,
@@ -650,28 +648,6 @@ mod runtime {
         Ok(())
     }
 
-    fn neighbor(
-        site: usize,
-        axis: usize,
-        forward: bool,
-        shape: &Shape,
-        strides: &[usize],
-    ) -> usize {
-        let stride = strides[axis];
-        let coordinate = site / stride % shape.dims[axis];
-        if forward {
-            if coordinate + 1 == shape.dims[axis] {
-                site - (shape.dims[axis] - 1) * stride
-            } else {
-                site + stride
-            }
-        } else if coordinate == 0 {
-            site + (shape.dims[axis] - 1) * stride
-        } else {
-            site - stride
-        }
-    }
-
     fn births(state: &mut Snapshot) -> Result<()> {
         ensure!(
             state
@@ -708,7 +684,6 @@ mod runtime {
             weights[start..end].fill(2 * count - start - end + 1);
             start = end;
         }
-        let strides = state.shape.strides();
         let mut children = Vec::with_capacity(count);
         for index in 0..count {
             let id = next * count as u64 + index as u64;
@@ -733,8 +708,8 @@ mod runtime {
                 let mut destination = rng.gen_range(0..world.len());
                 for _ in 0..length {
                     world[destination] = parent.state[source];
-                    source = neighbor(source, axis, true, &state.shape, &strides);
-                    destination = neighbor(destination, axis, true, &state.shape, &strides);
+                    source = state.shape.neighbor(source, axis, true);
+                    destination = state.shape.neighbor(destination, axis, true);
                 }
                 state.copied_sites = state
                     .copied_sites
@@ -743,27 +718,11 @@ mod runtime {
             }
             let mut site = rng.gen_range(0..world.len());
             for _ in 0..state.args.mutation_sites {
-                world[site] = if rng.gen_bool(0.25) {
-                    // Finite jumps allow departures from a local soft configuration.
-                    rng.gen::<f32>()
-                } else {
-                    let value = world[site]
-                        + rng.gen_range(-state.args.mutation_step..=state.args.mutation_step);
-                    // Reflect rather than accumulate mass at the physical boundary.
-                    if value < 0.0 {
-                        -value
-                    } else if value > 1.0 {
-                        2.0 - value
-                    } else {
-                        value
-                    }
-                };
-                site = neighbor(
+                world[site] ^= 1u64 << rng.gen_range(0..state.shape.channel_count());
+                site = state.shape.neighbor(
                     site,
                     rng.gen_range(0..state.shape.dims.len()),
                     rng.gen_bool(0.5),
-                    &state.shape,
-                    &strides,
                 );
             }
             state.mutation_dose = state
@@ -788,17 +747,20 @@ mod runtime {
         let mut ranked: Vec<_> = state.population.iter().map(|p| p.train_bpb).collect();
         ranked.sort_by(f64::total_cmp);
         let mut variance = 0.0;
+        let moving_channels = (state.shape.channel_count() - 1) as f64;
         for site in 0..state.shape.volume() {
             let mean = state
                 .population
                 .iter()
-                .map(|p| p.state[site] as f64)
+                .map(|p| (p.state[site] >> 1).count_ones() as f64 / moving_channels)
                 .sum::<f64>()
                 / state.population.len() as f64;
             variance += state
                 .population
                 .iter()
-                .map(|p| (p.state[site] as f64 - mean).powi(2))
+                .map(|p| {
+                    ((p.state[site] >> 1).count_ones() as f64 / moving_channels - mean).powi(2)
+                })
                 .sum::<f64>()
                 / state.population.len() as f64;
         }
@@ -811,11 +773,11 @@ mod runtime {
             "train_cursor": state.train_cursor, "best_bpb": state.best.bpb,
             "best_generation": state.best.generation, "best_selection_source": state.best.selection_source,
             "best_scored_bytes": state.best.scored_bytes, "evaluated_bytes": state.evaluated_bytes,
-            "block_updates": state.block_updates, "mutation_dose": state.mutation_dose,
+            "site_steps": state.site_steps, "mutation_dose": state.mutation_dose,
             "copied_sites": state.copied_sites, "mean_site_variance": variance / state.shape.volume() as f64,
             "elapsed_seconds": state.elapsed_seconds, "round_seconds": round_seconds,
             "execution_mode": mode, "parent_selection": "tie_averaged_linear_rank_plus_0.05_uniform",
-            "mutation_policy": "local_walk_0.25_uniform_reset_0.75_reflected_step_plus_spatial_copy",
+            "mutation_policy": "local_walk_uniform_channel_toggle_plus_spatial_copy",
             "scoring": "raw_bytes_msb_first_fresh_window_lives", "held_out_learning_claim": false})
     }
 
@@ -833,7 +795,7 @@ mod runtime {
         args.train = train_identity.path.clone();
         args.development = development.as_ref().map(|(s, _)| s.path.clone());
         let shape = Shape::uniform(args.dimensions, args.side)?;
-        let boundary = Boundary::for_shape(&shape, args.phases_per_bit);
+        let boundary = Boundary::for_shape(&shape, args.steps_per_bit);
         let mut engine = Engine::new(&shape)?;
         let population: Vec<_> = (0..args.population)
             .map(|index| {
@@ -841,7 +803,7 @@ mod runtime {
                 Individual {
                     id: index as u64,
                     parent: None,
-                    state: (0..shape.volume()).map(|_| rng.gen::<f32>()).collect(),
+                    state: sample_state(&shape, &mut rng),
                     train_bpb: 0.0,
                     trials: 0,
                     scored_bytes: 0,
@@ -881,7 +843,7 @@ mod runtime {
             population,
             best,
             evaluated_bytes: 0,
-            block_updates: 0,
+            site_steps: 0,
             mutation_dose: 0,
             copied_sites: 0,
             elapsed_seconds: 0.0,

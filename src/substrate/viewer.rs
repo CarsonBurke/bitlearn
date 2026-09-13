@@ -15,11 +15,11 @@ const MAX_JS_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// Export a validated trace without replacing an existing file.
 ///
-/// Values are physical site states in [0, 1]. Optional differences are signed,
-/// trace-provided (paired - original) differences in [-1, 1], not a second simulation.
+/// Values and optional paired_values are exact particle occupancy words.
+/// Differences are derived from observables, never by subtracting word masks.
 pub fn write_html(path: &Path, trace: &Value) -> Result<()> {
     ensure!(
-        trace["schema"].as_u64() == Some(1),
+        trace["schema"].as_u64() == Some(3),
         "unsupported substrate trace schema"
     );
     ensure!(
@@ -29,6 +29,10 @@ pub fn write_html(path: &Path, trace: &Value) -> Result<()> {
     let shape: Shape =
         serde_json::from_value(trace["shape"].clone()).context("invalid substrate trace shape")?;
     shape.validate()?;
+    ensure!(
+        shape.volume() as u64 <= MAX_JS_INTEGER,
+        "shape volume exceeds exact browser integer range"
+    );
     let boundary: Boundary = serde_json::from_value(trace["boundary"].clone())
         .context("invalid substrate trace boundary")?;
     boundary.validate(&shape)?;
@@ -40,29 +44,23 @@ pub fn write_html(path: &Path, trace: &Value) -> Result<()> {
         .as_array()
         .context("trace frames must be an array")?;
     ensure!(!frames.is_empty(), "trace must contain at least one frame");
-    let mut previous_phase = 0;
+    let mut previous_step = 0;
     for (index, frame) in frames.iter().enumerate() {
-        let phase = frame["phase"]
+        let step = frame["step"]
             .as_u64()
-            .with_context(|| format!("frame {index}: invalid phase"))?;
+            .with_context(|| format!("frame {index}: invalid step"))?;
         ensure!(
-            phase <= MAX_JS_INTEGER,
-            "frame {index}: phase exceeds exact browser integer range"
+            step <= MAX_JS_INTEGER,
+            "frame {index}: step exceeds exact browser integer range"
         );
         ensure!(
-            phase >= previous_phase,
-            "frame {index}: phases must not decrease"
+            step >= previous_step,
+            "frame {index}: steps must not decrease"
         );
-        previous_phase = phase;
-        validate_samples(frame.get("values"), shape.volume(), 0.0, "values", index)?;
-        if frame.get("difference").is_some() {
-            validate_samples(
-                frame.get("difference"),
-                shape.volume(),
-                -1.0,
-                "difference",
-                index,
-            )?;
+        previous_step = step;
+        validate_samples(frame.get("values"), &shape, "values", index)?;
+        if frame.get("paired_values").is_some() {
+            validate_samples(frame.get("paired_values"), &shape, "paired_values", index)?;
         }
     }
 
@@ -97,23 +95,23 @@ pub fn write_html(path: &Path, trace: &Value) -> Result<()> {
 
 fn validate_samples(
     samples: Option<&Value>,
-    volume: usize,
-    lower: f64,
+    shape: &Shape,
     name: &str,
     frame: usize,
 ) -> Result<()> {
     let samples = samples
         .and_then(Value::as_array)
         .with_context(|| format!("frame {frame}: {name} must be an array"))?;
+    let volume = shape.volume();
     ensure!(
         samples.len() == volume,
         "frame {frame}: {name} length {} does not match shape volume {volume}",
         samples.len()
     );
     for (site, value) in samples.iter().enumerate() {
-        match value.as_f64() {
-            Some(value) if value.is_finite() && (lower..=1.0).contains(&value) => {}
-            _ => bail!("frame {frame}: {name}[{site}] must be finite and in [{lower}, 1]"),
+        match value.as_u64() {
+            Some(mask) if mask & !shape.valid_mask() == 0 => {}
+            _ => bail!("frame {frame}: {name}[{site}] must be an integer occupancy mask using only this shape's channels"),
         }
     }
     Ok(())
