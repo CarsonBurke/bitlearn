@@ -4,3 +4,5 @@ best_genome.json
 /runs/
 __pycache__/
 *.pyc
+/worktrees/
+/experiments/substrate_3d_calibration.bin
