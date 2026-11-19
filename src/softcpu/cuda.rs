@@ -77,6 +77,14 @@ impl Engine {
             layout.regs <= 32 && layout.ram <= 128 && layout.prog <= 256,
             "layout exceeds kernel local bounds (regs<=32, ram<=128, prog<=256)"
         );
+        ensure!(
+            layout.lanes == 1
+                && !layout.dynamic_steps
+                && !layout.dynamic_emit
+                && layout.study_steps == 0
+                && layout.energy_cost == 0.0,
+            "CUDA kernel currently supports scalar fixed-step layouts only (lanes=1, no dynamic_steps/dynamic_emit/study_steps/energy_cost)"
+        );
         let runtime = RUNTIME
             .as_ref()
             .map_err(|e| anyhow::anyhow!("{e}"))?

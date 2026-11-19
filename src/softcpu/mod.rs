@@ -876,7 +876,7 @@ fn segment_losses_trials_hard_fast(
 #[inline(always)]
 fn read_buf_bit(buf: &[u8], total_bits: usize, inv_total_bits: f32, addr: f32) -> f32 {
     if total_bits == 0 {
-        return 0.0;
+        return 0.5;
     }
     let ac = if addr.is_finite() { addr.clamp(-1.0e7, 1.0e7) } else { 0.0 };
     let idx = if total_bits.is_power_of_two() {
@@ -1062,7 +1062,11 @@ fn simd_microstep<const W: usize>(
             }
         } else {
             for k in 0..W {
-                regs[dst][k] = value[k].clamp(-CLAMP, CLAMP);
+                regs[dst][k] = if value[k].is_finite() {
+                    value[k].clamp(-CLAMP, CLAMP)
+                } else {
+                    0.0
+                };
             }
         }
     }
@@ -1322,27 +1326,29 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
                 &opp_buf
             }
         };
-        let b_bits = buf.len() * 8;
-        let inv_b_bits = if b_bits > 0 { 1.0 / b_bits as f32 } else { 0.0 };
-        regs[REG_IN] = [0.0; W];
-        regs[REG_ERR] = [0.0; W];
-        regs[REG_ONE] = [1.0; W];
-        for _ in 0..layout.study_steps {
-            if let Some((k, addr)) = simd_microstep::<W>(
-                &prog,
-                &mut regs,
-                &mut ram,
-                inv_ram,
-                buf,
-                b_bits,
-                inv_b_bits,
-                &mut pc,
-            ) {
-                if dynamic_emit {
-                    emit_width = k;
-                    emit_addr = addr;
+        if !matches!(mode, PrefixMode::Neutral) {
+            let b_bits = buf.len() * 8;
+            let inv_b_bits = if b_bits > 0 { 1.0 / b_bits as f32 } else { 0.0 };
+            regs[REG_IN] = [0.0; W];
+            regs[REG_ERR] = [0.0; W];
+            regs[REG_ONE] = [1.0; W];
+            for _ in 0..layout.study_steps {
+                if let Some((k, addr)) = simd_microstep::<W>(
+                    &prog,
+                    &mut regs,
+                    &mut ram,
+                    inv_ram,
+                    buf,
+                    b_bits,
+                    inv_b_bits,
+                    &mut pc,
+                ) {
+                    if dynamic_emit {
+                        emit_width = k;
+                        emit_addr = addr;
+                    }
+                    break;
                 }
-                break;
             }
         }
         buf

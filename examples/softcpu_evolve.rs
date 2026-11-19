@@ -256,30 +256,35 @@ fn format_program(g: &bitlearn::softcpu::Genome) -> String {
             .map(|(i, _)| i)
             .unwrap_or(0)
     };
+    let regs = g.init_regs.len();
     let rn = |r: usize| -> String {
         match r {
             0 => "IN".to_string(),
             1 => "PRED".to_string(),
             2 => "ERR".to_string(),
             3 => "ONE".to_string(),
+            n if n >= regs => "SINK".to_string(),
             n => format!("R{n}"),
         }
     };
     let mut out = format!(
         "```\nlen={} regs={} ram={}\n",
         g.prog.len(),
-        g.init_regs.len(),
+        regs,
         g.init_ram.len()
     );
     for (i, ins) in g.prog.iter().enumerate() {
         let op = OPS.get(argmax(&ins.op)).copied().unwrap_or("?");
         out.push_str(&format!(
-            "{i:2}: {op:<8} dst={:<4} a={:<4} b={:<4} imm={:+.2} mix={:+.2}\n",
+            "{i:2}: {op:<8} dst={:<4} a={:<4} b={:<4} imm={:+.2} mix={:+.2} jmp=({:+.2},{:+.2},{:+.2})\n",
             rn(argmax(&ins.dst)),
             rn(argmax(&ins.a)),
             rn(argmax(&ins.b)),
             ins.imm,
             ins.imm_mix,
+            ins.jump_bias,
+            ins.jump_coef,
+            ins.jump_offset,
         ));
     }
     out.push_str("```");

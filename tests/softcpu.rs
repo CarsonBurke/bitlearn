@@ -733,7 +733,7 @@ fn study_buffer_and_dynamic_yield_acquire_without_online_err() {
     let neu = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Neutral) / 32.0;
     let opp = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Opposite) / 32.0;
     assert!(
-        inf < 2.0 && opp > 15.0 && (neu - 8.0).abs() > 1.0,
+        inf < 2.0 && (neu - 8.0).abs() < 1e-3 && opp > 15.0,
         "study buffer learner failed: inf={inf:.4} neu={neu:.4} opp={opp:.4}"
     );
 }
