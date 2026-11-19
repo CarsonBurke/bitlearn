@@ -18,7 +18,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 pub const D: usize = 8;
-pub const CLAMP: f32 = 1.0e3;
+pub const CLAMP: f32 = 16.0;
 
 // Boundary port channels on cell 0 (pointers live in channels 0..2).
 pub const CH_ADDR_A: usize = 0;
@@ -62,10 +62,17 @@ pub struct FieldGenome {
 impl FieldGenome {
     /// Neutral conservation-of-state genome: `s'_i = s_i`, `deposit = 0`.
     pub fn identity() -> Self {
+        Self::scaled_identity(1.0)
+    }
+
+    /// Scaled identity genome: `s'_i = diag * s_i`, `deposit = 0`.
+    /// Starting with `diag < 1.0` (e.g. `0.85`) places initial perturbations
+    /// strictly inside the stable spectral disk while leaving evolution free
+    /// to move any eigenvalue to `>= 1.0`.
+    pub fn scaled_identity(diag: f32) -> Self {
         let mut params = vec![0.0f32; N_PARAMS];
         for o in 0..D {
-            // s'_i[o] = 1.0 * s_i[o]
-            params[o * (1 + N_INPUTS) + 1 + o] = 1.0;
+            params[o * (1 + N_INPUTS) + 1 + o] = diag;
         }
         Self { params }
     }
@@ -352,7 +359,7 @@ pub fn evolve_es(
     let window_bytes = life_bytes * n_trials;
     assert!(data.len() >= window_bytes);
 
-    let mut center = FieldGenome::identity();
+    let mut center = FieldGenome::scaled_identity(0.85);
     let mut history = Vec::with_capacity(cfg.generations);
     let mut cursor = 0usize;
 
@@ -479,8 +486,25 @@ pub fn evolve_es(
             }
         }
         let step_scale = cfg.lr / (cfg.pairs as f32);
-        for (w, g_i) in center.params.iter_mut().zip(grad.iter()) {
-            *w = (*w + step_scale * *g_i).clamp(-20.0, 20.0);
+        // Backtracking stability guard: if a step crosses a spectral-radius cliff
+        // (exploding > +0.5 bpb on the current window), halve the step rather
+        // than jumping into 79-bpb saturation.
+        let mut mult = 1.0f32;
+        for _ in 0..4 {
+            let mut cand = center.clone();
+            for (w, g_i) in cand.params.iter_mut().zip(grad.iter()) {
+                *w = (*w + mult * step_scale * *g_i).clamp(-20.0, 20.0);
+            }
+            let cand_bpb =
+                segment_losses_trials(layout, &cand, window, cfg.segment_bytes, life_bytes)
+                    .iter()
+                    .sum::<f64>()
+                    / total_bytes;
+            if cand_bpb <= center_bpb + 0.5 {
+                center = cand;
+                break;
+            }
+            mult *= 0.25;
         }
 
         let st = EsStats {
