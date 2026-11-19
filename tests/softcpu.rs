@@ -946,3 +946,42 @@ fn vector_vload_vaccum_and_dot_enable_compact_online_learner() {
     let dot_loss = segment_losses(&dot_layout, &g_dot, &[0xFFu8; 8], 8)[0] / 8.0;
     assert!(dot_loss < 0.2, "expected Op::Dot to produce large positive logit, got {dot_loss:.4}");
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn jit8_matches_interpreter_on_random_programs() {
+    if !bitlearn::softcpu::jit::avx2_jit_available() {
+        return;
+    }
+    let data: Vec<u8> = (0..512).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+    for &dynamic_emit in &[false, true] {
+        let layout = Layout {
+            regs: 12,
+            ram: 64,
+            prog: 24,
+            microsteps: 8,
+            hard_pc: true,
+            fetch_restart: false,
+            soft_ops: false,
+            no_accum: false,
+            lanes: 8,
+            dynamic_steps: true,
+            study_steps: 128,
+            dynamic_emit,
+            energy_cost: 0.001,
+        };
+        for seed in 0..50u64 {
+            let mut rng = bitlearn::rng::stream_rng(777, seed + if dynamic_emit { 1000 } else { 0 });
+            let g = bitlearn::softcpu::sample_genome(&layout, &mut rng);
+            let ref_l = bitlearn::softcpu::segment_losses_trials_interp8(&layout, &g, &data, 64, 256);
+            let jit_l = bitlearn::softcpu::segment_losses_trials_jit8(&layout, &g, &data, 64, 256);
+            assert_eq!(ref_l.len(), jit_l.len());
+            for (i, (&r, &j)) in ref_l.iter().zip(jit_l.iter()).enumerate() {
+                assert!(
+                    (r - j).abs() < 1e-2,
+                    "JIT parity mismatch (dynamic_emit={dynamic_emit} seed={seed} seg={i}): ref={r:.6} jit={j:.6}"
+                );
+            }
+        }
+    }
+}

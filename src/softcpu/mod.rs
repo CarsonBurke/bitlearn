@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod jit;
 
 pub const REG_IN: usize = 0;
 pub const REG_PRED: usize = 1;
@@ -713,7 +714,7 @@ pub fn segment_losses(
 /// Compact, L1-resident decoded instruction for the discrete `hard_pc && !soft_ops`
 /// fast path: zero inner heap allocations and O(1) next-PC evaluation.
 #[derive(Clone, Copy)]
-struct HardInstr {
+pub(crate) struct HardInstr {
     op: u8,
     a: u8,
     b: u8,
@@ -1588,8 +1589,220 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
     loss
 }
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub fn segment_losses_trials_jit8(
+    layout: &Layout,
+    genome: &Genome,
+    bytes: &[u8],
+    segment_bytes: usize,
+    life_bytes: usize,
+) -> Vec<f64> {
+    if !jit::avx2_jit_available() || layout.lanes != 8 || !layout.hard_pc || layout.soft_ops {
+        return segment_losses_trials_simd::<8>(layout, genome, bytes, segment_bytes, life_bytes);
+    }
+    let prog = decode_hard(layout, genome);
+    let init_regs: Vec<[f32; 8]> = genome.init_regs.iter().map(|&v| [v; 8]).collect();
+    let mut regs = init_regs.clone();
+    let mut ram = genome.init_ram.clone();
+    let inv_ram = 1.0 / ram.len() as f32;
+    let microsteps = layout.microsteps;
+    let fetch_restart = layout.fetch_restart;
+    let dynamic_steps = layout.dynamic_steps;
+    let dynamic_emit = layout.dynamic_emit;
+    let study_steps = layout.study_steps;
+    let energy_cost = layout.energy_cost;
+    let chunk_splits_life = life_bytes > 0 && life_bytes % segment_bytes != 0;
+    let jit_query = jit::JitProg::compile(&prog, regs.len(), ram.len(), dynamic_steps);
+    let jit_study = if study_steps > 0 && !dynamic_steps {
+        Some(jit::JitProg::compile(&prog, regs.len(), ram.len(), true))
+    } else {
+        None
+    };
+
+    let mut ctx = jit::JitCtx {
+        regs: regs.as_mut_ptr(),
+        ram: ram.as_mut_ptr(),
+        ram_len: ram.len(),
+        inv_ram,
+        _pad0: 0,
+        buf: std::ptr::null(),
+        buf_bits: 0,
+        inv_buf_bits: 0.0,
+        _pad1: 0,
+        pc: 0,
+        ops_done: 0,
+        yield_k: 1,
+        yield_addr: 0,
+        yielded: 0,
+        prog: prog.as_ptr(),
+        n_regs: regs.len(),
+    };
+
+    let mut losses = Vec::with_capacity(bytes.len().div_ceil(segment_bytes));
+    let mut byte_pos = 0usize;
+    let mut emit_width = 1usize;
+    let mut emit_addr = 0usize;
+    let mut pending_study_ops = 0usize;
+    let mut last_pred = f32::NAN;
+    let mut last_p = 0.5f64;
+    let mut last_log2_p = -1.0f64;
+    let mut last_log2_1mp = -1.0f64;
+
+    for chunk in bytes.chunks(segment_bytes) {
+        let is_life_start = byte_pos == 0 || (life_bytes > 0 && byte_pos % life_bytes == 0);
+        if is_life_start {
+            regs.copy_from_slice(&init_regs);
+            ram.copy_from_slice(&genome.init_ram);
+            ctx.pc = 0;
+            emit_width = 1;
+            emit_addr = 0;
+            pending_study_ops = 0;
+            if study_steps > 0 {
+                let js = jit_study.as_ref().unwrap_or(&jit_query);
+                let buf_bits = chunk.len() * 8;
+                ctx.buf = chunk.as_ptr();
+                ctx.buf_bits = buf_bits;
+                ctx.inv_buf_bits = if buf_bits > 0 { 1.0 / buf_bits as f32 } else { 0.0 };
+                regs[REG_IN] = [0.0; 8];
+                regs[REG_ERR] = [0.0; 8];
+                regs[REG_ONE] = [1.0; 8];
+                js.run(&mut ctx, study_steps);
+                pending_study_ops = ctx.ops_done;
+                if ctx.yielded != 0 && dynamic_emit {
+                    emit_width = ctx.yield_k;
+                    emit_addr = ctx.yield_addr;
+                }
+                byte_pos += chunk.len();
+                losses.push(0.0);
+                continue;
+            } else {
+                ctx.buf = std::ptr::null();
+                ctx.buf_bits = 0;
+                ctx.inv_buf_bits = 0.0;
+            }
+        }
+        let mut loss = 0.0f64;
+        let mut seg_ops = pending_study_ops;
+        pending_study_ops = 0;
+        if dynamic_emit && !chunk_splits_life {
+            let chunk_bits = chunk.len() * 8;
+            let n_ram = ram.len();
+            let ram_pow2 = n_ram.is_power_of_two();
+            let ram_mask = n_ram.wrapping_sub(1);
+            let mut bit_idx = 0usize;
+            while bit_idx < chunk_bits {
+                let k = emit_width.min(chunk_bits - bit_idx);
+                if k == 1 {
+                    let bit = ((chunk[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1) as f32;
+                    let pred = regs[REG_PRED][0];
+                    if pred != last_pred {
+                        last_pred = pred;
+                        last_p = (sigmoid(pred) as f64).clamp(1e-6, 1.0 - 1e-6);
+                        last_log2_p = last_p.log2();
+                        last_log2_1mp = (1.0 - last_p).log2();
+                    }
+                    loss -= if bit == 1.0 { last_log2_p } else { last_log2_1mp };
+                    push_in_bit(&mut regs[REG_IN], bit);
+                    regs[REG_ERR] = [bit - last_p as f32; 8];
+                } else if k <= 8 {
+                    let mut err_vec = [0.0f32; 8];
+                    for m in 0..k {
+                        let bi = bit_idx + m;
+                        let bit = ((chunk[bi >> 3] >> (7 - (bi & 7))) & 1) as f32;
+                        let p = (sigmoid(regs[REG_PRED][m]) as f64).clamp(1e-6, 1.0 - 1e-6);
+                        loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
+                        push_in_bit(&mut regs[REG_IN], bit);
+                        err_vec[m] = bit - p as f32;
+                    }
+                    regs[REG_ERR] = err_vec;
+                } else {
+                    let mut in_vec = [0.0f32; 8];
+                    let mut err_vec = [0.0f32; 8];
+                    let tail_start = k - 8;
+                    for m in 0..k {
+                        let bi = bit_idx + m;
+                        let bit = ((chunk[bi >> 3] >> (7 - (bi & 7))) & 1) as f32;
+                        let r_idx = if ram_pow2 {
+                            (emit_addr + m) & ram_mask
+                        } else {
+                            (emit_addr + m) % n_ram
+                        };
+                        let p = (sigmoid(ram[r_idx]) as f64).clamp(1e-6, 1.0 - 1e-6);
+                        loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
+                        if m >= tail_start {
+                            in_vec[m - tail_start] = bit;
+                            err_vec[m - tail_start] = bit - p as f32;
+                        }
+                    }
+                    regs[REG_IN] = in_vec;
+                    regs[REG_ERR] = err_vec;
+                }
+                regs[REG_ONE] = [1.0; 8];
+                bit_idx += k;
+                if fetch_restart {
+                    ctx.pc = 0;
+                }
+                jit_query.run(&mut ctx, microsteps);
+                seg_ops += ctx.ops_done;
+                if ctx.yielded != 0 {
+                    emit_width = ctx.yield_k;
+                    emit_addr = ctx.yield_addr;
+                }
+            }
+            byte_pos += chunk.len();
+        } else {
+            for &byte in chunk {
+                if chunk_splits_life && byte_pos > 0 && byte_pos % life_bytes == 0 {
+                    regs.copy_from_slice(&init_regs);
+                    ram.copy_from_slice(&genome.init_ram);
+                    ctx.pc = 0;
+                    emit_width = 1;
+                    ctx.buf = std::ptr::null();
+                    ctx.buf_bits = 0;
+                    ctx.inv_buf_bits = 0.0;
+                }
+                byte_pos += 1;
+                for j in 0..8 {
+                    let bit = ((byte >> (7 - j)) & 1) as f32;
+                    let pred = regs[REG_PRED][0];
+                    if pred != last_pred {
+                        last_pred = pred;
+                        last_p = (sigmoid(pred) as f64).clamp(1e-6, 1.0 - 1e-6);
+                        last_log2_p = last_p.log2();
+                        last_log2_1mp = (1.0 - last_p).log2();
+                    }
+                    loss -= if bit == 1.0 { last_log2_p } else { last_log2_1mp };
+                    push_in_bit(&mut regs[REG_IN], bit);
+                    regs[REG_ERR] = [bit - last_p as f32; 8];
+                    regs[REG_ONE] = [1.0; 8];
+                    if fetch_restart {
+                        ctx.pc = 0;
+                    }
+                    jit_query.run(&mut ctx, microsteps);
+                    seg_ops += ctx.ops_done;
+                }
+            }
+        }
+        if energy_cost > 0.0 {
+            loss += energy_cost * seg_ops as f64;
+        }
+        losses.push(loss);
+    }
+    losses
+}
+
 /// Like `segment_losses`, but state resets every `life_bytes` bytes:
 /// each life is an independent trial of the same genome.
+pub fn segment_losses_trials_interp8(
+    layout: &Layout,
+    genome: &Genome,
+    bytes: &[u8],
+    segment_bytes: usize,
+    life_bytes: usize,
+) -> Vec<f64> {
+    segment_losses_trials_simd::<8>(layout, genome, bytes, segment_bytes, life_bytes)
+}
+
 pub fn segment_losses_trials(
     layout: &Layout,
     genome: &Genome,
@@ -1600,6 +1813,9 @@ pub fn segment_losses_trials(
     if layout.hard_pc && !layout.soft_ops && !genome.prog.is_empty() {
         return match layout.lanes {
             4 => segment_losses_trials_simd::<4>(layout, genome, bytes, segment_bytes, life_bytes),
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            8 => segment_losses_trials_jit8(layout, genome, bytes, segment_bytes, life_bytes),
+            #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
             8 => segment_losses_trials_simd::<8>(layout, genome, bytes, segment_bytes, life_bytes),
             _ if layout.dynamic_steps
                 || layout.dynamic_emit
