@@ -38,9 +38,9 @@ fn instr(layout: &Layout, op: Op, a: usize, b: usize, dst: usize) -> Instr {
 }
 
 fn history_learner(layout: &Layout, lr: f32) -> Genome {
-    let mut store = instr(layout, Op::Store, 4, REG_ERR, layout.regs);
-    store.imm = lr;
-    store.imm_mix = HI;
+    let mut store = instr(layout, Op::Accum, 4, REG_ERR, layout.regs);
+    store.imm = 0.0;
+    store.imm_mix = if lr >= 1.0 { LO } else { ((1.0 - lr) / lr).ln() };
     Genome {
         prog: vec![
             store,

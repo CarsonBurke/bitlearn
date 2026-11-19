@@ -239,28 +239,31 @@ fn cuda_matches_cpu_on_online_markov_context_learner() {
 #[test]
 #[ignore = "requires a real CUDA device; run through mlq"]
 fn cuda_matches_cpu_on_hard_pc_soft_ops() {
-    let layout = Layout {
-        regs: 12,
-        ram: 32,
-        prog: 16,
-        microsteps: 4,
-        hard_pc: true,
-        fetch_restart: false,
-        soft_ops: true,
-    };
-    let engine = Engine::new(&layout).unwrap();
-    let genomes: Vec<_> = (0..64)
-        .map(|i| sample_genome(&layout, &mut stream_rng(99, i)))
-        .collect();
-    let bytes: Vec<u8> = (0..512u32).map(|i| (i * 73 + 19) as u8).collect();
-    let gpu = engine.segment_losses(&genomes, &bytes, 128, 256).unwrap();
-    for (gi, g) in genomes.iter().enumerate() {
-        let cpu = segment_losses_trials(&layout, g, &bytes, 128, 256);
-        for (s, (a, b)) in gpu[gi].iter().zip(&cpu).enumerate() {
-            assert!(
-                (a - b).abs() <= 1e-4 * b.max(1.0),
-                "hard_pc+soft_ops genome {gi} segment {s}: GPU {a} vs CPU {b}"
-            );
+    for no_accum in [false, true] {
+        let layout = Layout {
+            regs: 12,
+            ram: 32,
+            prog: 16,
+            microsteps: 4,
+            hard_pc: true,
+            fetch_restart: false,
+            soft_ops: true,
+            no_accum,
+        };
+        let engine = Engine::new(&layout).unwrap();
+        let genomes: Vec<_> = (0..64)
+            .map(|i| sample_genome(&layout, &mut stream_rng(99, i)))
+            .collect();
+        let bytes: Vec<u8> = (0..512u32).map(|i| (i * 73 + 19) as u8).collect();
+        let gpu = engine.segment_losses(&genomes, &bytes, 128, 256).unwrap();
+        for (gi, g) in genomes.iter().enumerate() {
+            let cpu = segment_losses_trials(&layout, g, &bytes, 128, 256);
+            for (s, (a, b)) in gpu[gi].iter().zip(&cpu).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-4 * b.max(1.0),
+                    "hard_pc+soft_ops(no_accum={no_accum}) genome {gi} segment {s}: GPU {a} vs CPU {b}"
+                );
+            }
         }
     }
 }

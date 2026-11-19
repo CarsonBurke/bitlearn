@@ -288,10 +288,19 @@ fn decode(layout: &Layout, genome: &Genome) -> Vec<Decoded> {
         .iter()
         .enumerate()
         .map(|(slot, i)| {
+            assert_eq!(
+                i.op.len(),
+                N_OPS,
+                "genome op length {} != N_OPS ({N_OPS}); legacy 12-op checkpoints are incompatible",
+                i.op.len()
+            );
+            assert_eq!(i.a.len(), layout.regs, "genome a length mismatch");
+            assert_eq!(i.b.len(), layout.regs, "genome b length mismatch");
+            assert_eq!(i.dst.len(), layout.regs + 1, "genome dst length mismatch");
             let mut jump_target = vec![0.0f32; l];
             addr_weights(slot as f32 + i.jump_offset, l, &mut jump_target);
             let mut op_logits = i.op.clone();
-            if layout.no_accum && op_logits.len() > Op::Accum as usize {
+            if layout.no_accum {
                 op_logits[Op::Accum as usize] = f32::NEG_INFINITY;
             }
             let op_idx = argmax_idx(&op_logits);
@@ -638,6 +647,11 @@ pub fn segment_losses_trials(
 /// `rate >= 1.0`.
 pub fn mutated<R: Rng + ?Sized>(parent: &Genome, rng: &mut R, sigma: f32, rate: f32) -> Genome {
     let mut g = parent.clone();
+    // Always keep birth working memory blank so any in-life state must be
+    // computed or accumulated by instructions rather than hardcoded in
+    // init_regs / init_ram (identical across dense and sparse mutation arms).
+    g.init_regs.fill(0.0);
+    g.init_ram.fill(0.0);
     if rate >= 1.0 || g.prog.is_empty() {
         let perturb = |v: &mut Vec<f32>, rng: &mut R| {
             for x in v.iter_mut() {
@@ -663,15 +677,8 @@ pub fn mutated<R: Rng + ?Sized>(parent: &Genome, rng: &mut R, sigma: f32, rate: 
                 }
             }
         }
-        perturb(&mut g.init_regs, rng);
-        perturb(&mut g.init_ram, rng);
         return g;
     }
-
-    // Keep birth working memory blank so any in-life state must be computed
-    // or accumulated by instructions rather than hardcoded in init_ram.
-    g.init_regs.fill(0.0);
-    g.init_ram.fill(0.0);
 
     let len = g.prog.len();
     let n_events = if rng.gen::<f32>() < 0.15 {

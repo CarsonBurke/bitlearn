@@ -24,6 +24,8 @@ fn main() {
     let data = std::fs::read(&args[2]).expect("read data");
     let mut layout = Layout::default();
     layout.hard_pc = args.iter().any(|s| s == "--hard-pc");
+    layout.soft_ops = args.iter().any(|s| s == "--soft-ops");
+    layout.no_accum = args.iter().any(|s| s == "--no-accum");
     layout.fetch_restart = args.iter().any(|s| s == "--fetch-restart");
     if let Some(i) = args.iter().position(|s| s == "--microsteps") {
         layout.microsteps = args[i + 1].parse().expect("microsteps");
@@ -36,8 +38,9 @@ fn main() {
     let total_pc: f32 = trace.pc_mass.iter().sum();
     let total_op: f32 = trace.op_mass.iter().sum();
     let total_rw: f32 = trace.reg_write_mass.iter().sum();
-    const OPS: [&str; 12] = [
+    const OPS: [&str; 13] = [
         "MOV", "ADD", "SUB", "MUL", "DIV", "NEG", "ABS", "MIN", "MAX", "CMP", "LOAD", "STORE",
+        "ACCUM",
     ];
 
     // Prediction behaviour statistics over the traced life.

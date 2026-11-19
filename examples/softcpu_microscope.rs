@@ -10,8 +10,8 @@
 
 use bitlearn::rng::stream_rng;
 use bitlearn::softcpu::{
-    complement_paired_window, evolve, segment_losses_trials, suffix_loss_after_prefix,
-    EvolveConfig, Genome, Layout, PrefixMode,
+    complement_paired_window, describe_program, evolve, relabeled_window, segment_losses_trials,
+    suffix_loss_after_prefix, trace_life, EvolveConfig, Genome, Layout, PrefixMode,
 };
 use bitlearn::tb::TbLogger;
 use rand::Rng;
@@ -85,40 +85,44 @@ fn eval_heldout(layout: &Layout, g: &Genome, raw: &[u8], life_bytes: usize) -> (
     (bpb, inf / n, neu / n, opp / n)
 }
 
-fn print_prog(g: &Genome) {
-    const OPS: [&str; 13] = [
-        "MOV", "ADD", "SUB", "MUL", "DIV", "NEG", "ABS", "MIN", "MAX", "CMP", "LOAD", "STORE",
-        "ACCUM",
-    ];
-    let argmax = |v: &[f32]| {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
-    };
-    let dst_argmax = |v: &[f32]| {
-        v.iter()
-            .enumerate()
-            .filter(|&(idx, _)| idx == 1 || idx >= 4)
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(v.len() - 1)
-    };
-    print!("    prog({}):", g.prog.len());
-    for (i, ins) in g.prog.iter().take(6).enumerate() {
-        let op = OPS[argmax(&ins.op)];
-        let a = argmax(&ins.a);
-        let b = argmax(&ins.b);
-        let d = dst_argmax(&ins.dst);
-        let d_s = if d == ins.dst.len() - 1 {
-            "sink".to_string()
-        } else {
-            format!("R{d}")
-        };
-        print!(" [{i}:{op} {d_s}<-R{a},R{b} imm={:+.2} mix={:+.1}]", ins.imm, ins.imm_mix);
+fn print_prog(layout: &Layout, g: &Genome) {
+    let lines = describe_program(layout, g);
+    println!("    prog({}):", lines.len());
+    for line in lines.iter().take(12) {
+        println!("      {line}");
     }
-    println!();
+    if lines.len() > 12 {
+        println!("      ... ({} more slots)", lines.len() - 12);
+    }
+}
+
+fn eval_falsification(layout: &Layout, g: &Genome, raw: &[u8], life_bytes: usize) {
+    let relabeled = relabeled_window(0xFA15, 0, raw, life_bytes);
+    let rel_bpb = segment_losses_trials(layout, g, &relabeled, life_bytes, life_bytes)
+        .iter()
+        .sum::<f64>()
+        / relabeled.len() as f64;
+    let orig_bpb = segment_losses_trials(layout, g, raw, life_bytes, life_bytes)
+        .iter()
+        .sum::<f64>()
+        / raw.len() as f64;
+    let comp: Vec<u8> = raw.iter().map(|&b| !b).collect();
+    let comp_bpb = segment_losses_trials(layout, g, &comp, life_bytes, life_bytes)
+        .iter()
+        .sum::<f64>()
+        / comp.len() as f64;
+    let trace = trace_life(layout, g, &raw[..life_bytes]);
+    let mut ram_max = vec![0.0f32; layout.ram];
+    for b in &trace.bits {
+        for (m, &v) in ram_max.iter_mut().zip(&b.ram) {
+            *m = m.max(v.abs());
+        }
+    }
+    let ram_active = ram_max.iter().filter(|&&v| v > 1e-2).count();
+    println!(
+        "    falsify: orig {:.3} | comp {:.3} | 256B-relabeled {:.3} | ram_active {}/{}",
+        orig_bpb, comp_bpb, rel_bpb, ram_active, layout.ram
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -184,7 +188,10 @@ fn run_arm(
         opp - inf,
         t0.elapsed().as_secs_f64()
     );
-    print_prog(&last.best_genome);
+    print_prog(&layout, &last.best_genome);
+    if slug.starts_with("l2_") {
+        eval_falsification(&layout, &last.best_genome, val, life_bytes);
+    }
 }
 
 fn main() {

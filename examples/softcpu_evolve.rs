@@ -29,6 +29,7 @@ fn main() {
     let mut layout = Layout::default();
     layout.hard_pc = args.iter().any(|s| s == "--hard-pc");
     layout.soft_ops = args.iter().any(|s| s == "--soft-ops");
+    layout.no_accum = args.iter().any(|s| s == "--no-accum");
     layout.fetch_restart = args.iter().any(|s| s == "--fetch-restart");
     layout.microsteps = flag(&args, "--microsteps", layout.microsteps);
     layout.prog = flag(&args, "--prog-capacity", layout.prog);
@@ -167,27 +168,34 @@ fn main() {
         }
     }
     if let Some(prefix) = &prefix {
-        // Save the final population's best genome on the first life window
-        // plus full history, as run artifacts.
-        let life = cfg.segment_bytes * cfg.segments_per_life;
-        use rayon::prelude::*;
-        let scores: Vec<f64> = pop
-            .par_iter()
-            .map(|g| {
-                bitlearn::softcpu::segment_losses(&layout, g, &data[..life], cfg.segment_bytes)
-                    .iter()
-                    .sum()
-            })
-            .collect();
-        let best = &pop[scores
-            .iter()
-            .enumerate()
-            .min_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0];
+        // Save the final generation's actual environment-selected winner (not
+        // a plain-text rescore that can pick a lucky static predictor under
+        // --life-complement / --life-relabel). Fall back to rescoring only if
+        // history is empty (resume already at target generation).
+        let best = if let Some(last) = history.last() {
+            last.best_genome.clone()
+        } else {
+            let life = cfg.segment_bytes * cfg.segments_per_life;
+            use rayon::prelude::*;
+            let scores: Vec<f64> = pop
+                .par_iter()
+                .map(|g| {
+                    bitlearn::softcpu::segment_losses(&layout, g, &data[..life], cfg.segment_bytes)
+                        .iter()
+                        .sum()
+                })
+                .collect();
+            pop[scores
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0]
+                .clone()
+        };
         std::fs::write(
             format!("{prefix}_best.json"),
-            serde_json::to_string(best).unwrap(),
+            serde_json::to_string(&best).unwrap(),
         )
         .unwrap();
         let hist: Vec<_> = history

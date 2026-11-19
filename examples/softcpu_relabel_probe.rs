@@ -57,10 +57,10 @@ fn main() {
     layout.prog = 256;
 
     // Constructed context learner padded to the 6-step per-bit cycle:
-    // STORE/ shift/ append/ LOAD plus two sink NOPs, blank RAM at birth.
-    let mut s0 = instr(&layout, Op::Store, 4, 2, layout.regs);
-    s0.imm = 0.5;
-    s0.imm_mix = HI;
+    // ACCUM/ shift/ append/ LOAD plus two sink NOPs, blank RAM at birth.
+    let mut s0 = instr(&layout, Op::Accum, 4, 2, layout.regs);
+    s0.imm = 0.0;
+    s0.imm_mix = 0.0; // 1 - sigmoid(0) = 0.5 step size
     let learner = Genome {
         prog: vec![
             s0,

@@ -5,8 +5,8 @@
 // Soft universal computer lives, mirroring src/softcpu/mod.rs:
 // - 2-tap ring addressing on [0, M) and relative program ring [0, L)
 // - under hard_pc: log-odds prediction p = sigm(regs[1]), one-hot decoded
-//   routing, accumulate/EMA Store with post-update readback, symmetric
-//   ring wrap [-M, M) on general registers r >= 4.
+//   routing (or softmax when soft_ops=1), pure Store overwrite + pure Accum
+//   atomic-add with post-update readback, symmetric ring wrap [-M, M) on r >= 4.
 struct SoftConfig {
     uint64_t instr_stride, genome_stride;
     uint64_t total_bytes, segment_bytes;

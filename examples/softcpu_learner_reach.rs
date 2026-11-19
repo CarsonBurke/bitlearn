@@ -48,9 +48,9 @@ fn nop(layout: &Layout) -> Instr {
 
 /// Full 5-bit context learner padded to the 6-microstep per-bit cycle.
 fn learner(layout: &Layout, rate: f32) -> Genome {
-    let mut store = instr(layout, Op::Store, 4, REG_ERR, layout.regs);
-    store.imm = rate;
-    store.imm_mix = HI;
+    let mut store = instr(layout, Op::Accum, 4, REG_ERR, layout.regs);
+    store.imm = 0.0;
+    store.imm_mix = if rate >= 1.0 { LO } else { ((1.0 - rate) / rate).ln() };
     genome(
         layout,
         vec![
@@ -97,9 +97,9 @@ fn main() {
     no_append.prog[2] = nop(&layout);
     let mut no_load = full.clone();
     no_load.prog[3] = nop(&layout);
-    let mut unigram_store = instr(&layout, Op::Store, 4, REG_ERR, REG_PRED);
-    unigram_store.imm = 0.5;
-    unigram_store.imm_mix = HI;
+    let mut unigram_store = instr(&layout, Op::Accum, 4, REG_ERR, REG_PRED);
+    unigram_store.imm = 0.0;
+    unigram_store.imm_mix = 0.0;
     let unigram = genome(
         &layout,
         vec![unigram_store, nop(&layout), nop(&layout), nop(&layout), nop(&layout), nop(&layout)],
@@ -108,14 +108,14 @@ fn main() {
     println!("== partial assemblies (relabeled, life 1024) ==");
     for (name, g) in [
         ("constant", &constant),
-        ("unigram (store->PRED)", &unigram),
-        ("full - store", &no_store),
+        ("unigram (accum->PRED)", &unigram),
+        ("full - accum", &no_store),
         ("full - shift", &no_shift),
         ("full - append", &no_append),
         ("full - load", &no_load),
         ("full learner rate 0.1", &learner(&layout, 0.1)),
+        ("full learner rate 0.25", &learner(&layout, 0.25)),
         ("full learner rate 0.5", &full),
-        ("full learner rate 2.0", &learner(&layout, 2.0)),
     ] {
         println!("{name:26} {:.4}", bpb(&layout, g, &relabeled_1k, 1024));
     }
@@ -248,9 +248,9 @@ fn main() {
     // Under --life-relabel, high-frequency bytes (space, 'e', ...) keep their
     // byte-aligned positions with a fresh 8-bit code per life, so an 8-cell
     // positional EMA needs no shift/append context tree.
-    let mut clock_store = instr(&layout, Op::Store, 4, REG_ERR, layout.regs);
-    clock_store.imm = 0.25;
-    clock_store.imm_mix = HI;
+    let mut clock_store = instr(&layout, Op::Accum, 4, REG_ERR, layout.regs);
+    clock_store.imm = 0.0;
+    clock_store.imm_mix = ((1.0f32 - 0.25) / 0.25).ln();
     let mut clock_step = instr(&layout, Op::Add, 4, REG_ONE, 4);
     clock_step.imm = 4.0;
     clock_step.imm_mix = HI;
