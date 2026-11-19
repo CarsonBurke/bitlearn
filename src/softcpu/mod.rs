@@ -597,6 +597,196 @@ pub fn segment_losses(
     segment_losses_trials(layout, genome, bytes, segment_bytes, bytes.len())
 }
 
+/// Compact, L1-resident decoded instruction for the discrete `hard_pc && !soft_ops`
+/// fast path: zero inner heap allocations and O(1) next-PC evaluation.
+#[derive(Clone, Copy)]
+struct HardInstr {
+    op: u8,
+    a: u8,
+    b: u8,
+    dst: u8,
+    fall: u16,
+    j0: u16,
+    j1: u16,
+    imm: f32,
+    imm_mix: f32,
+    jump_bias: f32,
+    jump_coef: f32,
+    jw0: f32,
+    jw1: f32,
+}
+
+fn decode_hard(layout: &Layout, genome: &Genome) -> Vec<HardInstr> {
+    let l = genome.prog.len();
+    genome
+        .prog
+        .iter()
+        .enumerate()
+        .map(|(slot, i)| {
+            assert_eq!(
+                i.op.len(),
+                N_OPS,
+                "genome op length {} != N_OPS ({N_OPS}); legacy 12-op checkpoints are incompatible",
+                i.op.len()
+            );
+            assert_eq!(i.a.len(), layout.regs, "genome a length mismatch");
+            assert_eq!(i.b.len(), layout.regs, "genome b length mismatch");
+            assert_eq!(i.dst.len(), layout.regs + 1, "genome dst length mismatch");
+            let op = if layout.no_accum {
+                i.op.iter()
+                    .enumerate()
+                    .filter(|&(idx, _)| idx != Op::Accum as usize)
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0)
+            } else {
+                argmax_idx(&i.op)
+            };
+            let (j0, j1, jw0, jw1) = ring_taps(slot as f32 + i.jump_offset, l);
+            HardInstr {
+                op: op as u8,
+                a: argmax_idx(&i.a) as u8,
+                b: argmax_idx(&i.b) as u8,
+                dst: writable_dst_argmax(&i.dst) as u8,
+                fall: ((slot + 1) % l) as u16,
+                j0: j0 as u16,
+                j1: j1 as u16,
+                imm: i.imm,
+                imm_mix: sigmoid(i.imm_mix),
+                jump_bias: i.jump_bias,
+                jump_coef: i.jump_coef,
+                jw0,
+                jw1,
+            }
+        })
+        .collect()
+}
+
+#[inline(always)]
+fn next_pc_hard(ins: &HardInstr, a_val: f32) -> usize {
+    let z = ins.jump_bias + ins.jump_coef * a_val;
+    // Since jw0 + jw1 == 1, whenever g < 0.5 (z < 0), v(fall) >= 1 - g > 0.5 > g >= v(t)
+    // for all t != fall, so fallthrough wins strictly without calling exp().
+    if z < -1e-6 {
+        return ins.fall as usize;
+    }
+    let g = sigmoid(z).clamp(0.0, 1.0);
+    let fall = ins.fall as usize;
+    let j0 = ins.j0 as usize;
+    let j1 = ins.j1 as usize;
+    let mut c0 = fall;
+    let mut c1 = j0;
+    let mut c2 = j1;
+    if c0 > c1 {
+        std::mem::swap(&mut c0, &mut c1);
+    }
+    if c1 > c2 {
+        std::mem::swap(&mut c1, &mut c2);
+    }
+    if c0 > c1 {
+        std::mem::swap(&mut c0, &mut c1);
+    }
+    let mut best = c0;
+    let mut best_v = -1.0f32;
+    for t in [c0, c1, c2] {
+        let jw = (if t == j0 { ins.jw0 } else { 0.0 }) + (if t == j1 { ins.jw1 } else { 0.0 });
+        let v = (if t == fall { 1.0 - g } else { 0.0 }) + g * jw;
+        if v >= best_v {
+            best_v = v;
+            best = t;
+        }
+    }
+    best
+}
+
+fn segment_losses_trials_hard_fast(
+    layout: &Layout,
+    genome: &Genome,
+    bytes: &[u8],
+    segment_bytes: usize,
+    life_bytes: usize,
+) -> Vec<f64> {
+    let prog = decode_hard(layout, genome);
+    let n_regs = layout.regs;
+    let n_ram = layout.ram;
+    let mut regs = genome.init_regs.clone();
+    let mut ram = genome.init_ram.clone();
+    let mut pc = 0usize;
+    let mut losses = Vec::with_capacity(bytes.len().div_ceil(segment_bytes));
+    let mut byte_pos = 0usize;
+    let microsteps = layout.microsteps;
+    let fetch_restart = layout.fetch_restart;
+    for chunk in bytes.chunks(segment_bytes) {
+        let mut loss = 0.0f64;
+        for &byte in chunk {
+            if byte_pos > 0 && life_bytes > 0 && byte_pos % life_bytes == 0 {
+                regs.copy_from_slice(&genome.init_regs);
+                ram.copy_from_slice(&genome.init_ram);
+                pc = 0;
+            }
+            byte_pos += 1;
+            for j in 0..8 {
+                let bit = ((byte >> (7 - j)) & 1) as f32;
+                let p = (sigmoid(regs[REG_PRED]) as f64).clamp(1e-6, 1.0 - 1e-6);
+                loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
+                regs[REG_IN] = bit;
+                regs[REG_ERR] = bit - p as f32;
+                regs[REG_ONE] = 1.0;
+                if fetch_restart {
+                    pc = 0;
+                }
+                for _ in 0..microsteps {
+                    let ins = &prog[pc];
+                    let a_val = regs[ins.a as usize];
+                    let b_reg = regs[ins.b as usize];
+                    let b_val = b_reg * (1.0 - ins.imm_mix) + ins.imm * ins.imm_mix;
+                    let value = match ins.op {
+                        0 => a_val * (1.0 - ins.imm_mix) + b_reg * ins.imm_mix,
+                        1 => a_val + b_val,
+                        2 => a_val - b_val,
+                        3 => a_val * b_val,
+                        4 => a_val / (b_val + if b_val >= 0.0 { 0.1 } else { -0.1 }),
+                        5 => -a_val,
+                        6 => a_val.abs(),
+                        7 => a_val.min(b_val),
+                        8 => a_val.max(b_val),
+                        9 => sigmoid((a_val - b_val) * 4.0),
+                        10 => {
+                            let (i0, i1, w0, w1) = ring_taps(a_val, n_ram);
+                            w0 * ram[i0] + w1 * ram[i1]
+                        }
+                        11 => {
+                            let (i0, i1, w0, w1) = ring_taps(a_val, n_ram);
+                            ram[i0] = (ram[i0] + w0 * (b_val - ram[i0])).clamp(-CLAMP, CLAMP);
+                            ram[i1] = (ram[i1] + w1 * (b_val - ram[i1])).clamp(-CLAMP, CLAMP);
+                            w0 * ram[i0] + w1 * ram[i1]
+                        }
+                        12 => {
+                            let (i0, i1, w0, w1) = ring_taps(a_val, n_ram);
+                            ram[i0] = (ram[i0] + w0 * b_val).clamp(-CLAMP, CLAMP);
+                            ram[i1] = (ram[i1] + w1 * b_val).clamp(-CLAMP, CLAMP);
+                            w0 * ram[i0] + w1 * ram[i1]
+                        }
+                        _ => 0.0,
+                    }
+                    .clamp(-CLAMP, CLAMP);
+                    let dst = ins.dst as usize;
+                    if dst < n_regs {
+                        regs[dst] = if dst >= 4 {
+                            wrap_reg(value, n_ram)
+                        } else {
+                            value
+                        };
+                    }
+                    pc = next_pc_hard(ins, a_val);
+                }
+            }
+        }
+        losses.push(loss);
+    }
+    losses
+}
+
 /// Like `segment_losses`, but state resets every `life_bytes` bytes:
 /// each life is an independent trial of the same genome.
 pub fn segment_losses_trials(
@@ -606,6 +796,9 @@ pub fn segment_losses_trials(
     segment_bytes: usize,
     life_bytes: usize,
 ) -> Vec<f64> {
+    if layout.hard_pc && !layout.soft_ops && !genome.prog.is_empty() {
+        return segment_losses_trials_hard_fast(layout, genome, bytes, segment_bytes, life_bytes);
+    }
     let prog = decode(layout, genome);
     let mut st = genome.initial();
     let mut addr_buf = vec![0.0f32; layout.ram];
