@@ -47,7 +47,12 @@ fn main() {
         raw
     };
     let bpb = |bytes: &[u8]| {
-        segment_losses(&layout, &genome, bytes, 4096).iter().sum::<f64>() / bytes.len() as f64
+        let scored = if layout.study_steps > 0 && bytes.len() > 4096 {
+            bytes.len() - 4096
+        } else {
+            bytes.len()
+        };
+        segment_losses(&layout, &genome, bytes, 4096).iter().sum::<f64>() / scored as f64
     };
     let real = bpb(window);
     let mut shuffled = window.to_vec();

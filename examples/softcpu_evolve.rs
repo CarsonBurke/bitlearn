@@ -109,6 +109,11 @@ fn main() {
             for (i, b) in h.best_segment_bpbs.iter().enumerate() {
                 let _ = tb.add_scalar(&format!("train/best_segment{i}_bpb"), *b, step);
             }
+            if (checkpoint_every > 0 && h.generation % checkpoint_every == 0)
+                || (checkpoint_every == 0 && h.generation % 50 == 0)
+            {
+                let _ = tb.add_text("program/best", &format_program(&h.best_genome), step);
+            }
             let _ = tb.flush();
         }
         if h.generation % 20 == 0 {
@@ -231,4 +236,46 @@ fn main() {
         t0.elapsed().as_secs_f64(),
         t0.elapsed().as_secs_f64() / history.len().max(1) as f64
     );
+}
+
+fn format_program(g: &bitlearn::softcpu::Genome) -> String {
+    const OPS: [&str; 18] = [
+        "MIX", "ADD", "SUB", "MUL", "DIV", "NEG", "ABS", "MIN", "MAX", "GT",
+        "LOAD", "STORE", "ACCUM", "SUM", "PERM", "LANE", "YIELD", "READ_BUF",
+    ];
+    let argmax = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+    let rn = |r: usize| -> String {
+        match r {
+            0 => "PRED".to_string(),
+            1 => "IN".to_string(),
+            2 => "ERR".to_string(),
+            3 => "ONE".to_string(),
+            n => format!("R{n}"),
+        }
+    };
+    let mut out = format!(
+        "```\nlen={} regs={} ram={}\n",
+        g.prog.len(),
+        g.init_regs.len(),
+        g.init_ram.len()
+    );
+    for (i, ins) in g.prog.iter().enumerate() {
+        let op = OPS.get(argmax(&ins.op)).copied().unwrap_or("?");
+        out.push_str(&format!(
+            "{i:2}: {op:<8} dst={:<4} a={:<4} b={:<4} imm={:+.2} mix={:+.2}\n",
+            rn(argmax(&ins.dst)),
+            rn(argmax(&ins.a)),
+            rn(argmax(&ins.b)),
+            ins.imm,
+            ins.imm_mix,
+        ));
+    }
+    out.push_str("```");
+    out
 }

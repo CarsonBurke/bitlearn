@@ -255,19 +255,33 @@ fn addr_weights(a: f32, ram_len: usize, out: &mut [f32]) {
 
 /// The two ring cells (and weights) an address touches; bit-identical to
 /// the kernel's `ring_lerp`.
-#[inline]
-fn ring_taps(a: f32, len: usize) -> (usize, usize, f32, f32) {
+#[inline(always)]
+fn ring_taps_fast(a: f32, len: usize, inv_len: f32) -> (usize, usize, f32, f32) {
     let m = len as f32;
     let ac = if a.is_finite() { a.clamp(-1.0e6, 1.0e6) } else { 0.0 };
-    let mut wrapped = ac - m * (ac / m).floor();
+    let mut wrapped = ac - m * (ac * inv_len).floor();
     if wrapped >= m || wrapped < 0.0 {
         wrapped = 0.0;
     }
     let base = wrapped.floor();
-    let i0 = (base as usize) % len;
-    let i1 = (i0 + 1) % len;
+    let i0 = (base as usize).min(len - 1);
+    let i1 = if i0 + 1 < len { i0 + 1 } else { 0 };
     let frac = wrapped - base;
     (i0, i1, 1.0 - frac, frac)
+}
+
+#[inline]
+fn ring_taps(a: f32, len: usize) -> (usize, usize, f32, f32) {
+    ring_taps_fast(a, len, 1.0 / len as f32)
+}
+
+#[inline(always)]
+fn wrap_reg_finite(v: f32, m: f32, two_m: f32, inv_two_m: f32) -> f32 {
+    let mut w = v - two_m * ((v + m) * inv_two_m).floor();
+    if w >= m || w < -m {
+        w = 0.0;
+    }
+    w
 }
 
 #[inline]
@@ -275,11 +289,7 @@ fn wrap_reg(val: f32, ram_len: usize) -> f32 {
     let m = ram_len as f32;
     let two_m = 2.0 * m;
     let v = if val.is_finite() { val.clamp(-1.0e6, 1.0e6) } else { 0.0 };
-    let mut w = v - two_m * ((v + m) / two_m).floor();
-    if w >= m || w < -m {
-        w = 0.0;
-    }
-    w
+    wrap_reg_finite(v, m, two_m, 1.0 / two_m)
 }
 
 /// Decoded instruction, cached per genome for execution speed.
@@ -843,18 +853,17 @@ fn segment_losses_trials_hard_fast(
 }
 
 #[inline(always)]
-fn read_buf_bit(buf: &[u8], addr: f32) -> f32 {
-    let total_bits = buf.len() * 8;
+fn read_buf_bit(buf: &[u8], total_bits: usize, inv_total_bits: f32, addr: f32) -> f32 {
     if total_bits == 0 {
         return 0.0;
     }
     let m = total_bits as f32;
     let ac = if addr.is_finite() { addr.clamp(-1.0e7, 1.0e7) } else { 0.0 };
-    let mut wrapped = ac - m * (ac / m).floor();
+    let mut wrapped = ac - m * (ac * inv_total_bits).floor();
     if wrapped >= m || wrapped < 0.0 {
         wrapped = 0.0;
     }
-    let idx = (wrapped as usize) % total_bits;
+    let idx = (wrapped as usize).min(total_bits - 1);
     ((buf[idx >> 3] >> (7 - (idx & 7))) & 1) as f32
 }
 
@@ -864,7 +873,10 @@ fn simd_microstep<const W: usize>(
     prog: &[HardInstr],
     regs: &mut [[f32; W]],
     ram: &mut [f32],
+    inv_ram: f32,
     buf: &[u8],
+    buf_bits: usize,
+    inv_buf_bits: f32,
     pc: &mut usize,
 ) -> bool {
     let n_regs = regs.len();
@@ -938,14 +950,14 @@ fn simd_microstep<const W: usize>(
         10 => {
             // Vectorized gather: each lane reads ram[a[k]] independently.
             for k in 0..W {
-                let (i0, i1, w0, w1) = ring_taps(a[k], n_ram);
+                let (i0, i1, w0, w1) = ring_taps_fast(a[k], n_ram, inv_ram);
                 value[k] = w0 * ram[i0] + w1 * ram[i1];
             }
         }
         11 => {
             // Vectorized scatter overwrite: each lane writes b_val[k] to ram[a[k]].
             for k in 0..W {
-                let (i0, i1, w0, w1) = ring_taps(a[k], n_ram);
+                let (i0, i1, w0, w1) = ring_taps_fast(a[k], n_ram, inv_ram);
                 ram[i0] = (ram[i0] + w0 * (b_val[k] - ram[i0])).clamp(-CLAMP, CLAMP);
                 ram[i1] = (ram[i1] + w1 * (b_val[k] - ram[i1])).clamp(-CLAMP, CLAMP);
                 value[k] = w0 * ram[i0] + w1 * ram[i1];
@@ -954,7 +966,7 @@ fn simd_microstep<const W: usize>(
         12 => {
             // Vectorized scatter accumulate: each lane adds b_val[k] to ram[a[k]].
             for k in 0..W {
-                let (i0, i1, w0, w1) = ring_taps(a[k], n_ram);
+                let (i0, i1, w0, w1) = ring_taps_fast(a[k], n_ram, inv_ram);
                 ram[i0] = (ram[i0] + w0 * b_val[k]).clamp(-CLAMP, CLAMP);
                 ram[i1] = (ram[i1] + w1 * b_val[k]).clamp(-CLAMP, CLAMP);
                 value[k] = w0 * ram[i0] + w1 * ram[i1];
@@ -970,8 +982,9 @@ fn simd_microstep<const W: usize>(
         }
         14 => {
             // Dynamic continuous lane gather: out[k] = lerp(a, b_val[k] mod W).
+            let inv_w = 1.0 / W as f32;
             for k in 0..W {
-                let (i0, i1, w0, w1) = ring_taps(b_val[k], W);
+                let (i0, i1, w0, w1) = ring_taps_fast(b_val[k], W, inv_w);
                 value[k] = w0 * a[i0] + w1 * a[i1];
             }
         }
@@ -987,22 +1000,29 @@ fn simd_microstep<const W: usize>(
             // registers wrapped to `[-n_ram, n_ram)` can address multi-KiB buffers.
             let page_stride = n_ram as f32;
             for k in 0..W {
-                value[k] = read_buf_bit(buf, a[k] + b_val[k] * page_stride);
+                value[k] = read_buf_bit(buf, buf_bits, inv_buf_bits, a[k] + b_val[k] * page_stride);
             }
         }
         _ => {}
     }
-    for k in 0..W {
-        value[k] = value[k].clamp(-CLAMP, CLAMP);
-    }
     let dst = ins.dst as usize;
     if dst < n_regs {
         if dst >= 4 {
+            let m = n_ram as f32;
+            let two_m = 2.0 * m;
+            let inv_two_m = 0.5 * inv_ram;
             for k in 0..W {
-                regs[dst][k] = wrap_reg(value[k], n_ram);
+                let v = if value[k].is_finite() {
+                    value[k].clamp(-CLAMP, CLAMP)
+                } else {
+                    0.0
+                };
+                regs[dst][k] = wrap_reg_finite(v, m, two_m, inv_two_m);
             }
         } else {
-            regs[dst] = value;
+            for k in 0..W {
+                regs[dst][k] = value[k].clamp(-CLAMP, CLAMP);
+            }
         }
     }
     *pc = next_pc_hard(ins, a[0]);
@@ -1020,6 +1040,7 @@ fn segment_losses_trials_simd<const W: usize>(
     let init_regs: Vec<[f32; W]> = genome.init_regs.iter().map(|&v| [v; W]).collect();
     let mut regs = init_regs.clone();
     let mut ram = genome.init_ram.clone();
+    let inv_ram = 1.0 / ram.len() as f32;
     let mut pc = 0usize;
     let mut losses = Vec::with_capacity(bytes.len().div_ceil(segment_bytes));
     let mut byte_pos = 0usize;
@@ -1027,26 +1048,41 @@ fn segment_losses_trials_simd<const W: usize>(
     let fetch_restart = layout.fetch_restart;
     let dynamic_steps = layout.dynamic_steps;
     let study_steps = layout.study_steps;
-    let eff_life = if life_bytes > 0 { life_bytes } else { bytes.len() };
-    let mut life_start = 0usize;
+    let chunk_splits_life = life_bytes > 0 && life_bytes % segment_bytes != 0;
     let mut study_buf: &[u8] = &[];
+    let mut buf_bits = 0usize;
+    let mut inv_buf_bits = 0.0f32;
+    let mut last_pred = f32::NAN;
+    let mut last_p = 0.5f64;
+    let mut last_log2_p = -1.0f64;
+    let mut last_log2_1mp = -1.0f64;
 
-    for (seg_idx, chunk) in bytes.chunks(segment_bytes).enumerate() {
+    for chunk in bytes.chunks(segment_bytes) {
         let is_life_start = byte_pos == 0 || (life_bytes > 0 && byte_pos % life_bytes == 0);
         if is_life_start {
             regs.copy_from_slice(&init_regs);
             ram.copy_from_slice(&genome.init_ram);
             pc = 0;
-            life_start = byte_pos;
             if study_steps > 0 {
                 // Segment 0 of each life is the unscored free-form study buffer;
                 // subsequent segments are causally scored with zero future leakage.
                 study_buf = chunk;
+                buf_bits = study_buf.len() * 8;
+                inv_buf_bits = if buf_bits > 0 { 1.0 / buf_bits as f32 } else { 0.0 };
                 regs[REG_IN] = [0.0; W];
                 regs[REG_ERR] = [0.0; W];
                 regs[REG_ONE] = [1.0; W];
                 for _ in 0..study_steps {
-                    if simd_microstep::<W>(&prog, &mut regs, &mut ram, study_buf, &mut pc) {
+                    if simd_microstep::<W>(
+                        &prog,
+                        &mut regs,
+                        &mut ram,
+                        inv_ram,
+                        study_buf,
+                        buf_bits,
+                        inv_buf_bits,
+                        &mut pc,
+                    ) {
                         break;
                     }
                 }
@@ -1055,30 +1091,48 @@ fn segment_losses_trials_simd<const W: usize>(
                 continue;
             } else {
                 study_buf = &[];
+                buf_bits = 0;
+                inv_buf_bits = 0.0;
             }
         }
-        let _ = (seg_idx, eff_life, life_start);
         let mut loss = 0.0f64;
         for &byte in chunk {
-            if byte_pos > 0 && life_bytes > 0 && byte_pos % life_bytes == 0 {
+            if chunk_splits_life && byte_pos > 0 && byte_pos % life_bytes == 0 {
                 regs.copy_from_slice(&init_regs);
                 ram.copy_from_slice(&genome.init_ram);
                 pc = 0;
                 study_buf = &[];
+                buf_bits = 0;
+                inv_buf_bits = 0.0;
             }
             byte_pos += 1;
             for j in 0..8 {
                 let bit = ((byte >> (7 - j)) & 1) as f32;
-                let p = (sigmoid(regs[REG_PRED][0]) as f64).clamp(1e-6, 1.0 - 1e-6);
-                loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
+                let pred = regs[REG_PRED][0];
+                if pred != last_pred {
+                    last_pred = pred;
+                    last_p = (sigmoid(pred) as f64).clamp(1e-6, 1.0 - 1e-6);
+                    last_log2_p = last_p.log2();
+                    last_log2_1mp = (1.0 - last_p).log2();
+                }
+                loss -= if bit == 1.0 { last_log2_p } else { last_log2_1mp };
                 regs[REG_IN] = [bit; W];
-                regs[REG_ERR] = [bit - p as f32; W];
+                regs[REG_ERR] = [bit - last_p as f32; W];
                 regs[REG_ONE] = [1.0; W];
                 if fetch_restart {
                     pc = 0;
                 }
                 for _ in 0..microsteps {
-                    let yielded = simd_microstep::<W>(&prog, &mut regs, &mut ram, study_buf, &mut pc);
+                    let yielded = simd_microstep::<W>(
+                        &prog,
+                        &mut regs,
+                        &mut ram,
+                        inv_ram,
+                        study_buf,
+                        buf_bits,
+                        inv_buf_bits,
+                        &mut pc,
+                    );
                     if dynamic_steps && yielded {
                         break;
                     }
@@ -1100,6 +1154,7 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
     let prog = decode_hard(layout, genome);
     let mut regs: Vec<[f32; W]> = genome.init_regs.iter().map(|&v| [v; W]).collect();
     let mut ram = genome.init_ram.clone();
+    let inv_ram = 1.0 / ram.len() as f32;
     let mut pc = 0usize;
     let mut loss = 0.0f64;
     let dynamic_steps = layout.dynamic_steps;
@@ -1116,11 +1171,22 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
                 &opp_buf
             }
         };
+        let b_bits = buf.len() * 8;
+        let inv_b_bits = if b_bits > 0 { 1.0 / b_bits as f32 } else { 0.0 };
         regs[REG_IN] = [0.0; W];
         regs[REG_ERR] = [0.0; W];
         regs[REG_ONE] = [1.0; W];
         for _ in 0..layout.study_steps {
-            if simd_microstep::<W>(&prog, &mut regs, &mut ram, buf, &mut pc) {
+            if simd_microstep::<W>(
+                &prog,
+                &mut regs,
+                &mut ram,
+                inv_ram,
+                buf,
+                b_bits,
+                inv_b_bits,
+                &mut pc,
+            ) {
                 break;
             }
         }
@@ -1128,6 +1194,8 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
     } else {
         &[]
     };
+    let buf_bits = study_buf.len() * 8;
+    let inv_buf_bits = if buf_bits > 0 { 1.0 / buf_bits as f32 } else { 0.0 };
     let start_byte = if layout.study_steps > 0 { prefix_bytes } else { 0 };
     for (byte_i, &byte) in bytes.iter().enumerate().skip(start_byte) {
         for j in 0..8 {
@@ -1152,7 +1220,16 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
                 pc = 0;
             }
             for _ in 0..layout.microsteps {
-                let yielded = simd_microstep::<W>(&prog, &mut regs, &mut ram, study_buf, &mut pc);
+                let yielded = simd_microstep::<W>(
+                    &prog,
+                    &mut regs,
+                    &mut ram,
+                    inv_ram,
+                    study_buf,
+                    buf_bits,
+                    inv_buf_bits,
+                    &mut pc,
+                );
                 if dynamic_steps && yielded {
                     break;
                 }
