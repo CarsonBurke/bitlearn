@@ -1,0 +1,1312 @@
+//! A soft universal computer: the emergent core.
+//!
+//! A population of programs lives on this machine. The machine supplies
+//! only what a computer has — registers, RAM, generic arithmetic/logic
+//! instructions, computed (indirect) addressing, control flow, and I/O
+//! ports. It supplies no layers, no gradients, no optimizer, no estimator.
+//! Whatever learning happens is a program the population invents.
+//!
+//! Everything is continuous ("soft") so small inherited changes have small
+//! behavioural effects: instruction opcode/operand/destination choices are
+//! softmax mixtures the genome can sharpen toward discrete code, memory
+//! addressing is a smooth kernel over a computed address, and the program
+//! counter is a distribution over instruction slots. Computed addressing
+//! plus loops make *symmetric* computation cheap to express — one
+//! instruction block indexed over RAM is weight sharing — without imposing
+//! any symmetry.
+//!
+//! Lives are next-bit prediction over a raw byte stream, split into
+//! segments. Ports: register 0 = revealed bit, 1 = prediction value the
+//! harness reads, 2 = feedback (outcome − prediction just scored),
+//! 3 = constant 1 (restored each input step). Memory and registers persist
+//! for the whole life; nothing is reset except at birth.
+
+use anyhow::{ensure, Result};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "cuda")]
+pub mod cuda;
+
+pub const REG_IN: usize = 0;
+pub const REG_PRED: usize = 1;
+pub const REG_ERR: usize = 2;
+pub const REG_ONE: usize = 3;
+
+/// Opcode indices. Generic ALU/memory operations only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    Mov = 0,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+    Abs,
+    Min,
+    Max,
+    Cmp,
+    Load,
+    Store,
+}
+pub const N_OPS: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Layout {
+    pub regs: usize,
+    pub ram: usize,
+    pub prog: usize,
+    pub microsteps: usize,
+    /// Discrete fetch: collapse the PC distribution to its argmax after
+    /// every microstep, so exactly one instruction executes at a time
+    /// (data stays soft). This is what a computer does; the soft-PC mode
+    /// executes a mixture of all instructions every microstep.
+    #[serde(default)]
+    pub hard_pc: bool,
+    /// Fetch restart: PC resets to slot 0 at every input bit, like an
+    /// interrupt handler. Program length then does not set a cyclic
+    /// phase, so appended/duplicated code does not retime existing code.
+    #[serde(default)]
+    pub fetch_restart: bool,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            regs: 12,
+            ram: 32,
+            prog: 16,
+            microsteps: 4,
+            hard_pc: false,
+            fetch_restart: false,
+        }
+    }
+}
+
+impl Layout {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.regs > REG_ONE, "need at least the port registers");
+        ensure!(self.ram > 0 && self.prog > 0 && self.microsteps > 0, "empty machine");
+        Ok(())
+    }
+}
+
+/// One soft instruction. All fields are inherited and mutable.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Instr {
+    pub op: Vec<f32>,  // logits over N_OPS
+    pub a: Vec<f32>,   // logits over regs (source A / address source)
+    pub b: Vec<f32>,   // logits over regs (source B)
+    pub dst: Vec<f32>, // logits over regs + 1 sink (no write)
+    pub imm: f32,
+    pub imm_mix: f32, // logit: B operand = mix(reg B, imm)
+    pub jump_bias: f32,
+    pub jump_coef: f32, // jump gate = sigmoid(bias + coef * A value)
+    /// Relative jump target in slots (soft, computed like an address):
+    /// position-independent, so duplicated/inserted blocks keep meaning.
+    pub jump_offset: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Genome {
+    pub prog: Vec<Instr>,
+    pub init_regs: Vec<f32>,
+    pub init_ram: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct State {
+    pub regs: Vec<f32>,
+    pub ram: Vec<f32>,
+    pub pc: Vec<f32>,
+}
+
+impl Genome {
+    pub fn initial(&self) -> State {
+        let mut pc = vec![0.0; self.prog.len()];
+        pc[0] = 1.0;
+        State {
+            regs: self.init_regs.clone(),
+            ram: self.init_ram.clone(),
+            pc,
+        }
+    }
+}
+
+fn softmax(logits: &[f32]) -> Vec<f32> {
+    let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut out: Vec<f32> = logits.iter().map(|x| (x - m).exp()).collect();
+    let s: f32 = out.iter().sum();
+    for x in &mut out {
+        *x /= s;
+    }
+    out
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn gauss<R: Rng + ?Sized>(rng: &mut R) -> f32 {
+    // Box–Muller; the repo has no normal sampler and one is needed here.
+    let u1: f32 = rng.gen_range(1e-9..1.0);
+    let u2: f32 = rng.gen_range(0.0..1.0);
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos()
+}
+
+/// Founder program length; `Layout.prog` is the capacity a genome may
+/// grow to through segment duplication.
+pub const FOUNDER_PROG: usize = 16;
+
+/// Corpus-blind random program at small scale, so the mean organism is
+/// benign (near-silent outputs) rather than saturated chaos.
+pub fn sample_genome<R: Rng + ?Sized>(layout: &Layout, rng: &mut R) -> Genome {
+    let s = |rng: &mut R| gauss(rng) * 0.5;
+    let base_len = if layout.hard_pc {
+        layout.microsteps.max(4).min(FOUNDER_PROG)
+    } else {
+        FOUNDER_PROG
+    };
+    let len = layout.prog.min(base_len).max(1);
+    Genome {
+        prog: (0..len)
+            .map(|_| Instr {
+                op: (0..N_OPS).map(|_| s(rng)).collect(),
+                a: (0..layout.regs).map(|_| s(rng)).collect(),
+                b: (0..layout.regs).map(|_| s(rng)).collect(),
+                dst: (0..=layout.regs).map(|_| s(rng)).collect(),
+                imm: gauss(rng) * 0.25,
+                imm_mix: s(rng),
+                jump_bias: -1.5 + s(rng),
+                jump_coef: s(rng),
+                jump_offset: gauss(rng) * 2.0,
+            })
+            .collect(),
+        init_regs: vec![0.0; layout.regs],
+        init_ram: vec![0.0; layout.ram],
+    }
+}
+
+/// Two-tap ring linear interpolation on `[0, ram_len)`: zero cross-talk at
+/// integer addresses, uniform derivative everywhere around the ring, and no
+/// edge saturation.
+fn addr_weights(a: f32, ram_len: usize, out: &mut [f32]) {
+    out.iter_mut().for_each(|w| *w = 0.0);
+    if ram_len == 0 {
+        return;
+    }
+    let (i0, i1, w0, w1) = ring_taps(a, ram_len);
+    out[i0] += w0;
+    out[i1] += w1;
+}
+
+/// The two ring cells (and weights) an address touches; bit-identical to
+/// the kernel's `ring_lerp`.
+#[inline]
+fn ring_taps(a: f32, len: usize) -> (usize, usize, f32, f32) {
+    let m = len as f32;
+    let ac = if a.is_finite() { a.clamp(-1.0e6, 1.0e6) } else { 0.0 };
+    let mut wrapped = ac - m * (ac / m).floor();
+    if wrapped >= m || wrapped < 0.0 {
+        wrapped = 0.0;
+    }
+    let base = wrapped.floor();
+    let i0 = (base as usize) % len;
+    let i1 = (i0 + 1) % len;
+    let frac = wrapped - base;
+    (i0, i1, 1.0 - frac, frac)
+}
+
+#[inline]
+fn wrap_reg(val: f32, ram_len: usize) -> f32 {
+    let m = ram_len as f32;
+    let two_m = 2.0 * m;
+    let v = if val.is_finite() { val.clamp(-1.0e6, 1.0e6) } else { 0.0 };
+    let mut w = v - two_m * ((v + m) / two_m).floor();
+    if w >= m || w < -m {
+        w = 0.0;
+    }
+    w
+}
+
+/// Decoded instruction, cached per genome for execution speed.
+struct Decoded {
+    op: Vec<f32>,
+    a: Vec<f32>,
+    b: Vec<f32>,
+    dst: Vec<f32>,
+    op_idx: usize,
+    a_idx: usize,
+    b_idx: usize,
+    dst_idx: usize,
+    /// Soft distribution over slots centred at own index + jump_offset.
+    jump_target: Vec<f32>,
+    imm: f32,
+    imm_mix: f32,
+    jump_bias: f32,
+    jump_coef: f32,
+    jump_offset: f32,
+}
+
+fn argmax_idx(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn writable_dst_argmax(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .filter(|&(idx, _)| idx == REG_PRED || idx >= 4)
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(v.len().saturating_sub(1))
+}
+
+fn one_hot_vec(len: usize, idx: usize) -> Vec<f32> {
+    (0..len).map(|i| if i == idx { 1.0 } else { 0.0 }).collect()
+}
+
+fn decode(layout: &Layout, genome: &Genome) -> Vec<Decoded> {
+    let l = genome.prog.len();
+    genome
+        .prog
+        .iter()
+        .enumerate()
+        .map(|(slot, i)| {
+            let mut jump_target = vec![0.0f32; l];
+            addr_weights(slot as f32 + i.jump_offset, l, &mut jump_target);
+            let op_idx = argmax_idx(&i.op);
+            let a_idx = argmax_idx(&i.a);
+            let b_idx = argmax_idx(&i.b);
+            let dst_idx = writable_dst_argmax(&i.dst);
+            let (op, a, b, dst) = if layout.hard_pc {
+                (
+                    one_hot_vec(i.op.len(), op_idx),
+                    one_hot_vec(i.a.len(), a_idx),
+                    one_hot_vec(i.b.len(), b_idx),
+                    one_hot_vec(i.dst.len(), dst_idx),
+                )
+            } else {
+                (
+                    softmax(&i.op),
+                    softmax(&i.a),
+                    softmax(&i.b),
+                    softmax(&i.dst),
+                )
+            };
+            Decoded {
+                op,
+                a,
+                b,
+                dst,
+                op_idx,
+                a_idx,
+                b_idx,
+                dst_idx,
+                jump_target,
+                imm: i.imm,
+                imm_mix: sigmoid(i.imm_mix),
+                jump_bias: i.jump_bias,
+                jump_coef: i.jump_coef,
+                jump_offset: i.jump_offset,
+            }
+        })
+        .collect()
+}
+
+const CLAMP: f32 = 1.0e4;
+
+/// One microstep of the soft machine.
+fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [f32]) {
+    let l = prog.len();
+    if layout.hard_pc {
+        let slot = st
+            .pc
+            .iter()
+            .position(|&w| w > 0.5)
+            .unwrap_or(0)
+            .min(l.saturating_sub(1));
+        let ins = &prog[slot];
+        let a_val = st.regs[ins.a_idx];
+        let b_reg = st.regs[ins.b_idx];
+        let b_val = b_reg * (1.0 - ins.imm_mix) + ins.imm * ins.imm_mix;
+        let mut load_val = 0.0f32;
+        if ins.op_idx == Op::Load as usize || ins.op_idx == Op::Store as usize {
+            let (i0, i1, w0, w1) = ring_taps(a_val, layout.ram);
+            if ins.op_idx == Op::Store as usize {
+                let decay = 1.0 - ins.imm_mix;
+                let gain = decay + ins.imm_mix * ins.imm;
+                let ram = &mut st.ram;
+                ram[i0] = (ram[i0] + w0 * (gain * b_reg - decay * ram[i0])).clamp(-CLAMP, CLAMP);
+                ram[i1] = (ram[i1] + w1 * (gain * b_reg - decay * ram[i1])).clamp(-CLAMP, CLAMP);
+            }
+            load_val = w0 * st.ram[i0] + w1 * st.ram[i1];
+        }
+        let value = match ins.op_idx {
+            0 => a_val * (1.0 - ins.imm_mix) + b_reg * ins.imm_mix,
+            1 => a_val + b_val,
+            2 => a_val - b_val,
+            3 => a_val * b_val,
+            4 => a_val / (b_val + if b_val >= 0.0 { 0.1 } else { -0.1 }),
+            5 => -a_val,
+            6 => a_val.abs(),
+            7 => a_val.min(b_val),
+            8 => a_val.max(b_val),
+            9 => sigmoid((a_val - b_val) * 4.0),
+            10 | 11 => load_val,
+            _ => 0.0,
+        }
+        .clamp(-CLAMP, CLAMP);
+        if ins.dst_idx < layout.regs {
+            st.regs[ins.dst_idx] = if ins.dst_idx >= 4 {
+                wrap_reg(value, layout.ram)
+            } else {
+                value
+            };
+        }
+        let g = sigmoid(ins.jump_bias + ins.jump_coef * a_val).clamp(0.0, 1.0);
+        let fall = (slot + 1) % l;
+        let mut best = 0usize;
+        let mut best_v = -1.0f32;
+        for (i, &jw) in ins.jump_target.iter().enumerate() {
+            let v = (if i == fall { 1.0 - g } else { 0.0 }) + g * jw;
+            if v >= best_v {
+                best_v = v;
+                best = i;
+            }
+        }
+        st.pc[slot] = 0.0;
+        st.pc[best] = 1.0;
+        return;
+    }
+
+    let regs = st.regs.clone();
+    let ram = st.ram.clone();
+    let pc = st.pc.clone();
+    let mut new_regs = regs.clone();
+    let mut new_ram = ram.clone();
+    let mut fall = vec![0.0f32; l];
+    let mut target = vec![0.0f32; l];
+    let mut gate = 0.0f32;
+    for (slot, ins) in prog.iter().enumerate() {
+        let w_pc = pc[slot];
+        if w_pc < 1e-9 {
+            continue;
+        }
+        fall[(slot + 1) % l] += w_pc;
+        let a_val: f32 = ins.a.iter().zip(&regs).map(|(w, r)| w * r).sum();
+        let b_reg: f32 = ins.b.iter().zip(&regs).map(|(w, r)| w * r).sum();
+        let b_val = b_reg * (1.0 - ins.imm_mix) + ins.imm * ins.imm_mix;
+        gate += w_pc * sigmoid(ins.jump_bias + ins.jump_coef * a_val);
+        for (t, jw) in ins.jump_target.iter().enumerate() {
+            target[t] += w_pc * jw;
+        }
+        // Memory ops only pay the addressing cost when actually mixed in.
+        let w_load = ins.op[Op::Load as usize];
+        let w_store = ins.op[Op::Store as usize];
+        let mut load_val = 0.0f32;
+        if w_load > 1e-4 || w_store > 1e-4 {
+            addr_weights(a_val, layout.ram, addr_buf);
+            if w_store > 1e-4 {
+                let s = w_pc * w_store;
+                let decay = 1.0 - ins.imm_mix;
+                let gain = decay + ins.imm_mix * ins.imm;
+                for (i, cell) in new_ram.iter_mut().enumerate() {
+                    *cell = (*cell + s * addr_buf[i] * (gain * b_reg - decay * ram[i]))
+                        .clamp(-CLAMP, CLAMP);
+                }
+            }
+            load_val = addr_buf.iter().zip(&new_ram).map(|(w, c)| w * c).sum();
+        }
+        let results = [
+            a_val * (1.0 - ins.imm_mix) + b_reg * ins.imm_mix,
+            a_val + b_val,
+            a_val - b_val,
+            a_val * b_val,
+            a_val / (b_val + if b_val >= 0.0 { 1e-3 } else { -1e-3 }),
+            -a_val,
+            a_val.abs(),
+            a_val.min(b_val),
+            a_val.max(b_val),
+            sigmoid((a_val - b_val) * 4.0),
+            load_val,
+            load_val,
+        ];
+        let value: f32 = ins
+            .op
+            .iter()
+            .zip(&results)
+            .map(|(w, r)| w * r)
+            .sum::<f32>()
+            .clamp(-CLAMP, CLAMP);
+        for r in 0..layout.regs {
+            let w = (w_pc * ins.dst[r]).min(1.0);
+            new_regs[r] += w * (value - regs[r]);
+        }
+    }
+    let g = gate.clamp(0.0, 1.0);
+    let mut new_pc = vec![0.0f32; l];
+    let mut norm = 0.0f32;
+    for i in 0..l {
+        new_pc[i] = (1.0 - g) * fall[i] + g * target[i];
+        norm += new_pc[i];
+    }
+    if norm > 0.0 {
+        for x in &mut new_pc {
+            *x /= norm;
+        }
+    } else {
+        new_pc[0] = 1.0;
+    }
+    st.regs = new_regs;
+    st.ram = new_ram;
+    st.pc = new_pc;
+}
+
+/// Execute `steps` microsteps directly on a state. Used by constructive
+/// witnesses to pin machine semantics; lives use `segment_losses`.
+pub fn run_microsteps(layout: &Layout, genome: &Genome, st: &mut State, steps: usize) {
+    let prog = decode(layout, genome);
+    let mut addr_buf = vec![0.0f32; layout.ram];
+    for _ in 0..steps {
+        microstep(layout, &prog, st, &mut addr_buf);
+    }
+}
+
+/// Run one life over raw bytes (MSB-first next-bit prediction) and return
+/// the loss in bits for each consecutive `segment_bytes` segment. State
+/// persists across segments; only the harness's port registers are set.
+pub fn segment_losses(
+    layout: &Layout,
+    genome: &Genome,
+    bytes: &[u8],
+    segment_bytes: usize,
+) -> Vec<f64> {
+    segment_losses_trials(layout, genome, bytes, segment_bytes, bytes.len())
+}
+
+/// Like `segment_losses`, but state resets every `life_bytes` bytes:
+/// each life is an independent trial of the same genome.
+pub fn segment_losses_trials(
+    layout: &Layout,
+    genome: &Genome,
+    bytes: &[u8],
+    segment_bytes: usize,
+    life_bytes: usize,
+) -> Vec<f64> {
+    let prog = decode(layout, genome);
+    let mut st = genome.initial();
+    let mut addr_buf = vec![0.0f32; layout.ram];
+    let mut losses = Vec::new();
+    let mut byte_pos = 0usize;
+    for chunk in bytes.chunks(segment_bytes) {
+        let mut loss = 0.0f64;
+        for &byte in chunk {
+            if byte_pos > 0 && life_bytes > 0 && byte_pos % life_bytes == 0 {
+                st = genome.initial();
+            }
+            byte_pos += 1;
+            for j in 0..8 {
+                let bit = ((byte >> (7 - j)) & 1) as f32;
+                let p = if layout.hard_pc {
+                    (sigmoid(st.regs[REG_PRED]) as f64).clamp(1e-6, 1.0 - 1e-6)
+                } else {
+                    (st.regs[REG_PRED] as f64).clamp(1e-6, 1.0 - 1e-6)
+                };
+                loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
+                st.regs[REG_IN] = bit;
+                st.regs[REG_ERR] = bit - p as f32;
+                st.regs[REG_ONE] = 1.0;
+                if layout.fetch_restart {
+                    for (i, x) in st.pc.iter_mut().enumerate() { *x = if i == 0 { 1.0 } else { 0.0 }; }
+                }
+                for _ in 0..layout.microsteps {
+                    microstep(layout, &prog, &mut st, &mut addr_buf);
+                }
+            }
+        }
+        losses.push(loss);
+    }
+    losses
+}
+
+/// Multi-scale localized instruction mutation when `rate < 1.0` (the
+/// evolutionary regime), or full-parameter Gaussian perturbation when
+/// `rate >= 1.0`.
+pub fn mutated<R: Rng + ?Sized>(parent: &Genome, rng: &mut R, sigma: f32, rate: f32) -> Genome {
+    let mut g = parent.clone();
+    if rate >= 1.0 || g.prog.is_empty() {
+        let perturb = |v: &mut Vec<f32>, rng: &mut R| {
+            for x in v.iter_mut() {
+                if rate >= 1.0 || rng.gen::<f32>() < rate {
+                    *x += gauss(rng) * sigma;
+                }
+            }
+        };
+        for ins in &mut g.prog {
+            perturb(&mut ins.op, rng);
+            perturb(&mut ins.a, rng);
+            perturb(&mut ins.b, rng);
+            perturb(&mut ins.dst, rng);
+            for x in [
+                &mut ins.imm,
+                &mut ins.imm_mix,
+                &mut ins.jump_bias,
+                &mut ins.jump_coef,
+                &mut ins.jump_offset,
+            ] {
+                if rate >= 1.0 || rng.gen::<f32>() < rate {
+                    *x += gauss(rng) * sigma;
+                }
+            }
+        }
+        perturb(&mut g.init_regs, rng);
+        perturb(&mut g.init_ram, rng);
+        return g;
+    }
+
+    // Keep birth working memory blank so any in-life state must be computed
+    // or accumulated by instructions rather than hardcoded in init_ram.
+    g.init_regs.fill(0.0);
+    g.init_ram.fill(0.0);
+
+    let len = g.prog.len();
+    let n_events = if rng.gen::<f32>() < 0.15 {
+        rng.gen_range(3..=5)
+    } else if rng.gen::<f32>() < 0.55 {
+        1
+    } else {
+        2
+    };
+    let step_sigma = sigma.max(0.05);
+    for _ in 0..n_events {
+        let slot = rng.gen_range(0..len);
+        let roll: f32 = rng.gen();
+        if roll < 0.45 {
+            // Multi-scale continuous scalar step on one instruction.
+            let scale = match rng.gen_range(0..3) {
+                0 => 0.25,
+                1 => 1.0,
+                _ => 4.0,
+            };
+            let ins = &mut g.prog[slot];
+            match rng.gen_range(0..5) {
+                0 => ins.imm += gauss(rng) * step_sigma * scale,
+                1 => {
+                    if rng.gen::<f32>() < 0.25 {
+                        ins.imm_mix = -ins.imm_mix + gauss(rng) * step_sigma;
+                    } else {
+                        ins.imm_mix += gauss(rng) * step_sigma * scale;
+                    }
+                }
+                2 => ins.jump_bias += gauss(rng) * step_sigma * scale,
+                3 => ins.jump_coef += gauss(rng) * step_sigma * scale,
+                _ => ins.jump_offset += gauss(rng) * step_sigma * scale * 2.0,
+            }
+        } else if roll < 0.88 {
+            // Single-step discrete reroute: promote a new opcode, operand
+            // register, or writable destination register above the current
+            // argmax so discrete routing can hop in one mutation event.
+            let ins = &mut g.prog[slot];
+            let margin = rng.gen_range(0.15..1.25) * step_sigma;
+            match rng.gen_range(0..4) {
+                0 => {
+                    let cur = ins.op[argmax_idx(&ins.op)];
+                    let t = rng.gen_range(0..ins.op.len());
+                    ins.op[t] = cur + margin;
+                }
+                1 => {
+                    let cur = ins.a[argmax_idx(&ins.a)];
+                    let t = rng.gen_range(0..ins.a.len());
+                    ins.a[t] = cur + margin;
+                }
+                2 => {
+                    let cur = ins.b[argmax_idx(&ins.b)];
+                    let t = rng.gen_range(0..ins.b.len());
+                    ins.b[t] = cur + margin;
+                }
+                _ => {
+                    let cur_idx = writable_dst_argmax(&ins.dst);
+                    let cur = ins.dst[cur_idx];
+                    // Writable destinations: REG_PRED (1), 4..regs, sink (regs).
+                    let n_dst = ins.dst.len();
+                    let mut t = rng.gen_range(0..n_dst);
+                    if t == 0 || t == 2 || t == 3 {
+                        t = REG_PRED;
+                    }
+                    ins.dst[t] = cur + margin;
+                }
+            }
+        } else if len >= 2 && rng.gen::<f32>() < 0.5 {
+            // Swap two adjacent instruction slots to allow pipeline reordering.
+            let next = (slot + 1) % len;
+            g.prog.swap(slot, next);
+        } else {
+            // Gentle logit jitter on the selected slot.
+            let ins = &mut g.prog[slot];
+            for x in ins
+                .op
+                .iter_mut()
+                .chain(ins.a.iter_mut())
+                .chain(ins.b.iter_mut())
+                .chain(ins.dst.iter_mut())
+            {
+                if rng.gen::<f32>() < 0.25 {
+                    *x += gauss(rng) * step_sigma * 0.5;
+                }
+            }
+        }
+    }
+    g
+}
+
+/// Per-segment comparative parent weights: each segment ranks the
+/// population on its own losses and contributes an equal share of the
+/// reproductive budget, so specialists and generalists both earn parents
+/// and no segment's raw difficulty dominates. This is the selection rule,
+/// not a scalar fitness.
+pub fn segment_parent_weights(seg_losses: &[Vec<f64>]) -> Vec<f64> {
+    let pop = seg_losses.len();
+    let n_seg = seg_losses.first().map_or(0, |v| v.len());
+    let mut weights = vec![0.0f64; pop];
+    if pop == 0 || n_seg == 0 {
+        return weights;
+    }
+    let gate = ((pop as f64) * 0.25).ceil().max(1.0) as usize;
+    let temp = ((gate as f64) * 0.15).max(1.0);
+    for s in 0..n_seg {
+        let mut order: Vec<usize> = (0..pop).collect();
+        order.sort_by(|&x, &y| seg_losses[x][s].total_cmp(&seg_losses[y][s]));
+        if pop <= 4 {
+            let denom: f64 = (1..=pop).sum::<usize>() as f64;
+            for (rank, &idx) in order.iter().enumerate() {
+                weights[idx] += (pop - rank) as f64 / denom;
+            }
+        } else {
+            let mut exploit_sum = 0.0f64;
+            for rank in 0..gate {
+                exploit_sum += (-(rank as f64) / temp).exp();
+            }
+            let explore_w = 0.05 / (pop as f64);
+            for (rank, &idx) in order.iter().enumerate() {
+                let exploit_w = if rank < gate {
+                    0.95 * (-(rank as f64) / temp).exp() / exploit_sum
+                } else {
+                    0.0
+                };
+                weights[idx] += exploit_w + explore_w;
+            }
+        }
+    }
+    weights
+}
+
+/// Full population state at the start of `generation` (before that
+/// generation is scored), sufficient to resume exactly: founder and birth
+/// RNG streams are keyed by index and generation, so no RNG state is
+/// stored. Resuming replays `generation`'s scoring and births.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PopulationCheckpoint {
+    pub layout: Layout,
+    pub generation: usize,
+    /// Data cursor at the start of `generation`.
+    pub cursor: usize,
+    pub pop: Vec<Genome>,
+    /// Heritability bookkeeping from the previous generation's births.
+    pub prev_parent_of: Vec<usize>,
+    pub prev_bpbs: Vec<f64>,
+    pub sample_parents: Vec<Genome>,
+    /// Trajectory-affecting run scalars, asserted equal on resume so a
+    /// drifted retry cannot silently fork the trajectory. `generations`
+    /// (the target) and `checkpoint_every` are deliberately excluded:
+    /// extending a run is a legitimate resume.
+    pub segment_bytes: usize,
+    pub segments_per_life: usize,
+    pub trials: usize,
+    pub sigma: f32,
+    pub mutation_rate: f32,
+    pub dup_rate: f32,
+    pub del_rate: f32,
+    pub seed: u64,
+    pub data_len: usize,
+    /// Per-life byte relabeling arm (see `relabeled_window`); old
+    /// checkpoints predate the field and resume as plain-text lives.
+    #[serde(default)]
+    pub life_relabel: bool,
+}
+
+pub struct EvolveConfig {
+    pub population: usize,
+    /// Target generation count; a resumed run continues to this total.
+    pub generations: usize,
+    pub segment_bytes: usize,
+    pub segments_per_life: usize,
+    /// Independent lives scored per candidate per generation.
+    pub trials: usize,
+    pub sigma: f32,
+    /// Per-parameter mutation probability per birth (1.0 = all).
+    pub mutation_rate: f32,
+    /// Probability a birth also tandem-duplicates a slot segment.
+    pub dup_rate: f32,
+    /// Probability a birth also deletes a slot segment.
+    pub del_rate: f32,
+    pub seed: u64,
+    /// Relabel each independent life (trial) by a fresh byte permutation.
+    pub life_relabel: bool,
+    /// Resume from this checkpoint instead of random founders.
+    pub resume: Option<PopulationCheckpoint>,
+    /// Invoke the checkpointer every this many generations (0 = never).
+    pub checkpoint_every: usize,
+}
+
+pub struct GenerationStats {
+    pub generation: usize,
+    pub mean_bpb: f64,
+    pub best_bpb: f64,
+    pub best_segment_bpbs: Vec<f64>,
+    pub mean_prog_len: f64,
+    pub best_genome: Genome,
+    /// Spearman parent–offspring rank correlation across this generation
+    /// boundary (ranks remove rotating-window difficulty). NaN at gen 0.
+    pub rank_heritability: f64,
+    /// Fraction of sampled births whose same-window bpb differs from
+    /// their parent's (parents rescored on the child's window).
+    pub expressed_frac: f64,
+    /// Median same-window offspring − parent bpb over the sample.
+    pub offspring_median_delta: f64,
+}
+
+fn ranks(values: &[f64]) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    let mut out = vec![0.0; values.len()];
+    for (rank, &i) in order.iter().enumerate() {
+        out[i] = rank as f64;
+    }
+    out
+}
+
+fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len() as f64;
+    let (mx, my) = (xs.iter().sum::<f64>() / n, ys.iter().sum::<f64>() / n);
+    let (mut cov, mut vx, mut vy) = (0.0, 0.0, 0.0);
+    for (x, y) in xs.iter().zip(ys) {
+        cov += (x - mx) * (y - my);
+        vx += (x - mx) * (x - mx);
+        vy += (y - my) * (y - my);
+    }
+    cov / (vx.sqrt() * vy.sqrt()).max(1e-12)
+}
+
+/// Namespaces relabel permutations away from founder and birth streams.
+const RELABEL_ROOT_XOR: u64 = 0x5EED_1ABE_0000_0002;
+
+/// The byte permutation for one independent life. A deterministic
+/// function of (seed, generation, trial) only, so every candidate in the
+/// life sees identical bytes and a resumed run replays the same life.
+pub fn life_permutation(seed: u64, generation: usize, trial: usize) -> [u8; 256] {
+    use crate::rng::stream_rng;
+    crate::substrate::byte_permutation(&mut stream_rng(
+        seed ^ RELABEL_ROOT_XOR,
+        (generation as u64).wrapping_mul(4096).wrapping_add(trial as u64),
+    ))
+}
+
+/// Relabel each `life_bytes` life in `window` by its own fresh
+/// permutation. Relabeling preserves every byte-sequence statistic up to
+/// isomorphism while destroying byte identity, so a predictor fitted
+/// across lives cannot transfer; only state acquired within the life
+/// exploits the structure. This is an environment prior aimed at
+/// selecting for acquisition itself; it supplies no architecture,
+/// estimator, or update rule (same disclosure as the boolean arm).
+pub fn relabeled_window(seed: u64, generation: usize, window: &[u8], life_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(window.len());
+    for (trial, chunk) in window.chunks(life_bytes.max(1)).enumerate() {
+        let perm = life_permutation(seed, generation, trial);
+        out.extend(crate::substrate::relabel_bytes(chunk, &perm));
+    }
+    out
+}
+
+/// Population lives on a data stream. Each generation every genome lives
+/// over the same rotating window (paired segments), parents are drawn by
+/// per-segment comparative weights, and children are mutated copies.
+pub fn evolve(
+    layout: &Layout,
+    cfg: &EvolveConfig,
+    data: &[u8],
+    observer: &mut dyn FnMut(&GenerationStats),
+    checkpointer: &mut dyn FnMut(&PopulationCheckpoint),
+) -> (Vec<Genome>, Vec<GenerationStats>) {
+    use rayon::prelude::*;
+    evolve_with_scorer(
+        layout,
+        cfg,
+        data,
+        &mut |pop, window| {
+            pop.par_iter()
+                .map(|g| segment_losses_trials(layout, g, window, cfg.segment_bytes, cfg.segment_bytes * cfg.segments_per_life))
+                .collect()
+        },
+        observer,
+        checkpointer,
+    )
+}
+
+/// The evolve loop with life scoring supplied by the caller (CPU reference
+/// above, CUDA engine in `cuda`). Selection and births are shared exactly.
+pub(crate) fn evolve_with_scorer(
+    layout: &Layout,
+    cfg: &EvolveConfig,
+    data: &[u8],
+    scorer: &mut dyn FnMut(&[Genome], &[u8]) -> Vec<Vec<f64>>,
+    observer: &mut dyn FnMut(&GenerationStats),
+    checkpointer: &mut dyn FnMut(&PopulationCheckpoint),
+) -> (Vec<Genome>, Vec<GenerationStats>) {
+    use crate::rng::stream_rng;
+    use rayon::prelude::*;
+    let life_bytes = cfg.segment_bytes * cfg.segments_per_life;
+    let window_bytes = life_bytes * cfg.trials.max(1);
+    assert!(data.len() >= window_bytes);
+    // Heritability bookkeeping from the previous generation's births.
+    let (mut pop, start_gen, mut cursor, mut prev_parent_of, mut prev_bpbs, mut sample_parents) =
+        match &cfg.resume {
+            Some(ck) => {
+                assert_eq!(ck.layout, *layout, "checkpoint layout mismatch");
+                assert_eq!(
+                    ck.pop.len(),
+                    cfg.population,
+                    "checkpoint population mismatch"
+                );
+                assert!(
+                    ck.segment_bytes == cfg.segment_bytes
+                        && ck.segments_per_life == cfg.segments_per_life
+                        && ck.trials == cfg.trials
+                        && ck.sigma == cfg.sigma
+                        && ck.mutation_rate == cfg.mutation_rate
+                        && ck.dup_rate == cfg.dup_rate
+                        && ck.del_rate == cfg.del_rate
+                        && ck.seed == cfg.seed
+                        && ck.data_len == data.len()
+                        && ck.life_relabel == cfg.life_relabel,
+                    "checkpoint config mismatch"
+                );
+                assert!(
+                    ck.prev_parent_of.is_empty()
+                        || (ck.prev_parent_of.len() == cfg.population
+                            && ck.prev_bpbs.len() == cfg.population
+                            && ck.sample_parents.len() <= cfg.population),
+                    "checkpoint bookkeeping length mismatch"
+                );
+                assert!(
+                    ck.generation <= cfg.generations,
+                    "checkpoint generation {} beyond target {}",
+                    ck.generation,
+                    cfg.generations
+                );
+                assert!(
+                    ck.cursor
+                        .checked_add(window_bytes)
+                        .is_some_and(|end| end <= data.len()),
+                    "checkpoint cursor out of range"
+                );
+                (
+                    ck.pop.clone(),
+                    ck.generation,
+                    ck.cursor,
+                    ck.prev_parent_of.clone(),
+                    ck.prev_bpbs.clone(),
+                    ck.sample_parents.clone(),
+                )
+            }
+            None => (
+                (0..cfg.population)
+                    .map(|i| sample_genome(layout, &mut stream_rng(cfg.seed, i as u64)))
+                    .collect::<Vec<Genome>>(),
+                0,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
+    let mut history = Vec::new();
+    const HERITABILITY_SAMPLE: usize = 64;
+    for gen in start_gen..cfg.generations {
+        let gen_cursor = cursor;
+        let raw_window = &data[cursor..cursor + window_bytes];
+        cursor += window_bytes;
+        if cursor + window_bytes > data.len() {
+            cursor = 0;
+        }
+        // Host-side transform: CPU and CUDA scorers see identical bytes,
+        // so backend parity needs no kernel change.
+        let owned_window;
+        let window: &[u8] = if cfg.life_relabel {
+            owned_window = relabeled_window(cfg.seed, gen, raw_window, life_bytes);
+            &owned_window
+        } else {
+            raw_window
+        };
+        let losses: Vec<Vec<f64>> = scorer(&pop, window);
+        let bpbs: Vec<f64> = losses
+            .iter()
+            .map(|l| l.iter().sum::<f64>() / window_bytes as f64)
+            .collect();
+        let (best_i, best_bpb) = bpbs
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, &b)| (i, b))
+            .unwrap();
+        history.push(GenerationStats {
+            generation: gen,
+            mean_bpb: bpbs.iter().sum::<f64>() / bpbs.len() as f64,
+            best_bpb,
+            best_segment_bpbs: losses[best_i]
+                .iter()
+                .map(|l| l / cfg.segment_bytes as f64)
+                .collect(),
+            mean_prog_len: pop.iter().map(|g| g.prog.len() as f64).sum::<f64>()
+                / pop.len() as f64,
+            best_genome: pop[best_i].clone(),
+            rank_heritability: if prev_parent_of.is_empty() {
+                f64::NAN
+            } else {
+                let pr = ranks(&prev_bpbs);
+                let cr = ranks(&bpbs);
+                let xs: Vec<f64> = prev_parent_of.iter().map(|&p| pr[p]).collect();
+                pearson(&xs, &cr)
+            },
+            expressed_frac: f64::NAN,
+            offspring_median_delta: f64::NAN,
+        });
+        if !sample_parents.is_empty() {
+            let parent_losses = scorer(&sample_parents, window);
+            let mut deltas: Vec<f64> = parent_losses
+                .iter()
+                .enumerate()
+                .map(|(i, l)| bpbs[i] - l.iter().sum::<f64>() / window_bytes as f64)
+                .collect();
+            let stats = history.last_mut().unwrap();
+            stats.expressed_frac =
+                deltas.iter().filter(|d| d.abs() > 1e-9).count() as f64 / deltas.len() as f64;
+            deltas.sort_by(|a, b| a.total_cmp(b));
+            stats.offspring_median_delta = deltas[deltas.len() / 2];
+        }
+        observer(history.last().unwrap());
+        if cfg.checkpoint_every > 0 && gen % cfg.checkpoint_every == 0 {
+            checkpointer(&PopulationCheckpoint {
+                layout: *layout,
+                generation: gen,
+                cursor: gen_cursor,
+                pop: pop.clone(),
+                prev_parent_of: prev_parent_of.clone(),
+                prev_bpbs: prev_bpbs.clone(),
+                sample_parents: sample_parents.clone(),
+                segment_bytes: cfg.segment_bytes,
+                segments_per_life: cfg.segments_per_life,
+                trials: cfg.trials,
+                sigma: cfg.sigma,
+                mutation_rate: cfg.mutation_rate,
+                dup_rate: cfg.dup_rate,
+                del_rate: cfg.del_rate,
+                seed: cfg.seed,
+                data_len: data.len(),
+                life_relabel: cfg.life_relabel,
+            });
+        }
+        if gen + 1 == cfg.generations {
+            break;
+        }
+        let weights = segment_parent_weights(&losses);
+        let total: f64 = weights.iter().sum();
+        // No elite clones and asexual birth: the project's selection lock
+        // (crossover was measured overwhelmingly destructive on the main
+        // line). Every child is a mutated draw from the parent distribution.
+        let births: Vec<(usize, Genome, Option<Genome>)> = (0..cfg.population)
+            .into_par_iter()
+            .map(|child| {
+                let mut rng = stream_rng(
+                    cfg.seed ^ 0xB127_0000_0000_0001,
+                    (gen as u64) * cfg.population as u64 + child as u64,
+                );
+                let mut draw = rng.gen_range(0.0..total);
+                let mut parent = 0usize;
+                while parent + 1 < weights.len() && draw >= weights[parent] {
+                    draw -= weights[parent];
+                    parent += 1;
+                }
+                let parent_genome = pop_ref(&pop, parent);
+                let sample = if child < HERITABILITY_SAMPLE {
+                    Some(parent_genome.clone())
+                } else {
+                    None
+                };
+                let mut child = mutated(&parent_genome, &mut rng, cfg.sigma, cfg.mutation_rate);
+                if rng.gen::<f32>() < cfg.dup_rate {
+                    duplicate_segment(&mut child, &mut rng, layout.prog);
+                }
+                if rng.gen::<f32>() < cfg.del_rate {
+                    delete_segment(&mut child, &mut rng);
+                }
+                (parent, child, sample)
+            })
+            .collect();
+        prev_parent_of = births.iter().map(|(p, _, _)| *p).collect();
+        prev_bpbs = bpbs;
+        sample_parents = births
+            .iter()
+            .filter_map(|(_, _, s)| s.clone())
+            .collect();
+        pop = births.into_iter().map(|(_, c, _)| c).collect();
+    }
+    (pop, history)
+}
+
+fn pop_ref(pop: &[Genome], i: usize) -> Genome {
+    pop[i].clone()
+}
+
+/// Flat decoded program encoding shared with the CUDA kernel.
+/// Per instruction: op[N_OPS], a[regs], b[regs], dst[regs+1], jump[prog],
+/// imm, imm_mix(decoded), jump_bias, jump_coef. Per genome: all
+/// instructions, then init_regs, then init_ram.
+pub fn encode_decoded(layout: &Layout, genomes: &[Genome]) -> (Vec<f32>, usize, usize, usize) {
+    // Per instruction: op, a, b, dst, then imm, imm_mix, jump_bias,
+    // jump_coef, jump_offset. Programs are padded to the population's
+    // maximum active length (returned as `slots`), not full capacity;
+    // the tail carries init_regs, init_ram, and the active slot count.
+    let slots = genomes.iter().map(|g| g.prog.len()).max().unwrap_or(0);
+    let instr_stride = N_OPS + layout.regs * 2 + (layout.regs + 1) + 5;
+    let genome_stride = slots * instr_stride + layout.regs + layout.ram + 1;
+    let mut out = vec![0.0f32; genomes.len() * genome_stride];
+    for (gi, g) in genomes.iter().enumerate() {
+        assert!(g.prog.len() <= layout.prog, "genome exceeds program capacity");
+        let base = gi * genome_stride;
+        for (i, d) in decode(layout, g).iter().enumerate() {
+            let mut o = base + i * instr_stride;
+            let mut put = |v: &[f32], o: &mut usize| {
+                out[*o..*o + v.len()].copy_from_slice(v);
+                *o += v.len();
+            };
+            put(&d.op, &mut o);
+            put(&d.a, &mut o);
+            put(&d.b, &mut o);
+            put(&d.dst, &mut o);
+            out[o] = d.imm;
+            out[o + 1] = d.imm_mix;
+            out[o + 2] = d.jump_bias;
+            out[o + 3] = d.jump_coef;
+            out[o + 4] = d.jump_offset;
+        }
+        let tail = base + slots * instr_stride;
+        out[tail..tail + layout.regs].copy_from_slice(&g.init_regs);
+        out[tail + layout.regs..tail + layout.regs + layout.ram].copy_from_slice(&g.init_ram);
+        out[tail + layout.regs + layout.ram] = g.prog.len() as f32;
+    }
+    (out, instr_stride, genome_stride, slots)
+}
+
+/// How a life's prefix is presented in the acquisition diagnostic.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PrefixMode {
+    /// Real revealed bits and self-consistent feedback.
+    Informative,
+    /// No experience: input and feedback held at zero.
+    Neutral,
+    /// Complemented revealed bits with self-consistent feedback.
+    Opposite,
+}
+
+/// Suffix loss (bits) after a `prefix_bytes` prefix presented under `mode`,
+/// with the suffix always presented informatively. Comparing modes on the
+/// same genome/bytes isolates what the prefix experience put into state.
+pub fn suffix_loss_after_prefix(
+    layout: &Layout,
+    genome: &Genome,
+    bytes: &[u8],
+    prefix_bytes: usize,
+    mode: PrefixMode,
+) -> f64 {
+    let prog = decode(layout, genome);
+    let mut st = genome.initial();
+    let mut addr_buf = vec![0.0f32; layout.ram];
+    let mut loss = 0.0f64;
+    for (byte_i, &byte) in bytes.iter().enumerate() {
+        for j in 0..8 {
+            let bit = ((byte >> (7 - j)) & 1) as f32;
+            let p = if layout.hard_pc {
+                (sigmoid(st.regs[REG_PRED]) as f64).clamp(1e-6, 1.0 - 1e-6)
+            } else {
+                (st.regs[REG_PRED] as f64).clamp(1e-6, 1.0 - 1e-6)
+            };
+            if byte_i >= prefix_bytes {
+                loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
+            }
+            let (input, err) = if byte_i < prefix_bytes {
+                match mode {
+                    PrefixMode::Informative => (bit, bit - p as f32),
+                    PrefixMode::Neutral => (0.0, 0.0),
+                    PrefixMode::Opposite => (1.0 - bit, (1.0 - bit) - p as f32),
+                }
+            } else {
+                (bit, bit - p as f32)
+            };
+            st.regs[REG_IN] = input;
+            st.regs[REG_ERR] = err;
+            st.regs[REG_ONE] = 1.0;
+            if layout.fetch_restart {
+                for (i, x) in st.pc.iter_mut().enumerate() { *x = if i == 0 { 1.0 } else { 0.0 }; }
+            }
+            for _ in 0..layout.microsteps {
+                microstep(layout, &prog, &mut st, &mut addr_buf);
+            }
+        }
+    }
+    loss
+}
+
+/// Per-bit record of a traced life.
+pub struct BitRecord {
+    pub byte: u8,
+    pub bit: f32,
+    pub p: f64,
+    pub loss: f64,
+    pub regs: Vec<f32>,
+    pub ram: Vec<f32>,
+    pub pc: Vec<f32>,
+}
+
+/// A traced life with execution census aggregates.
+pub struct LifeTrace {
+    pub bits: Vec<BitRecord>,
+    /// Total PC mass per instruction slot over all microsteps.
+    pub pc_mass: Vec<f32>,
+    /// PC-weighted opcode mass, by opcode index.
+    pub op_mass: Vec<f32>,
+    /// Total absolute write weight per register from instruction results.
+    pub reg_write_mass: Vec<f32>,
+}
+
+/// Run a life recording every bit's prediction, loss, and post-bit state,
+/// plus which instructions/opcodes/registers actually executed. This is
+/// the readout for *what an evolved program does*, as opposed to its bpb.
+pub fn trace_life(layout: &Layout, genome: &Genome, bytes: &[u8]) -> LifeTrace {
+    let prog = decode(layout, genome);
+    let mut st = genome.initial();
+    let mut addr_buf = vec![0.0f32; layout.ram];
+    let mut trace = LifeTrace {
+        bits: Vec::new(),
+        pc_mass: vec![0.0; genome.prog.len()],
+        op_mass: vec![0.0; N_OPS],
+        reg_write_mass: vec![0.0; layout.regs],
+    };
+    for &byte in bytes {
+        for j in 0..8 {
+            let bit = ((byte >> (7 - j)) & 1) as f32;
+            let p = if layout.hard_pc {
+                (sigmoid(st.regs[REG_PRED]) as f64).clamp(1e-6, 1.0 - 1e-6)
+            } else {
+                (st.regs[REG_PRED] as f64).clamp(1e-6, 1.0 - 1e-6)
+            };
+            let loss = -(if bit == 1.0 { p.log2() } else { (1.0 - p).log2() });
+            st.regs[REG_IN] = bit;
+            st.regs[REG_ERR] = bit - p as f32;
+            st.regs[REG_ONE] = 1.0;
+            if layout.fetch_restart {
+                for (i, x) in st.pc.iter_mut().enumerate() { *x = if i == 0 { 1.0 } else { 0.0 }; }
+            }
+            for _ in 0..layout.microsteps {
+                for (slot, ins) in prog.iter().enumerate() {
+                    let w = st.pc[slot];
+                    trace.pc_mass[slot] += w;
+                    for (k, ow) in ins.op.iter().enumerate() {
+                        trace.op_mass[k] += w * ow;
+                    }
+                    for r in 0..layout.regs {
+                        trace.reg_write_mass[r] += w * ins.dst[r];
+                    }
+                }
+                microstep(layout, &prog, &mut st, &mut addr_buf);
+            }
+            trace.bits.push(BitRecord {
+                byte,
+                bit,
+                p,
+                loss,
+                regs: st.regs.clone(),
+                ram: st.ram.clone(),
+                pc: st.pc.clone(),
+            });
+        }
+    }
+    trace
+}
+
+/// Human-readable effective instruction: the argmax op/sources/destination
+/// and their mixture weights, i.e. what a soft slot mostly does.
+pub fn describe_program(layout: &Layout, genome: &Genome) -> Vec<String> {
+    const OPS: [&str; N_OPS] = [
+        "MOV", "ADD", "SUB", "MUL", "DIV", "NEG", "ABS", "MIN", "MAX", "CMP", "LOAD", "STORE",
+    ];
+    let argmax = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, &w)| (i, w))
+            .unwrap()
+    };
+    decode(layout, genome)
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let (op, ow) = argmax(&d.op);
+            let (a, aw) = argmax(&d.a);
+            let (b, bw) = argmax(&d.b);
+            let (dst, dw) = argmax(&d.dst);
+            let dst_s = if dst == layout.regs {
+                "sink".to_string()
+            } else {
+                format!("R{dst}")
+            };
+            format!(
+                "[{i:2}] {:5}({:.2}) {dst_s}({dw:.2}) <- R{a}({aw:.2}), R{b}({bw:.2}) imm {:+.3}×{:.2} jump {:+.1} gate {:+.2}{:+.2}a",
+                OPS[op], ow, d.imm, d.imm_mix, d.jump_offset, d.jump_bias, d.jump_coef
+            )
+        })
+        .collect()
+}
+
+/// Tandem-duplicate a random contiguous segment of slots in place (the
+/// growth operator). Relative jumps need no fixup. Returns false if the
+/// result would exceed capacity.
+pub fn duplicate_segment<R: Rng + ?Sized>(g: &mut Genome, rng: &mut R, capacity: usize) -> bool {
+    let l = g.prog.len();
+    if l == 0 || l >= capacity {
+        return false;
+    }
+    let start = rng.gen_range(0..l);
+    let len = rng.gen_range(1..=(l - start).min(8).min(capacity - l));
+    let segment: Vec<Instr> = g.prog[start..start + len].to_vec();
+    for (k, ins) in segment.into_iter().enumerate() {
+        g.prog.insert(start + len + k, ins);
+    }
+    true
+}
+
+/// Delete a random contiguous segment of slots (inverse of duplication),
+/// keeping at least one slot.
+pub fn delete_segment<R: Rng + ?Sized>(g: &mut Genome, rng: &mut R) -> bool {
+    let l = g.prog.len();
+    if l <= 1 {
+        return false;
+    }
+    let start = rng.gen_range(0..l);
+    let len = rng.gen_range(1..=(l - start).min(8).min(l - 1));
+    g.prog.drain(start..start + len);
+    true
+}

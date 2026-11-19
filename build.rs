@@ -6,7 +6,13 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn compile_ptx(source: &Path, ptx: &Path) -> Result<(), String> {
-    let nvcc = env::var("NVCC").unwrap_or_else(|_| "nvcc".into());
+    let nvcc = env::var("NVCC").unwrap_or_else(|_| {
+        if Path::new("/opt/cuda/bin/nvcc").exists() {
+            "/opt/cuda/bin/nvcc".into()
+        } else {
+            "nvcc".into()
+        }
+    });
     // Prefer sm_120 (RTX 50-series); retain the existing portable fallbacks.
     let arch_flags: &[&[&str]] = &[
         &["-arch=sm_120"],
@@ -55,6 +61,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/eval_graph.cu");
     println!("cargo:rerun-if-changed=kernels/collective.cu");
     println!("cargo:rerun-if-changed=kernels/substrate.cu");
+    println!("cargo:rerun-if-changed=kernels/softcpu.cu");
     println!("cargo:rerun-if-changed=kernels/graph_common.cuh");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=NVCC");
@@ -67,6 +74,7 @@ fn main() {
         ("eval_graph", "BITLEARN_GRAPH_PTX"),
         ("collective", "BITLEARN_COLLECTIVE_PTX"),
         ("substrate", "BITLEARN_SUBSTRATE_PTX"),
+        ("softcpu", "BITLEARN_SOFTCPU_PTX"),
     ] {
         let source = PathBuf::from(format!("kernels/{name}.cu"));
         let ptx = out_dir.join(format!("{name}.ptx"));

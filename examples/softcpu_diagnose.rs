@@ -1,0 +1,45 @@
+//! Diagnose a saved softcpu genome: life bpb, byte-shuffled control, and
+//! informative/neutral/opposite prefix suffix losses (what experience put
+//! into state during a life).
+//!
+//! Run: `cargo run --release --example softcpu_diagnose -- <genome.json> <data.bin>`
+
+use bitlearn::rng::stream_rng;
+use bitlearn::softcpu::{segment_losses, suffix_loss_after_prefix, Genome, Layout, PrefixMode};
+use rand::seq::SliceRandom;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let genome: Genome =
+        serde_json::from_slice(&std::fs::read(&args[1]).expect("read genome")).expect("genome json");
+    let data = std::fs::read(&args[2]).expect("read data");
+    let mut layout = Layout::default();
+    layout.hard_pc = args.iter().any(|s| s == "--hard-pc");
+    layout.fetch_restart = args.iter().any(|s| s == "--fetch-restart");
+    if let Some(i) = args.iter().position(|s| s == "--microsteps") {
+        layout.microsteps = args[i + 1].parse().expect("microsteps");
+    }
+    let window = &data[1_000_000..1_000_000 + 32_768];
+    let bpb = |bytes: &[u8]| {
+        segment_losses(&layout, &genome, bytes, 4096).iter().sum::<f64>() / bytes.len() as f64
+    };
+    let real = bpb(window);
+    let mut shuffled = window.to_vec();
+    shuffled.shuffle(&mut stream_rng(7, 7));
+    let (mut inf, mut neu, mut opp, mut n) = (0.0, 0.0, 0.0, 0.0);
+    for chunk in window.chunks(4096) {
+        inf += suffix_loss_after_prefix(&layout, &genome, chunk, 2048, PrefixMode::Informative);
+        neu += suffix_loss_after_prefix(&layout, &genome, chunk, 2048, PrefixMode::Neutral);
+        opp += suffix_loss_after_prefix(&layout, &genome, chunk, 2048, PrefixMode::Opposite);
+        n += (chunk.len() - 2048) as f64;
+    }
+    println!("life bpb {real:.4} | byte-shuffled {:.4}", bpb(&shuffled));
+    println!(
+        "suffix bpb: informative {:.4} neutral {:.4} (gap {:+.4}) opposite {:.4} (gap {:+.4})",
+        inf / n,
+        neu / n,
+        neu / n - inf / n,
+        opp / n,
+        opp / n - inf / n,
+    );
+}

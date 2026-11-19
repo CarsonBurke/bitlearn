@@ -1,0 +1,492 @@
+//! Constructive witnesses for the soft computer: the machine can count,
+//! loop, and apply one instruction symmetrically across RAM through
+//! computed addressing. These are semantics fixtures, never seeds.
+use bitlearn::softcpu::{
+    run_microsteps, segment_losses, segment_parent_weights, Genome, Instr, Layout, Op, N_OPS,
+    REG_IN, REG_ONE, REG_PRED,
+};
+
+const HI: f32 = 20.0;
+const LO: f32 = -20.0;
+
+fn one_hot(n: usize, i: usize) -> Vec<f32> {
+    (0..n).map(|j| if j == i { HI } else { LO }).collect()
+}
+
+fn instr(layout: &Layout, op: Op, a: usize, b: usize, dst: usize) -> Instr {
+    Instr {
+        op: one_hot(N_OPS, op as usize),
+        a: one_hot(layout.regs, a),
+        b: one_hot(layout.regs, b),
+        dst: one_hot(layout.regs + 1, dst),
+        jump_offset: 0.0,
+        imm: 0.0,
+        imm_mix: LO,
+        jump_bias: LO,
+        jump_coef: 0.0,
+    }
+}
+
+fn genome(layout: &Layout, prog: Vec<Instr>) -> Genome {
+    Genome {
+        prog,
+        init_regs: vec![0.0; layout.regs],
+        init_ram: vec![0.0; layout.ram],
+    }
+}
+
+#[test]
+fn counter_integrates_input() {
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false };
+    // R4 += IN every microstep (single slot, fallthrough wraps to itself).
+    let g = genome(&layout, vec![instr(&layout, Op::Add, 4, REG_IN, 4)]);
+    let mut st = g.initial();
+    st.regs[REG_IN] = 1.0;
+    run_microsteps(&layout, &g, &mut st, 5);
+    assert!((st.regs[4] - 5.0).abs() < 0.05, "counter = {}", st.regs[4]);
+}
+
+#[test]
+fn jump_loops_to_same_slot() {
+    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 1, hard_pc: false, fetch_restart: false };
+    let mut inc = instr(&layout, Op::Add, 4, REG_ONE, 4);
+    inc.jump_bias = HI; // unconditional jump to slot 0
+    let g = genome(
+        &layout,
+        vec![inc, instr(&layout, Op::Mov, REG_ONE, REG_ONE, 5)],
+    );
+    let mut st = g.initial();
+    st.regs[REG_ONE] = 1.0;
+    run_microsteps(&layout, &g, &mut st, 4);
+    // Relative jump targets are soft kernels (nearest slot ~0.98 at L=2),
+    // so the loop leaks ~2% of PC mass per step by definition.
+    assert!((st.regs[4] - 4.0).abs() < 0.25, "loop counter = {}", st.regs[4]);
+    assert!(st.regs[5].abs() < 0.25, "slot 1 leaked too much: {}", st.regs[5]);
+    assert!(st.pc[0] > 0.7, "pc should stay at slot 0: {:?}", st.pc);
+}
+
+#[test]
+fn one_instruction_addresses_any_cell_symmetrically() {
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false };
+    // STORE ram[R5] <- R6, no register write (dst = sink).
+    let store = instr(&layout, Op::Store, 5, 6, layout.regs);
+    let g = genome(&layout, vec![store]);
+    let mut st = g.initial();
+    st.regs[5] = 2.0;
+    st.regs[6] = 7.0;
+    run_microsteps(&layout, &g, &mut st, 1);
+    assert!((st.ram[2] - 7.0).abs() < 0.4, "ram[2] = {}", st.ram[2]);
+    // The *same* instruction now writes a different cell: symmetry comes
+    // from computed addressing, not duplicated code.
+    st.regs[5] = 5.0;
+    st.regs[6] = -3.0;
+    run_microsteps(&layout, &g, &mut st, 1);
+    assert!((st.ram[5] + 3.0).abs() < 0.4, "ram[5] = {}", st.ram[5]);
+    // LOAD R7 <- ram[R5] reads it back.
+    let g2 = genome(&layout, vec![instr(&layout, Op::Load, 5, REG_ONE, 7)]);
+    let mut st2 = st.clone();
+    st2.pc = vec![1.0];
+    run_microsteps(&layout, &g2, &mut st2, 1);
+    assert!((st2.regs[7] + 3.0).abs() < 0.5, "loaded = {}", st2.regs[7]);
+}
+
+#[test]
+fn lag_one_predictor_scores_better_on_constant_bits() {
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false };
+    // PRED <- IN: predict the next bit equals the last revealed bit.
+    let mut g = genome(&layout, vec![instr(&layout, Op::Mov, REG_IN, REG_ONE, REG_PRED)]);
+    g.init_regs[REG_PRED] = 0.5; // only the first bit is unpredicted
+    let constant = segment_losses(&layout, &g, &[0xFF; 16], 16);
+    let alternating = segment_losses(&layout, &g, &[0xAA; 16], 16);
+    assert!(constant[0] < 12.0, "constant-bit loss {}", constant[0]);
+    assert!(alternating[0] > constant[0] * 4.0, "alternating loss {}", alternating[0]);
+}
+
+#[test]
+fn segment_weights_preserve_a_specialist_that_scalar_fitness_kills() {
+    // Specialist wins segment 0 huge, loses segment 1 huge; generalist is
+    // middling at both. Scalar totals (1000 vs 120) would erase the
+    // specialist; equal per-segment budgets keep it fully alive.
+    let losses = vec![vec![0.0, 1000.0], vec![60.0, 60.0]];
+    let w = segment_parent_weights(&losses);
+    assert!((w[0] - w[1]).abs() < 1e-9, "weights {w:?}");
+}
+
+#[test]
+fn random_founders_are_finite() {
+    use bitlearn::rng::stream_rng;
+    use bitlearn::softcpu::sample_genome;
+    let layout = Layout::default();
+    let g = sample_genome(&layout, &mut stream_rng(1, 2));
+    let losses = segment_losses(&layout, &g, &[0x5A; 64], 32);
+    assert!(losses.iter().all(|l| l.is_finite() && *l >= 0.0), "{losses:?}");
+}
+
+#[test]
+fn lag_one_predictor_uses_prefix_experience() {
+    use bitlearn::softcpu::{suffix_loss_after_prefix, PrefixMode};
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false };
+    let mut g = genome(&layout, vec![instr(&layout, Op::Mov, REG_IN, REG_ONE, REG_PRED)]);
+    g.init_regs[REG_PRED] = 0.0;
+    let bytes = [0xFFu8; 16];
+    // Informative prefix sets PRED=1 so the suffix is near-free; a neutral
+    // prefix leaves PRED=0 and the first suffix bit is maximally wrong.
+    let informative = suffix_loss_after_prefix(&layout, &g, &bytes, 8, PrefixMode::Informative);
+    let neutral = suffix_loss_after_prefix(&layout, &g, &bytes, 8, PrefixMode::Neutral);
+    assert!(neutral > informative + 5.0, "informative {informative} neutral {neutral}");
+}
+
+#[test]
+fn hard_pc_founders_are_finite() {
+    // Discrete fetch executes single memory instructions at full weight;
+    // far computed addresses must still yield finite lives (the addressing
+    // kernel is stabilized by its nearest cell).
+    use bitlearn::rng::stream_rng;
+    use bitlearn::softcpu::{sample_genome, segment_losses};
+    let mut layout = Layout::default();
+    layout.hard_pc = true;
+    for i in 0..16 {
+        let g = sample_genome(&layout, &mut stream_rng(9, i));
+        let losses = segment_losses(&layout, &g, &[0xA5; 256], 64);
+        assert!(losses.iter().all(|l| l.is_finite()), "founder {i}: {losses:?}");
+    }
+}
+
+#[test]
+fn duplication_grows_and_relative_loop_still_loops() {
+    use bitlearn::rng::stream_rng;
+    use bitlearn::softcpu::{delete_segment, duplicate_segment};
+    let layout = Layout { regs: 8, ram: 8, prog: 8, microsteps: 1, hard_pc: false, fetch_restart: false };
+    let mut inc = instr(&layout, Op::Add, 4, REG_ONE, 4);
+    inc.jump_bias = HI; // jump_offset 0: loop on self, wherever it sits
+    let mut g = genome(&layout, vec![inc]);
+    let mut st = g.initial();
+    st.regs[REG_ONE] = 1.0;
+    run_microsteps(&layout, &g, &mut st, 3);
+    let before = st.regs[4];
+    assert!(duplicate_segment(&mut g, &mut stream_rng(3, 1), layout.prog));
+    assert_eq!(g.prog.len(), 2);
+    let mut st = g.initial();
+    st.regs[REG_ONE] = 1.0;
+    run_microsteps(&layout, &g, &mut st, 3);
+    assert!((st.regs[4] - before).abs() < 0.1, "{} vs {before}", st.regs[4]);
+    assert!(delete_segment(&mut g, &mut stream_rng(3, 2)));
+    assert_eq!(g.prog.len(), 1);
+    assert!(!delete_segment(&mut g, &mut stream_rng(3, 3)));
+}
+
+#[test]
+fn resume_replays_uninterrupted_trajectory_exactly() {
+    use bitlearn::softcpu::{evolve, EvolveConfig, PopulationCheckpoint};
+    let layout = Layout {
+        regs: 8,
+        ram: 16,
+        prog: 24,
+        microsteps: 2,
+        hard_pc: true,
+        fetch_restart: false,
+    };
+    // 512 B with 128 B windows: the cursor wraps after generation 3, so
+    // the resumed segment must replay the wrap identically.
+    let data: Vec<u8> = (0..512u32)
+        .map(|i| ((i * 31 + i / 7) % 251) as u8)
+        .collect();
+    let base = |resume: Option<PopulationCheckpoint>| EvolveConfig {
+        population: 24,
+        generations: 6,
+        segment_bytes: 32,
+        segments_per_life: 2,
+        trials: 2,
+        sigma: 0.1,
+        mutation_rate: 0.05,
+        dup_rate: 0.2,
+        del_rate: 0.1,
+        seed: 7,
+        life_relabel: false,
+        resume,
+        checkpoint_every: 3,
+    };
+    let mut captured: Option<PopulationCheckpoint> = None;
+    let (pop_full, hist_full) = evolve(
+        &layout,
+        &base(None),
+        &data,
+        &mut |_| {},
+        &mut |ck: &PopulationCheckpoint| {
+            if ck.generation == 3 {
+                captured = Some(ck.clone());
+            }
+        },
+    );
+    let ck = captured.expect("gen-3 checkpoint");
+    assert_eq!(ck.generation, 3);
+    assert_eq!(ck.cursor, 3 * 32 * 2 * 2);
+    // The real resume path is through JSON; round-trip before resuming.
+    let ck: PopulationCheckpoint =
+        serde_json::from_str(&serde_json::to_string(&ck).unwrap()).unwrap();
+    let mut captured_resumed: Option<PopulationCheckpoint> = None;
+    let (pop_resumed, hist_resumed) = evolve(
+        &layout,
+        &base(Some(ck.clone())),
+        &data,
+        &mut |_| {},
+        &mut |c: &PopulationCheckpoint| {
+            if c.generation == 3 {
+                captured_resumed = Some(c.clone());
+            }
+        },
+    );
+    assert_eq!(pop_resumed, pop_full);
+    // Chained resume: the resumed segment re-emits the identical
+    // checkpoint at the replayed generation.
+    assert_eq!(captured_resumed.expect("chained checkpoint"), ck);
+    assert_eq!(hist_resumed.len(), 3);
+    for (r, f) in hist_resumed.iter().zip(&hist_full[3..]) {
+        assert_eq!(r.generation, f.generation);
+        assert_eq!(r.mean_bpb, f.mean_bpb);
+        assert_eq!(r.best_bpb, f.best_bpb);
+        assert_eq!(r.best_segment_bpbs, f.best_segment_bpbs);
+        // Heritability bookkeeping survives the boundary (NaN != NaN).
+        assert_eq!(r.rank_heritability.is_nan(), f.rank_heritability.is_nan());
+        if !r.rank_heritability.is_nan() {
+            assert_eq!(r.rank_heritability, f.rank_heritability);
+            assert_eq!(r.expressed_frac, f.expressed_frac);
+            assert_eq!(r.offspring_median_delta, f.offspring_median_delta);
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "checkpoint config mismatch")]
+fn resume_with_drifted_config_is_rejected() {
+    use bitlearn::softcpu::{evolve, EvolveConfig, PopulationCheckpoint};
+    let layout = Layout {
+        regs: 8,
+        ram: 16,
+        prog: 16,
+        microsteps: 2,
+        hard_pc: true,
+        fetch_restart: false,
+    };
+    let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
+    let cfg = |trials: usize, resume: Option<PopulationCheckpoint>| EvolveConfig {
+        population: 8,
+        generations: 3,
+        segment_bytes: 32,
+        segments_per_life: 2,
+        trials,
+        sigma: 0.1,
+        mutation_rate: 0.05,
+        dup_rate: 0.0,
+        del_rate: 0.0,
+        seed: 7,
+        life_relabel: false,
+        resume,
+        checkpoint_every: 1,
+    };
+    let mut captured: Option<PopulationCheckpoint> = None;
+    evolve(
+        &layout,
+        &cfg(2, None),
+        &data,
+        &mut |_| {},
+        &mut |ck: &PopulationCheckpoint| {
+            if ck.generation == 1 {
+                captured = Some(ck.clone());
+            }
+        },
+    );
+    // Same checkpoint, drifted trials: must refuse, not silently fork.
+    evolve(
+        &layout,
+        &cfg(3, Some(captured.expect("gen-1 checkpoint"))),
+        &data,
+        &mut |_| {},
+        &mut |_: &PopulationCheckpoint| {},
+    );
+}
+
+#[test]
+fn relabel_evolve_replays_through_checkpoint() {
+    use bitlearn::softcpu::{evolve, EvolveConfig, PopulationCheckpoint};
+    let layout = Layout {
+        regs: 8,
+        ram: 16,
+        prog: 24,
+        microsteps: 2,
+        hard_pc: true,
+        fetch_restart: false,
+    };
+    let data: Vec<u8> = (0..512u32)
+        .map(|i| ((i * 31 + i / 7) % 251) as u8)
+        .collect();
+    let base = |resume: Option<PopulationCheckpoint>| EvolveConfig {
+        population: 16,
+        generations: 4,
+        segment_bytes: 32,
+        segments_per_life: 2,
+        trials: 2,
+        sigma: 0.1,
+        mutation_rate: 0.05,
+        dup_rate: 0.0,
+        del_rate: 0.0,
+        seed: 7,
+        life_relabel: true,
+        resume,
+        checkpoint_every: 2,
+    };
+    let mut captured: Option<PopulationCheckpoint> = None;
+    let (pop_full, hist_full) = evolve(
+        &layout,
+        &base(None),
+        &data,
+        &mut |_| {},
+        &mut |ck: &PopulationCheckpoint| {
+            if ck.generation == 2 {
+                captured = Some(ck.clone());
+            }
+        },
+    );
+    assert!(hist_full.iter().all(|h| h.best_bpb.is_finite() && h.mean_bpb.is_finite()));
+    let ck = captured.expect("gen-2 checkpoint");
+    assert!(ck.life_relabel);
+    let ck: PopulationCheckpoint =
+        serde_json::from_str(&serde_json::to_string(&ck).unwrap()).unwrap();
+    let (pop_resumed, _) = evolve(&layout, &base(Some(ck)), &data, &mut |_| {}, &mut |_| {});
+    assert_eq!(pop_resumed, pop_full, "relabeled generations must replay exactly");
+}
+
+#[test]
+fn online_unigram_learner_adapts_from_blank_ram() {
+    use bitlearn::softcpu::{suffix_loss_after_prefix, PrefixMode, REG_ERR};
+    let layout = Layout {
+        regs: 8,
+        ram: 8,
+        prog: 1,
+        microsteps: 1,
+        hard_pc: true,
+        fetch_restart: true,
+    };
+    // 1-instruction online logistic-regression unigram learner:
+    // ram[R4] += 0.5 * REG_ERR, and REG_PRED <- ram[R4].
+    let mut store = instr(&layout, Op::Store, 4, REG_ERR, REG_PRED);
+    store.imm = 0.5;
+    store.imm_mix = HI;
+    let g = genome(&layout, vec![store]);
+    let bytes = [0xFFu8; 64];
+    let informative = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Informative);
+    let neutral = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Neutral);
+    let opposite = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Opposite);
+    assert!(
+        informative < 5.0,
+        "informative suffix loss should be near 0 bits, got {informative}"
+    );
+    assert!(
+        neutral > informative + 12.0,
+        "informative prefix must beat neutral: info={informative}, neutral={neutral}"
+    );
+    assert!(
+        opposite > neutral + 20.0,
+        "opposite prefix must hurt more than neutral: opp={opposite}, neutral={neutral}"
+    );
+}
+
+#[test]
+fn online_markov_context_learner_learns_multi_bit_patterns_over_long_life() {
+    use bitlearn::softcpu::{suffix_loss_after_prefix, PrefixMode, REG_ERR};
+    let layout = Layout {
+        regs: 8,
+        ram: 32,
+        prog: 4,
+        microsteps: 4,
+        hard_pc: true,
+        fetch_restart: true,
+    };
+    // 4-instruction online 5-bit Markov context learner from blank RAM:
+    // [0] STORE sink <- ram[R4] += 0.5 * REG_ERR
+    // [1] ADD   R4   <- R4 + R4       (shift context left, wrapped mod 64)
+    // [2] ADD   R4   <- R4 + REG_IN   (append revealed bit)
+    // [3] LOAD  PRED <- ram[R4]       (predict next bit from new 5-bit context)
+    let mut s0 = instr(&layout, Op::Store, 4, REG_ERR, layout.regs);
+    s0.imm = 0.5;
+    s0.imm_mix = HI;
+    let s1 = instr(&layout, Op::Add, 4, 4, 4);
+    let s2 = instr(&layout, Op::Add, 4, REG_IN, 4);
+    let s3 = instr(&layout, Op::Load, 4, REG_ONE, REG_PRED);
+    let g = genome(&layout, vec![s0, s1, s2, s3]);
+    // 8192 bytes of repeating 0x3C (00111100): balanced 50% ones / 50% zeros
+    // so any unigram learner gets 8.0 bpb, whereas a 5-bit context learner
+    // predicts every transition after the prefix.
+    let bytes = vec![0x3Cu8; 8192];
+    let informative = suffix_loss_after_prefix(&layout, &g, &bytes, 4096, PrefixMode::Informative);
+    let neutral = suffix_loss_after_prefix(&layout, &g, &bytes, 4096, PrefixMode::Neutral);
+    let info_bpb = informative / 4096.0;
+    let neutral_bpb = neutral / 4096.0;
+    assert!(
+        info_bpb < 0.01,
+        "5-bit context learner should compress 0x3C stream to <0.01 bpb after prefix, got {info_bpb}"
+    );
+    assert!(
+        neutral_bpb > info_bpb + 0.035,
+        "informative prefix must beat neutral on 8 KiB life: info_bpb={info_bpb}, neutral_bpb={neutral_bpb}"
+    );
+}
+
+#[test]
+fn relabeled_window_permutes_each_life_independently() {
+    use bitlearn::softcpu::{life_permutation, relabeled_window};
+    let window: Vec<u8> = (0..512u32).map(|i| (i % 256) as u8).collect();
+    let out = relabeled_window(7, 3, &window, 256);
+    assert_eq!(out.len(), window.len());
+    // Each life is a bijection of its source bytes (multiset preserved).
+    for life in 0..2 {
+        let mut a: Vec<u8> = window[life * 256..(life + 1) * 256].to_vec();
+        let mut b: Vec<u8> = out[life * 256..(life + 1) * 256].to_vec();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "life {life} must preserve the byte multiset");
+    }
+    let p0 = life_permutation(7, 3, 0);
+    let p1 = life_permutation(7, 3, 1);
+    assert_ne!(p0, p1, "independent lives need independent permutations");
+    assert_eq!(p0, life_permutation(7, 3, 0), "permutation must replay exactly");
+    let mut seen = [false; 256];
+    for &v in &p0 {
+        assert!(!seen[v as usize], "permutation must be bijective");
+        seen[v as usize] = true;
+    }
+}
+
+#[test]
+fn online_context_learner_survives_byte_relabeling() {
+    use bitlearn::softcpu::{relabeled_window, suffix_loss_after_prefix, PrefixMode, REG_ERR};
+    let layout = Layout {
+        regs: 8,
+        ram: 32,
+        prog: 4,
+        microsteps: 4,
+        hard_pc: true,
+        fetch_restart: true,
+    };
+    let mut s0 = instr(&layout, Op::Store, 4, REG_ERR, layout.regs);
+    s0.imm = 0.5;
+    s0.imm_mix = HI;
+    let s1 = instr(&layout, Op::Add, 4, 4, 4);
+    let s2 = instr(&layout, Op::Add, 4, REG_IN, 4);
+    let s3 = instr(&layout, Op::Load, 4, REG_ONE, REG_PRED);
+    let g = genome(&layout, vec![s0, s1, s2, s3]);
+    // A repeated byte stays a repeated byte under any relabeling, so the
+    // context learner must still acquire it within the life while a
+    // fitted identity for 0x3C would be destroyed.
+    let bytes = vec![0x3Cu8; 8192];
+    let relabeled = relabeled_window(11, 0, &bytes, bytes.len());
+    assert!(relabeled.iter().all(|&b| b == relabeled[0]), "repeated byte must stay repeated");
+    let informative = suffix_loss_after_prefix(&layout, &g, &relabeled, 4096, PrefixMode::Informative);
+    let neutral = suffix_loss_after_prefix(&layout, &g, &relabeled, 4096, PrefixMode::Neutral);
+    let info_bpb = informative / 4096.0;
+    assert!(info_bpb < 0.01, "relabeled context learner bpb {info_bpb}");
+    assert!(
+        neutral / 4096.0 > info_bpb + 0.035,
+        "relabeled learner must still need its prefix"
+    );
+}
