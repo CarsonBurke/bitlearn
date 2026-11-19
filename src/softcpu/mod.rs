@@ -1156,6 +1156,14 @@ fn simd_microstep<const W: usize>(
     None
 }
 
+#[inline(always)]
+fn push_in_bit<const W: usize>(reg_in: &mut [f32; W], bit: f32) {
+    for k in (1..W).rev() {
+        reg_in[k] = reg_in[k - 1];
+    }
+    reg_in[0] = bit;
+}
+
 fn segment_losses_trials_simd<const W: usize>(
     layout: &Layout,
     genome: &Genome,
@@ -1256,20 +1264,18 @@ fn segment_losses_trials_simd<const W: usize>(
                         last_log2_1mp = (1.0 - last_p).log2();
                     }
                     loss -= if bit == 1.0 { last_log2_p } else { last_log2_1mp };
-                    regs[REG_IN] = [bit; W];
+                    push_in_bit(&mut regs[REG_IN], bit);
                     regs[REG_ERR] = [bit - last_p as f32; W];
                 } else if k <= W {
-                    let mut in_vec = [0.0f32; W];
                     let mut err_vec = [0.0f32; W];
                     for m in 0..k {
                         let bi = bit_idx + m;
                         let bit = ((chunk[bi >> 3] >> (7 - (bi & 7))) & 1) as f32;
                         let p = (sigmoid(regs[REG_PRED][m]) as f64).clamp(1e-6, 1.0 - 1e-6);
                         loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
-                        in_vec[m] = bit;
+                        push_in_bit(&mut regs[REG_IN], bit);
                         err_vec[m] = bit - p as f32;
                     }
-                    regs[REG_IN] = in_vec;
                     regs[REG_ERR] = err_vec;
                 } else {
                     // Unbounded RAM-backed chunk emission: read `k` logits from
@@ -1345,7 +1351,7 @@ fn segment_losses_trials_simd<const W: usize>(
                         last_log2_1mp = (1.0 - last_p).log2();
                     }
                     loss -= if bit == 1.0 { last_log2_p } else { last_log2_1mp };
-                    regs[REG_IN] = [bit; W];
+                    push_in_bit(&mut regs[REG_IN], bit);
                     regs[REG_ERR] = [bit - last_p as f32; W];
                     regs[REG_ONE] = [1.0; W];
                     if fetch_restart {
@@ -1450,7 +1456,6 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
         let mut bit_idx = 0usize;
         while bit_idx < total_bits {
             let k = emit_width.min(total_bits - bit_idx);
-            let mut in_vec = [0.0f32; W];
             let mut err_vec = [0.0f32; W];
             let tail_start = k.saturating_sub(W);
             for m in 0..k {
@@ -1480,15 +1485,13 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
                     (bit, bit - p as f32)
                 };
                 if m >= tail_start {
-                    in_vec[m - tail_start] = input;
                     err_vec[m - tail_start] = err;
                 }
+                push_in_bit(&mut regs[REG_IN], input);
             }
             if k == 1 {
-                regs[REG_IN] = [in_vec[0]; W];
                 regs[REG_ERR] = [err_vec[0]; W];
             } else {
-                regs[REG_IN] = in_vec;
                 regs[REG_ERR] = err_vec;
             }
             regs[REG_ONE] = [1.0; W];
@@ -1534,7 +1537,7 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
             } else {
                 (bit, bit - p as f32)
             };
-            regs[REG_IN] = [input; W];
+            push_in_bit(&mut regs[REG_IN], input);
             regs[REG_ERR] = [err; W];
             regs[REG_ONE] = [1.0; W];
             if layout.fetch_restart {
