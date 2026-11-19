@@ -6,7 +6,7 @@
 
 use bitlearn::rng::stream_rng;
 use bitlearn::softcpu::{
-    relabeled_window, segment_losses, suffix_loss_after_prefix, Genome, Layout, PrefixMode,
+    relabeled_window, suffix_loss_after_prefix, Genome, Layout, PrefixMode,
 };
 use rand::seq::SliceRandom;
 
@@ -48,12 +48,18 @@ fn main() {
         raw
     };
     let bpb = |bytes: &[u8]| {
-        let scored = if layout.study_steps > 0 && bytes.len() > 4096 {
-            bytes.len() - 4096
+        let seg = 1024usize;
+        let life = 4096usize;
+        let n_lives = bytes.len() / life;
+        let scored = if layout.study_steps > 0 {
+            n_lives * (life - seg)
         } else {
             bytes.len()
         };
-        segment_losses(&layout, &genome, bytes, 4096).iter().sum::<f64>() / scored as f64
+        bitlearn::softcpu::segment_losses_trials(&layout, &genome, bytes, seg, life)
+            .iter()
+            .sum::<f64>()
+            / scored as f64
     };
     let real = bpb(window);
     let mut shuffled = window.to_vec();

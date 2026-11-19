@@ -254,8 +254,8 @@ fn format_program(g: &bitlearn::softcpu::Genome) -> String {
     };
     let rn = |r: usize| -> String {
         match r {
-            0 => "PRED".to_string(),
-            1 => "IN".to_string(),
+            0 => "IN".to_string(),
+            1 => "PRED".to_string(),
             2 => "ERR".to_string(),
             3 => "ONE".to_string(),
             n => format!("R{n}"),
