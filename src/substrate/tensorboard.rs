@@ -19,12 +19,15 @@ pub struct ExportArgs {
     pub log_dir: PathBuf,
 }
 
-const SCALARS: [(&str, &str); 12] = [
+const SCALARS: [(&str, &str); 11] = [
     ("train_best_bpb", "fitness/best_bpb"),
     ("train_mean_bpb", "fitness/mean_bpb"),
     ("train_median_bpb", "fitness/median_bpb"),
     ("population", "population/size"),
-    ("mean_site_variance", "state/mean_site_variance"),
+    (
+        "mean_initial_bit_variance",
+        "state/mean_initial_bit_variance",
+    ),
     (
         "evidence_windows_per_candidate",
         "evidence/windows_per_candidate",
@@ -32,7 +35,6 @@ const SCALARS: [(&str, &str); 12] = [
     ("scored_bytes_per_candidate", "evidence/bytes_per_candidate"),
     ("evaluated_bytes", "compute/evaluated_bytes"),
     ("mutation_dose", "birth/mutation_events"),
-    ("copied_sites", "birth/copied_sites"),
     ("elapsed_seconds", "time/elapsed_seconds"),
     ("round_seconds", "time/round_seconds"),
 ];
@@ -79,19 +81,15 @@ impl MetricRow {
         for (value, (key, _)) in scalars.iter_mut().zip(SCALARS) {
             *value = scalar(row, key)?;
         }
-        let (work_key, work_tag, throughput_tag) = match schema {
-            1 => (
-                "block_updates",
-                "compute/block_updates",
-                "compute/block_updates_per_second",
-            ),
-            2 | 3 => (
-                "site_steps",
-                "compute/site_steps",
-                "compute/site_steps_per_second",
-            ),
-            _ => anyhow::bail!("unsupported substrate metric schema"),
-        };
+        ensure!(
+            schema == super::runner::SCHEMA,
+            "unsupported substrate metric schema"
+        );
+        let (work_key, work_tag, throughput_tag) = (
+            "gate_evaluations",
+            "compute/gate_evaluations",
+            "compute/gate_evaluations_per_second",
+        );
         let work = scalar(row, work_key)?;
         let selected = scalar(row, "best_bpb")?;
         let selection_tag = match row["best_selection_source"].as_str() {
@@ -193,7 +191,7 @@ pub(super) fn replay(log_dir: &Path, rows: &[MetricRow]) -> Result<TbLogger> {
 
 /// Export only the journal prefix committed by latest (or the first initial
 /// checkpoint). This projection deliberately does not require the current model
-/// implementation: plotting an older run is not replaying it under new physics.
+/// implementation: projecting metrics does not execute the saved program.
 pub fn export(args: ExportArgs) -> Result<()> {
     let latest = args.run_dir.join("latest.json");
     let checkpoint = if latest.try_exists()? {
@@ -203,7 +201,7 @@ pub fn export(args: ExportArgs) -> Result<()> {
     };
     let footer: Value = serde_json::from_reader(File::open(checkpoint)?)?;
     ensure!(
-        matches!(footer["schema"].as_u64(), Some(1 | 2 | 3))
+        footer["schema"].as_u64() == Some(super::runner::SCHEMA as u64)
             && footer["kind"].as_str() == Some("substrate_checkpoint"),
         "unsupported substrate checkpoint"
     );

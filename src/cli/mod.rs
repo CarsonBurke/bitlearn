@@ -19,7 +19,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Evolve initial particle occupancies in a homogeneous soft-sphere lattice gas (CUDA only).
+    /// Evolve Boolean gate programs with causal prediction feedback and writable bit memory (CUDA only).
     Substrate(bitlearn::substrate::runner::RunArgs),
     /// Resume the latest complete substrate generation.
     SubstrateResume {
@@ -35,7 +35,7 @@ enum Command {
         #[arg(long)]
         data: PathBuf,
     },
-    /// Verify physics and export real CUDA trajectories and paired causal diagnostics.
+    /// Verify digital-program semantics and export CUDA traces and paired causal diagnostics.
     SubstrateDiagnose(bitlearn::substrate::diagnostics::DiagnoseArgs),
     /// Backfill a committed substrate journal into a dedicated TensorBoard run.
     SubstrateTensorboard(bitlearn::substrate::tensorboard::ExportArgs),

@@ -1,72 +1,149 @@
-//! Standalone playback of captured substrate states; no simulation runs in the viewer.
-
+//! Standalone playback of CUDA-captured Boolean program states.
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
-use super::{Boundary, Shape};
+use super::{fill_feedback, validate_genome, validate_state, Genome, Layout, State, MODEL};
 
 const TEMPLATE: &str = include_str!("viewer.html");
 const TRACE_MARKER: &str = "__SUBSTRATE_TRACE_JSON__";
-const MAX_JS_INTEGER: u64 = 9_007_199_254_740_991;
 
-/// Export a validated trace without replacing an existing file.
-///
-/// Values and optional paired_values are exact particle occupancy words.
-/// Differences are derived from observables, never by subtracting word masks.
+/// Validate complete topology and captured transitions, then write an offline viewer.
+/// No existing export is replaced. Gate inspection is not production inference.
 pub fn write_html(path: &Path, trace: &Value) -> Result<()> {
     ensure!(
-        trace["schema"].as_u64() == Some(3),
-        "unsupported substrate trace schema"
+        trace["schema"].as_u64() == Some(5) && trace["kind"].as_str() == Some("substrate_trace"),
+        "unsupported substrate trace schema/kind"
     );
+    let layout: Layout =
+        serde_json::from_value(trace["layout"].clone()).context("invalid trace layout")?;
+    let genome: Genome =
+        serde_json::from_value(trace["genome"].clone()).context("invalid trace genome")?;
+    validate_genome(&layout, &genome)?;
     ensure!(
-        trace["kind"].as_str() == Some("substrate_trace"),
-        "not a substrate trace"
-    );
-    let shape: Shape =
-        serde_json::from_value(trace["shape"].clone()).context("invalid substrate trace shape")?;
-    shape.validate()?;
-    ensure!(
-        shape.volume() as u64 <= MAX_JS_INTEGER,
-        "shape volume exceeds exact browser integer range"
-    );
-    let boundary: Boundary = serde_json::from_value(trace["boundary"].clone())
-        .context("invalid substrate trace boundary")?;
-    boundary.validate(&shape)?;
-    ensure!(
-        trace["metadata"].is_object(),
-        "trace metadata must be an object"
+        trace["metadata"]["model"].as_str() == Some(MODEL),
+        "unsupported trace model"
     );
     let frames = trace["frames"]
         .as_array()
         .context("trace frames must be an array")?;
-    ensure!(!frames.is_empty(), "trace must contain at least one frame");
-    let mut previous_step = 0;
-    for (index, frame) in frames.iter().enumerate() {
-        let step = frame["step"]
-            .as_u64()
-            .with_context(|| format!("frame {index}: invalid step"))?;
+    ensure!(
+        !frames.is_empty(),
+        "trace must contain at least one transition"
+    );
+    let mut previous = vec![genome.initial(); 3];
+    let names = ["informative", "neutral_prefix", "opposite_prefix"];
+    for (bit, frame) in frames.iter().enumerate() {
         ensure!(
-            step <= MAX_JS_INTEGER,
-            "frame {index}: step exceeds exact browser integer range"
+            frame["bit"].as_u64() == Some(bit as u64),
+            "trace must capture consecutive bits beginning at zero"
         );
         ensure!(
-            step >= previous_step,
-            "frame {index}: steps must not decrease"
+            matches!(frame["target"].as_u64(), Some(0 | 1)),
+            "invalid trace target"
         );
-        previous_step = step;
-        validate_samples(frame.get("values"), &shape, "values", index)?;
-        if frame.get("paired_values").is_some() {
-            validate_samples(frame.get("paired_values"), &shape, "paired_values", index)?;
+        ensure!(
+            frame["scored"].is_boolean(),
+            "missing score interval marker"
+        );
+        let conditions = frame["conditions"]
+            .as_array()
+            .context("frame conditions must be an array")?;
+        ensure!(
+            conditions.len() == names.len(),
+            "trace must contain all three feedback conditions"
+        );
+        for (i, condition) in conditions.iter().enumerate() {
+            ensure!(
+                condition["name"].as_str() == Some(names[i]),
+                "incorrect feedback condition order"
+            );
+            let before: State = serde_json::from_value(condition["before"].clone())
+                .context("invalid pre-reveal state")?;
+            let after: State = serde_json::from_value(condition["after"].clone())
+                .context("invalid post-reveal state")?;
+            validate_state(&layout, &before)?;
+            validate_state(&layout, &after)?;
+            ensure!(
+                before == previous[i],
+                "captured trajectory is discontinuous"
+            );
+            let valid = condition["valid"]
+                .as_bool()
+                .context("missing feedback validity")?;
+            let outcome = if valid {
+                let value = condition["revealed_input"]
+                    .as_u64()
+                    .context("missing revealed input")?;
+                ensure!(value <= 1, "revealed input is not a bit");
+                value != 0
+            } else {
+                ensure!(
+                    condition["revealed_input"].is_null(),
+                    "neutral trace exposes a revealed input"
+                );
+                false
+            };
+            let ports: Vec<u8> = serde_json::from_value(condition["ports"].clone())
+                .context("invalid feedback ports")?;
+            let mut expected = vec![0; layout.port_count()];
+            fill_feedback(&layout, &mut expected, before.prediction, outcome, valid);
+            ensure!(
+                ports == expected,
+                "captured feedback does not match prediction/input/valid"
+            );
+            let residual = if valid {
+                (outcome as i64) * (1i64 << (layout.prediction_bits + 1))
+                    - (2 * before.prediction as i64 + 1)
+            } else {
+                0
+            };
+            ensure!(
+                condition["error_numerator"].as_i64() == Some(residual),
+                "incorrect feedback error numerator"
+            );
+            let values: Vec<u8> = serde_json::from_value(condition["gate_values"].clone())
+                .context("invalid gate values")?;
+            ensure!(values.len() == layout.gates, "missing gate values");
+            let mut wires = Vec::with_capacity(layout.wire_count());
+            wires.extend_from_slice(&before.bits);
+            wires.extend_from_slice(&ports);
+            for (gate, value) in genome.gates.iter().zip(&values) {
+                let index = wires[gate.sources[0] as usize]
+                    | (wires[gate.sources[1] as usize] << 1)
+                    | (wires[gate.sources[2] as usize] << 2);
+                ensure!(
+                    *value == (gate.table >> index) & 1,
+                    "captured gate value disagrees with truth table"
+                );
+                wires.push(*value);
+            }
+            ensure!(
+                genome
+                    .next_state
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &source)| after.bits[index] == wires[source as usize]),
+                "post-reveal memory disagrees with routing"
+            );
+            let prediction = genome
+                .outputs
+                .iter()
+                .enumerate()
+                .fold(0u32, |q, (index, &source)| {
+                    q | ((wires[source as usize] as u32) << index)
+                });
+            ensure!(
+                prediction == after.prediction,
+                "post-reveal prediction disagrees with routing"
+            );
+            previous[i] = after;
         }
     }
-
-    // Escaping '<' prevents embedded data (including metadata) closing the script
-    // element. Escape the other HTML-sensitive characters and JS line separators
-    // too; JSON.parse reconstructs their original values without HTML parsing.
+    // Prevent embedded metadata from closing the JSON script element.
     let json = serde_json::to_string(trace)?
         .replace('&', "\\u0026")
         .replace('<', "\\u003c")
@@ -82,7 +159,7 @@ pub fn write_html(path: &Path, trace: &Value) -> Result<()> {
         .open(path)
         .with_context(|| {
             format!(
-                "cannot create viewer {} (existing files are not replaced)",
+                "cannot create viewer {} (existing exports are never replaced)",
                 path.display()
             )
         })?;
@@ -91,28 +168,4 @@ pub fn write_html(path: &Path, trace: &Value) -> Result<()> {
     file.write_all(after.as_bytes())?;
     file.flush()
         .with_context(|| format!("cannot finish viewer {}", path.display()))
-}
-
-fn validate_samples(
-    samples: Option<&Value>,
-    shape: &Shape,
-    name: &str,
-    frame: usize,
-) -> Result<()> {
-    let samples = samples
-        .and_then(Value::as_array)
-        .with_context(|| format!("frame {frame}: {name} must be an array"))?;
-    let volume = shape.volume();
-    ensure!(
-        samples.len() == volume,
-        "frame {frame}: {name} length {} does not match shape volume {volume}",
-        samples.len()
-    );
-    for (site, value) in samples.iter().enumerate() {
-        match value.as_u64() {
-            Some(mask) if mask & !shape.valid_mask() == 0 => {}
-            _ => bail!("frame {frame}: {name}[{site}] must be an integer occupancy mask using only this shape's channels"),
-        }
-    }
-    Ok(())
 }

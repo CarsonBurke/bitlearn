@@ -63,30 +63,39 @@ impl Fixture {
     }
 
     fn run(&self, dir: &str, generations: &str, development: bool) {
+        self.run_layout(dir, generations, development, "16", "12");
+    }
+
+    fn run_layout(
+        &self,
+        dir: &str,
+        generations: &str,
+        development: bool,
+        gates: &str,
+        state_bits: &str,
+    ) {
         let mut args = vec![
             "substrate",
             "--train",
             "train.bin",
             "--run-dir",
             dir,
-            "--dimensions",
-            "2",
-            "--side",
-            "3",
+            "--gates",
+            gates,
+            "--state-bits",
+            state_bits,
+            "--prediction-bits",
+            "6",
             "--population",
             "4",
             "--window-bytes",
             "5",
             "--trials",
             "3",
-            "--steps-per-bit",
-            "1",
             "--generations",
             generations,
-            "--mutation-sites",
+            "--mutation-events",
             "3",
-            "--spatial-copy-probability",
-            "1",
             "--seed",
             "71",
             "--time-limit-seconds",
@@ -176,20 +185,17 @@ fn resume_preserves_equal_evidence_births_rng_and_isolated_sources() {
     );
     assert_eq!(full.train_cursor, split.train_cursor);
     assert_eq!(full.evaluated_bytes, split.evaluated_bytes);
-    assert_eq!(full.site_steps, split.site_steps);
+    assert_eq!(full.gate_evaluations, split.gate_evaluations);
     assert_eq!(
-        full.site_steps,
-        full.evaluated_bytes * 8 * full.boundary.steps_per_bit as u64 * full.shape.volume() as u64
+        full.gate_evaluations,
+        full.evaluated_bytes * 8 * full.layout.gates as u64
     );
     assert_eq!(full.mutation_dose, split.mutation_dose);
-    assert_eq!(full.copied_sites, split.copied_sites);
     assert_eq!(split.generation, 3);
     assert_eq!(split.mutation_dose, 3 * 4 * 3);
-    assert!(split
-        .population
-        .iter()
-        .flat_map(|p| &p.state)
-        .all(|mask| mask & !split.shape.valid_mask() == 0));
+    for individual in &split.population {
+        bitlearn::substrate::validate_genome(&split.layout, &individual.genome).unwrap();
+    }
     for p in &split.population {
         assert_eq!(p.trials, 3);
         assert_eq!(p.scored_bytes, 13);
@@ -204,6 +210,51 @@ fn resume_preserves_equal_evidence_births_rng_and_isolated_sources() {
         .collect();
     assert_eq!(evidence, [15, 13, 15, 13]);
     assert_eq!(split.best.selection_source, "development");
+}
+
+#[test]
+#[ignore = "requires real CUDA; run through mlq with BITLEARN_REQUIRE_CUDA=1"]
+fn larger_program_births_and_checkpoint_replay_preserve_scoring() {
+    queued_cuda();
+    let f = Fixture::new();
+    f.run_layout("continuous", "2", false, "257", "129");
+    f.run_layout("split", "1", false, "257", "129");
+    success(f.command(&[
+        "substrate-resume",
+        "--run-dir",
+        "split",
+        "--additional-generations",
+        "1",
+    ]));
+    let full = f.snapshot("continuous");
+    let split = f.snapshot("split");
+    assert_eq!(population(&full), population(&split));
+    assert_eq!(full.mutation_dose, split.mutation_dose);
+    let bytes = fs::read(f.0.join("train.bin")).unwrap();
+    for individual in &split.population {
+        bitlearn::substrate::validate_genome(&split.layout, &individual.genome).unwrap();
+        // Reconstruct generation two's three fresh windows. CPU rescoring
+        // catches truncated program or memory addressing in device/checkpoint paths.
+        let mut cursor = 5;
+        let mut loss = 0.0;
+        let mut scored = 0;
+        for _ in 0..3 {
+            let end = (cursor + 5).min(bytes.len());
+            let window = &bytes[cursor..end];
+            let request = ScoreRequest {
+                neutral_prefix_bits: 0,
+                score_start_bit: 0,
+                score_end_bit: window.len() * 8,
+                capture_terminal: false,
+            };
+            loss += score_reference(&split.layout, &individual.genome, window, window, &request)
+                .unwrap()
+                .0;
+            scored += window.len();
+            cursor = if end == bytes.len() { 0 } else { end };
+        }
+        assert!((individual.train_bpb - loss / scored as f64).abs() < 1e-10);
+    }
 }
 
 #[test]
@@ -223,7 +274,7 @@ fn development_selects_exports_without_changing_reproduction() {
         .min_by(|a, b| a.train_bpb.total_cmp(&b.train_bpb))
         .unwrap();
     assert_eq!(train.best.bpb, current_winner.train_bpb);
-    assert_eq!(train.best.individual.state, current_winner.state);
+    assert_eq!(train.best.individual.genome, current_winner.genome);
     assert_eq!(train.best.generation, train.generation);
     assert_eq!(dev.best.selection_source, "development");
     assert_eq!(dev.best.scored_bytes, 11);
@@ -252,7 +303,7 @@ fn recovery_discards_uncommitted_rounds_and_repairs_best_export() {
         serde_json::to_value(&expected.best).unwrap(),
         serde_json::to_value(&recovered.best).unwrap()
     );
-    assert_eq!(recovered.site_steps, expected.site_steps);
+    assert_eq!(recovered.gate_evaluations, expected.gate_evaluations);
     assert_eq!(
         fs::read(f.0.join("run/latest.json")).unwrap(),
         fs::read(f.0.join("run/best.json")).unwrap()
@@ -276,8 +327,12 @@ fn incompatible_checkpoints_corrupt_sources_and_metrics_fail_without_committing(
     let metrics = fs::read(f.0.join("run/metrics.jsonl")).unwrap();
     let source = fs::read(f.0.join("run/sources/train.bin")).unwrap();
     let mut changed: Value = serde_json::from_slice(&snapshot).unwrap();
-    changed["population"][0]["state"][0] =
-        serde_json::json!(changed["population"][0]["state"][0].as_u64().unwrap() ^ 1);
+    changed["population"][0]["genome"]["initial_state"][0] = serde_json::json!(
+        changed["population"][0]["genome"]["initial_state"][0]
+            .as_u64()
+            .unwrap()
+            ^ 1
+    );
     fs::write(
         f.0.join("run/latest.json"),
         serde_json::to_vec(&changed).unwrap(),
@@ -289,7 +344,7 @@ fn incompatible_checkpoints_corrupt_sources_and_metrics_fail_without_committing(
         "integrity digest mismatch",
     );
     assert_eq!(before, f.committed_files("run"));
-    for schema in [1, 2] {
+    for schema in [1, 2, 3] {
         changed["schema"] = serde_json::json!(schema);
         fs::write(
             f.0.join("run/latest.json"),
@@ -302,7 +357,7 @@ fn incompatible_checkpoints_corrupt_sources_and_metrics_fail_without_committing(
         );
     }
     let mut invalid: Snapshot = serde_json::from_slice(&snapshot).unwrap();
-    invalid.population[0].state[0] |= 1u64 << invalid.shape.channel_count();
+    invalid.population[0].genome.gates[0].sources[0] = invalid.layout.wire_count() as u32;
     let mut payload = serde_json::to_value(&invalid).unwrap();
     payload.as_object_mut().unwrap().remove("state_sha256");
     invalid.state_sha256 = format!(
@@ -317,7 +372,7 @@ fn incompatible_checkpoints_corrupt_sources_and_metrics_fail_without_committing(
     let before = f.committed_files("run");
     failed(
         f.command(&["substrate-resume", "--run-dir", "run"]),
-        "invalid particle channel",
+        "invalid forward gate source",
     );
     assert_eq!(before, f.committed_files("run"));
     fs::write(f.0.join("run/latest.json"), &snapshot).unwrap();
@@ -441,12 +496,11 @@ fn frozen_evaluation_is_read_only_byte_weighted_and_rejects_source_leakage() {
         .chunks(snapshot.args.window_bytes)
         .map(|chunk| {
             score_reference(
-                &snapshot.shape,
-                &snapshot.best.individual.state,
+                &snapshot.layout,
+                &snapshot.best.individual.genome,
                 chunk,
                 chunk,
                 &ScoreRequest {
-                    boundary: snapshot.boundary.clone(),
                     neutral_prefix_bits: 0,
                     score_start_bit: 0,
                     score_end_bit: chunk.len() * 8,
@@ -477,10 +531,16 @@ fn invalid_substrate_arguments_do_not_create_run_directories() {
     let f = Fixture::new();
     for option in [
         ["--trials", "0"],
-        ["--side", "1"],
-        ["--mutation-sites", "0"],
-        ["--spatial-copy-probability", "NaN"],
-        ["--phases-per-bit", "1"],
+        ["--gates", "0"],
+        ["--state-bits", "0"],
+        ["--prediction-bits", "0"],
+        ["--prediction-bits", "32"],
+        ["--mutation-events", "0"],
+        ["--dimensions", "2"],
+        ["--side", "2"],
+        ["--steps-per-bit", "1"],
+        ["--mutation-sites", "1"],
+        ["--spatial-copy-probability", "0"],
     ] {
         failed(
             f.command(&[
@@ -500,45 +560,78 @@ fn invalid_substrate_arguments_do_not_create_run_directories() {
 
 #[test]
 #[ignore = "requires real CUDA; run through mlq with BITLEARN_REQUIRE_CUDA=1"]
-fn paired_diagnostics_require_and_report_a_realized_intervention() {
+fn paired_diagnostics_report_causal_memory_and_prediction_transitions() {
     queued_cuda();
     let f = Fixture::new();
-    failed(
-        f.command(&[
-            "substrate-diagnose",
-            "--particle",
-            "99",
-            "--report",
-            "invalid-particle.json",
-        ]),
-        "invalid particle channel",
+    f.run("run", "0", false);
+    let mut snapshot = f.snapshot("run");
+    // A diagnostic fixture, never an evolutionary founder: route the revealed
+    // outcome directly into next memory and prediction to expose causal timing.
+    let outcome_wire = snapshot.layout.state_bits as u32 + 3;
+    snapshot.best.individual.genome.initial_state.fill(0);
+    snapshot
+        .best
+        .individual
+        .genome
+        .next_state
+        .fill(outcome_wire);
+    snapshot.best.individual.genome.outputs.fill(outcome_wire);
+    let mut payload = serde_json::to_value(&snapshot).unwrap();
+    payload.as_object_mut().unwrap().remove("state_sha256");
+    snapshot.state_sha256 = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).unwrap())
     );
-    assert!(!f.0.join("invalid-particle.json").exists());
+    fs::write(
+        f.0.join("causal.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+    let before = f.committed_files("run");
     success(f.command(&[
         "substrate-diagnose",
-        "--particle",
-        "1",
-        "--steps",
-        "1",
-        "--frame-every",
-        "1",
+        "--checkpoint",
+        "causal.json",
+        "--trace-bits",
+        "4",
         "--report",
         "paired.json",
     ]));
     let trace: Value = serde_json::from_slice(&fs::read(f.0.join("paired.json")).unwrap()).unwrap();
-    let particle = trace["metadata"]["paired_particle"].as_u64().unwrap();
-    let site = trace["metadata"]["paired_perturbation_site"]
-        .as_u64()
-        .unwrap() as usize;
-    let before = trace["frames"][0]["values"][site].as_u64().unwrap();
-    let after = trace["frames"][0]["paired_values"][site].as_u64().unwrap();
-    assert_eq!(before ^ after, 1u64 << particle);
-    assert_eq!(trace["metadata"]["paired_before_mask"], before);
-    assert_eq!(trace["metadata"]["paired_after_mask"], after);
-    let expected_delta = if after & (1u64 << particle) != 0 {
-        1
-    } else {
-        -1
+    assert_eq!(trace["schema"], 5);
+    let frames = trace["frames"].as_array().unwrap();
+    let condition = |frame: usize, name: &str| {
+        frames[frame]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|condition| condition["name"] == name)
+            .unwrap()
     };
-    assert_eq!(trace["metadata"]["paired_delta_occupancy"], expected_delta);
+    let informative = condition(0, "informative");
+    let opposite = condition(0, "opposite_prefix");
+    assert_eq!(informative["before"], opposite["before"]);
+    assert_eq!(informative["probability"], opposite["probability"]);
+    assert_ne!(informative["revealed_input"], opposite["revealed_input"]);
+    assert_ne!(informative["after"]["bits"], opposite["after"]["bits"]);
+    assert_ne!(
+        informative["after"]["prediction"],
+        opposite["after"]["prediction"]
+    );
+    for frame in frames {
+        for condition in frame["conditions"].as_array().unwrap() {
+            let mut expected: bitlearn::substrate::State =
+                serde_json::from_value(condition["before"].clone()).unwrap();
+            bitlearn::substrate::transition_reference(
+                &snapshot.layout,
+                &snapshot.best.individual.genome,
+                &mut expected,
+                condition["revealed_input"].as_u64().unwrap_or(0) != 0,
+                condition["valid"].as_bool().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(serde_json::to_value(expected).unwrap(), condition["after"]);
+        }
+    }
+    assert_eq!(before, f.committed_files("run"));
 }

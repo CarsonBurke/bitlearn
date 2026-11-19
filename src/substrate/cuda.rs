@@ -1,6 +1,5 @@
-//! GPU-only substrate execution. Small worlds run fused in shared memory;
-//! larger worlds retain two particle-mask fields on device between launches.
-
+//! GPU-only Boolean-program lives: one fused block per genome, with shared or
+//! global wire arenas and precomputed parallel gate levels. No inference fallback.
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -10,55 +9,42 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 
-use super::{validate_state, BatchScore, ScoreRequest, Shape};
+use super::{
+    circuit_levels, validate_genome, validate_state, BatchScore, Genome, Layout, ScoreRequest,
+    State,
+};
 
 const MODULE: &str = "bitlearn_substrate";
-const FUNCTIONS: &[&str] = &[
-    "substrate_advance_shared",
-    "substrate_score_shared",
-    "substrate_advance_global",
-    "substrate_observe_reveal",
-];
+const FUNCTIONS: &[&str] = &["substrate_shared", "substrate_global"];
 const THREADS: u32 = 256;
 
-/// Must match kernels/substrate.cu, including explicit trailing padding.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct KernelConfig {
-    dims: [u64; 4],
-    strides: [u64; 4],
-    volume: u64,
-    worlds: u64,
-    input: u64,
-    output_start: u64,
-    output_count: u64,
+    program_stride: u64,
+    arena_stride: u64,
     neutral_prefix_bits: u64,
     score_start_bit: u64,
     score_end_bit: u64,
     total_bits: u64,
-    steps_per_bit: u32,
-    dimensions: u32,
-    channels: u32,
-    reserved: u32,
+    gates: u32,
+    state_bits: u32,
+    prediction_bits: u32,
+    input_count: u32,
 }
-
-// SAFETY: repr(C), only fixed-size scalar arrays/scalars, and no host pointers.
+// SAFETY: repr(C), scalar fields only; mirrored with static assertions in CUDA.
 unsafe impl DeviceRepr for KernelConfig {}
 const _: () = {
-    assert!(std::mem::size_of::<KernelConfig>() == 152);
-    assert!(std::mem::offset_of!(KernelConfig, total_bits) == 128);
-    assert!(std::mem::offset_of!(KernelConfig, steps_per_bit) == 136);
-    assert!(std::mem::offset_of!(KernelConfig, channels) == 144);
+    assert!(std::mem::size_of::<KernelConfig>() == 64);
+    assert!(std::mem::offset_of!(KernelConfig, gates) == 48);
 };
 
 struct Runtime {
     dev: Arc<CudaDevice>,
     shared_bytes: usize,
     grid_x: u32,
-    advance_shared: CudaFunction,
-    score_shared: CudaFunction,
-    advance_global: CudaFunction,
-    observe_reveal: CudaFunction,
+    shared: CudaFunction,
+    global: CudaFunction,
 }
 
 static RUNTIME: LazyLock<Result<Arc<Runtime>, String>> = LazyLock::new(|| {
@@ -75,7 +61,7 @@ static RUNTIME: LazyLock<Result<Arc<Runtime>, String>> = LazyLock::new(|| {
         let threads =
             dev.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?;
         ensure!(
-            threads >= THREADS as i32 && shared_bytes > 0 && grid_x > 0,
+            threads >= THREADS as i32 && shared_bytes > 16 && grid_x > 0,
             "CUDA device does not support substrate launch requirements"
         );
         dev.load_ptx(
@@ -89,34 +75,34 @@ static RUNTIME: LazyLock<Result<Arc<Runtime>, String>> = LazyLock::new(|| {
                 .ok_or_else(|| anyhow!("substrate CUDA kernel missing: {name}"))
         };
         Ok(Arc::new(Runtime {
-            advance_shared: function(FUNCTIONS[0])?,
-            score_shared: function(FUNCTIONS[1])?,
-            advance_global: function(FUNCTIONS[2])?,
-            observe_reveal: function(FUNCTIONS[3])?,
+            shared: function(FUNCTIONS[0])?,
+            global: function(FUNCTIONS[1])?,
             dev,
-            shared_bytes: shared_bytes as usize,
-            // Grid-stride kernels support arbitrary batch sizes without huge grids.
-            grid_x: (grid_x as u32).min(65_535),
+            // Account for the two static shared prediction scalars and padding.
+            shared_bytes: shared_bytes as usize - 16,
+            grid_x: grid_x as u32,
         }))
     })()
     .map_err(|error| format!("{error:#}"))
 });
 
-/// Grow-only allocations and host staging are reused across generations/windows.
-/// The public calls upload each fresh initial population exactly once. There are
-/// no host transfers between steps or bits, and scoring downloads only losses
-/// unless terminal capture was explicitly requested.
+/// Grow-only device allocations and host staging survive batches. An exact
+/// genome equality cache avoids stale schedules and repeated genotype uploads.
+/// Every score launch initializes from birth, never the preceding terminal state.
 pub struct Engine {
     runtime: Arc<Runtime>,
-    shape: Shape,
+    layout: Layout,
     config: KernelConfig,
     shared_bytes: u32,
-    states: Option<CudaSlice<u64>>,
-    next: Option<CudaSlice<u64>>,
+    programs: Option<CudaSlice<u32>>,
+    states: Option<CudaSlice<u32>>,
+    arena: Option<CudaSlice<u8>>,
     inputs: Option<CudaSlice<u8>>,
     targets: Option<CudaSlice<u8>>,
     losses: Option<CudaSlice<f64>>,
-    host_states: Vec<u64>,
+    cached_genomes: Vec<Genome>,
+    host_programs: Vec<u32>,
+    host_states: Vec<u32>,
     host_inputs: Vec<u8>,
     host_targets: Vec<u8>,
 }
@@ -139,10 +125,8 @@ fn grow<T: DeviceRepr>(
 ) -> Result<()> {
     checked_bytes::<T>(count)?;
     if buffer.as_ref().is_none_or(|buffer| buffer.len() < count) {
-        // The old staging contents are dead. Release before allocating so growing
-        // a legal batch does not temporarily require two complete populations.
         *buffer = None;
-        // SAFETY: every live element is written by upload or a kernel before read.
+        // SAFETY: each live element is initialized before a kernel reads it.
         *buffer = Some(
             unsafe { dev.alloc(count) }
                 .context("allocating substrate CUDA staging (no CPU fallback)")?,
@@ -161,158 +145,218 @@ fn upload_cached(
         return Ok(());
     }
     checked_bytes::<u8>(bytes.len())?;
-    // Reserve before modifying the cache, so a failed host allocation cannot
-    // make its equality check describe bytes that were never uploaded.
-    if host.capacity() < bytes.len() {
-        host.try_reserve_exact(bytes.len().saturating_sub(host.len()))
-            .context("reserving substrate byte staging")?;
-    }
-    grow(dev, device, bytes.len())?;
-    dev.htod_sync_copy_into(
-        bytes,
-        &mut device.as_mut().unwrap().slice_mut(..bytes.len()),
-    )
-    .context("uploading substrate raw bytes")?;
+    host.try_reserve(bytes.len().saturating_sub(host.len()))
+        .context("reserving substrate byte cache")?;
+    // Invalidate before any device mutation: even failed copies cannot leave a
+    // host cache that claims the previous bytes still reside on the device.
     host.clear();
+    grow(dev, device, bytes.len().max(1))?;
+    if !bytes.is_empty() {
+        dev.htod_sync_copy_into(
+            bytes,
+            &mut device.as_mut().unwrap().slice_mut(..bytes.len()),
+        )
+        .context("uploading substrate bytes")?;
+    }
     host.extend_from_slice(bytes);
     Ok(())
 }
 
-fn advance_global(
-    runtime: &Runtime,
-    states: &mut CudaSlice<u64>,
-    next: &mut CudaSlice<u64>,
-    config: KernelConfig,
-    launch: LaunchConfig,
-    steps: u64,
-) -> Result<()> {
-    for _ in 0..steps {
-        // SAFETY: disjoint buffers cover every world. Each launch completes a
-        // synchronous stream-collide step before the same stream reads its output.
-        unsafe {
-            runtime
-                .advance_global
-                .clone()
-                .launch(launch, (&*states, &mut *next, config))
-        }
-        .context("advancing global substrate stream-collide step")?;
-        std::mem::swap(states, next);
-    }
-    Ok(())
-}
-
 impl Engine {
-    pub fn new(shape: &Shape) -> Result<Self> {
-        shape.validate()?;
-        let shared_count = shape
-            .volume()
-            .checked_mul(2)
-            .ok_or_else(|| anyhow!("substrate shared field size overflow"))?;
-        let bytes = checked_bytes::<u64>(shared_count)?;
+    pub fn new(layout: &Layout) -> Result<Self> {
+        layout.validate()?;
+        let program_stride = layout
+            .gates
+            .checked_mul(6)
+            .and_then(|n| {
+                layout
+                    .state_bits
+                    .checked_mul(2)
+                    .and_then(|m| n.checked_add(m))
+            })
+            .and_then(|n| n.checked_add(layout.prediction_bits as usize + 3))
+            .ok_or_else(|| anyhow!("substrate program size overflow"))?;
+        checked_bytes::<u32>(program_stride)?;
+        let arena_stride = layout
+            .wire_count()
+            .checked_add(layout.state_bits)
+            .ok_or_else(|| anyhow!("substrate arena size overflow"))?;
+        checked_bytes::<u8>(arena_stride)?;
         let runtime = RUNTIME
             .as_ref()
             .map_err(|error| anyhow!("substrate CUDA unavailable: {error}"))?
             .clone();
-        let mut config = KernelConfig {
-            dims: [1; 4],
-            strides: [0; 4],
-            volume: shape.volume() as u64,
-            worlds: 0,
-            input: 0,
-            output_start: 0,
-            output_count: 0,
-            neutral_prefix_bits: 0,
-            score_start_bit: 0,
-            score_end_bit: 0,
-            total_bits: 0,
-            steps_per_bit: 0,
-            dimensions: shape.dims.len() as u32,
-            channels: shape.channel_count() as u32,
-            reserved: 0,
-        };
-        for (axis, stride) in shape.strides().into_iter().enumerate() {
-            config.dims[axis] = shape.dims[axis] as u64;
-            config.strides[axis] = stride as u64;
-        }
-        let shared_bytes = if bytes <= runtime.shared_bytes {
-            bytes as u32
+        let shared_bytes = if arena_stride <= runtime.shared_bytes {
+            arena_stride as u32
         } else {
             0
         };
         Ok(Self {
+            config: KernelConfig {
+                program_stride: program_stride as u64,
+                arena_stride: arena_stride as u64,
+                neutral_prefix_bits: 0,
+                score_start_bit: 0,
+                score_end_bit: 0,
+                total_bits: 0,
+                gates: layout.gates as u32,
+                state_bits: layout.state_bits as u32,
+                prediction_bits: layout.prediction_bits,
+                input_count: layout.input_count() as u32,
+            },
             runtime,
-            shape: shape.clone(),
-            config,
+            layout: layout.clone(),
             shared_bytes,
+            programs: None,
             states: None,
-            next: None,
+            arena: None,
             inputs: None,
             targets: None,
             losses: None,
+            cached_genomes: Vec::new(),
+            host_programs: Vec::new(),
             host_states: Vec::new(),
             host_inputs: Vec::new(),
             host_targets: Vec::new(),
         })
     }
 
-    pub fn execution_mode(&self) -> &'static str {
+    pub fn mode(&self) -> &'static str {
         if self.shared_bytes > 0 {
             "shared-fused"
         } else {
-            "global-tiled"
+            "global-fused"
         }
     }
 
-    fn launch_config(&self, work: u64, per_world: bool) -> LaunchConfig {
-        let blocks = if per_world {
-            work
-        } else {
-            work.div_ceil(THREADS as u64)
-        };
-        LaunchConfig {
-            grid_dim: (blocks.min(self.runtime.grid_x as u64) as u32, 1, 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: if per_world { self.shared_bytes } else { 0 },
-        }
-    }
-
-    fn upload_states(&mut self, states: &[Vec<u64>]) -> Result<KernelConfig> {
+    fn prepare(&mut self, genomes: &[Genome]) -> Result<()> {
         ensure!(
-            !states.is_empty(),
-            "substrate batch must contain at least one world"
+            !genomes.is_empty(),
+            "substrate batch must contain at least one genome"
         );
-        let count = states
+        ensure!(
+            genomes.len() <= self.runtime.grid_x as usize,
+            "substrate batch exceeds CUDA grid capacity"
+        );
+        let program_count = genomes
             .len()
-            .checked_mul(self.shape.volume())
-            .ok_or_else(|| anyhow!("substrate population size overflow"))?;
-        checked_bytes::<u64>(count)?;
-        for state in states {
-            validate_state(&self.shape, state)?;
+            .checked_mul(self.config.program_stride as usize)
+            .ok_or_else(|| anyhow!("substrate program population size overflow"))?;
+        let state_count = genomes
+            .len()
+            .checked_mul(self.layout.state_bits + 1)
+            .ok_or_else(|| anyhow!("substrate memory population size overflow"))?;
+        let arena_count = if self.shared_bytes > 0 {
+            1
+        } else {
+            genomes
+                .len()
+                .checked_mul(self.config.arena_stride as usize)
+                .ok_or_else(|| anyhow!("substrate arena population size overflow"))?
+        };
+        checked_bytes::<u32>(program_count)?;
+        checked_bytes::<u32>(state_count)?;
+        checked_bytes::<u8>(arena_count)?;
+        if self.cached_genomes != genomes {
+            for genome in genomes {
+                validate_genome(&self.layout, genome)?;
+            }
+            self.host_programs.clear();
+            self.host_programs
+                .try_reserve(program_count)
+                .context("reserving substrate packed programs")?;
+            for genome in genomes {
+                let levels = circuit_levels(&self.layout, genome)?;
+                for gate in &genome.gates {
+                    self.host_programs.extend_from_slice(&gate.sources);
+                }
+                self.host_programs
+                    .extend(genome.gates.iter().map(|gate| u32::from(gate.table)));
+                self.host_programs
+                    .extend(genome.initial_state.iter().map(|&bit| u32::from(bit)));
+                self.host_programs.extend_from_slice(&genome.next_state);
+                self.host_programs.extend_from_slice(&genome.outputs);
+                self.host_programs.push(genome.initial_prediction);
+                for level in &levels {
+                    self.host_programs
+                        .extend(level.iter().map(|&gate| gate as u32));
+                }
+                let mut offset = 0;
+                self.host_programs.push(offset);
+                for level in &levels {
+                    offset += level.len() as u32;
+                    self.host_programs.push(offset);
+                }
+                self.host_programs.resize(
+                    self.host_programs.len() + self.layout.gates - levels.len(),
+                    0,
+                );
+                self.host_programs.push(levels.len() as u32);
+            }
+            self.cached_genomes.clear();
+            grow(&self.runtime.dev, &mut self.programs, program_count)?;
+            self.runtime
+                .dev
+                .htod_sync_copy_into(
+                    &self.host_programs,
+                    &mut self.programs.as_mut().unwrap().slice_mut(..program_count),
+                )
+                .context("uploading substrate programs and level schedules")?;
+            self.cached_genomes.extend_from_slice(genomes);
         }
-        self.host_states.clear();
-        self.host_states
-            .try_reserve_exact(count)
-            .context("reserving substrate population staging")?;
-        grow(&self.runtime.dev, &mut self.states, count)?;
-        if self.shared_bytes == 0 {
-            grow(&self.runtime.dev, &mut self.next, count)?;
-        }
-        for state in states {
-            self.host_states.extend_from_slice(state);
-        }
-        self.runtime
-            .dev
-            .htod_sync_copy_into(
-                &self.host_states,
-                &mut self.states.as_mut().unwrap().slice_mut(..count),
-            )
-            .context("uploading substrate initial population")?;
-        let mut config = self.config;
-        config.worlds = states.len() as u64;
-        Ok(config)
+        grow(&self.runtime.dev, &mut self.states, state_count)?;
+        grow(&self.runtime.dev, &mut self.arena, arena_count)?;
+        grow(&self.runtime.dev, &mut self.losses, genomes.len())?;
+        Ok(())
     }
 
-    fn download_states(&mut self) -> Result<Vec<Vec<u64>>> {
+    fn launch(
+        &mut self,
+        count: usize,
+        config: KernelConfig,
+        transition: bool,
+        capture: bool,
+        equal_targets: bool,
+    ) -> Result<()> {
+        let function = if self.shared_bytes > 0 {
+            &self.runtime.shared
+        } else {
+            &self.runtime.global
+        };
+        let launch = LaunchConfig {
+            grid_dim: (count as u32, 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: self.shared_bytes,
+        };
+        let targets = if equal_targets {
+            self.inputs.as_ref().unwrap()
+        } else {
+            self.targets.as_ref().unwrap()
+        };
+        // SAFETY: validation proves every wire and schedule index valid; one
+        // block exclusively owns each arena/state/loss, including global mode.
+        unsafe {
+            function.clone().launch(
+                launch,
+                (
+                    self.programs.as_ref().unwrap(),
+                    self.states.as_mut().unwrap(),
+                    self.arena.as_mut().unwrap(),
+                    self.inputs.as_ref().unwrap(),
+                    targets,
+                    self.losses.as_mut().unwrap(),
+                    config,
+                    u32::from(transition),
+                    u32::from(capture),
+                ),
+            )
+        }
+        .context("executing fused Boolean substrate lives")
+    }
+
+    fn download_states(&mut self, count: usize) -> Result<Vec<State>> {
+        let stride = self.layout.state_bits + 1;
+        self.host_states.resize(count * stride, 0);
         self.runtime
             .dev
             .dtoh_sync_copy_into(
@@ -323,127 +367,67 @@ impl Engine {
                     .slice(..self.host_states.len()),
                 &mut self.host_states,
             )
-            .context("downloading substrate terminal population")?;
-        let mut result = Vec::new();
-        result
-            .try_reserve_exact(self.host_states.len() / self.shape.volume())
-            .context("reserving substrate terminal worlds")?;
-        for state in self.host_states.chunks_exact(self.shape.volume()) {
-            validate_state(&self.shape, state)
-                .context("substrate CUDA produced invalid terminal state")?;
-            let mut world = Vec::new();
-            world
-                .try_reserve_exact(state.len())
-                .context("reserving substrate terminal state")?;
-            world.extend_from_slice(state);
-            result.push(world);
-        }
-        Ok(result)
-    }
-
-    pub fn advance(&mut self, states: &[Vec<u64>], steps: u64) -> Result<Vec<Vec<u64>>> {
-        let config = self.upload_states(states)?;
-        if self.shared_bytes > 0 {
-            let launch = self.launch_config(config.worlds, true);
-            // SAFETY: validated config/buffers; each block owns one disjoint world.
-            unsafe {
-                self.runtime
-                    .advance_shared
-                    .clone()
-                    .launch(launch, (self.states.as_mut().unwrap(), config, steps))
-            }
-            .context("advancing shared-memory substrate")?;
-        } else {
-            let launch = self.launch_config(config.worlds * config.volume, false);
-            advance_global(
-                &self.runtime,
-                self.states.as_mut().unwrap(),
-                self.next.as_mut().unwrap(),
-                config,
-                launch,
-                steps,
-            )?;
-        }
-        self.download_states()
+            .context("downloading substrate terminal states")?;
+        self.host_states
+            .chunks_exact(stride)
+            .map(|saved| {
+                ensure!(
+                    saved[..self.layout.state_bits].iter().all(|&bit| bit <= 1),
+                    "substrate CUDA produced nonbinary memory"
+                );
+                let state = State {
+                    bits: saved[..self.layout.state_bits]
+                        .iter()
+                        .map(|&bit| bit as u8)
+                        .collect(),
+                    prediction: saved[self.layout.state_bits],
+                };
+                validate_state(&self.layout, &state)
+                    .context("substrate CUDA produced invalid terminal state")?;
+                Ok(state)
+            })
+            .collect()
     }
 
     pub fn score(
         &mut self,
-        states: &[Vec<u64>],
+        genomes: &[Genome],
         inputs: &[u8],
         targets: &[u8],
         request: &ScoreRequest,
     ) -> Result<BatchScore> {
-        request.validate(&self.shape, inputs, targets)?;
-        let mut config = self.upload_states(states)?;
-        let dev = &self.runtime.dev;
-        upload_cached(dev, &mut self.inputs, &mut self.host_inputs, inputs)?;
+        request.validate(&self.layout, inputs, targets)?;
+        self.prepare(genomes)?;
+        upload_cached(
+            &self.runtime.dev,
+            &mut self.inputs,
+            &mut self.host_inputs,
+            inputs,
+        )?;
         if inputs != targets {
-            upload_cached(dev, &mut self.targets, &mut self.host_targets, targets)?;
+            upload_cached(
+                &self.runtime.dev,
+                &mut self.targets,
+                &mut self.host_targets,
+                targets,
+            )?;
         }
-        grow(dev, &mut self.losses, states.len())?;
-        config.input = request.boundary.input as u64;
-        config.output_start = request.boundary.output_start as u64;
-        config.output_count = request.boundary.output_count as u64;
+        let mut config = self.config;
         config.neutral_prefix_bits = request.neutral_prefix_bits as u64;
         config.score_start_bit = request.score_start_bit as u64;
         config.score_end_bit = request.score_end_bit as u64;
         config.total_bits = (inputs.len() * 8) as u64;
-        config.steps_per_bit = request.boundary.steps_per_bit;
-        let device_targets = if inputs == targets {
-            self.inputs.as_ref().unwrap()
-        } else {
-            self.targets.as_ref().unwrap()
-        };
-        if self.shared_bytes > 0 {
-            let launch = self.launch_config(config.worlds, true);
-            // SAFETY: validated ranges and initialized inputs/state; each world
-            // exclusively owns its state and one fully written loss element.
-            unsafe {
-                self.runtime.score_shared.clone().launch(
-                    launch,
-                    (
-                        self.states.as_mut().unwrap(),
-                        self.inputs.as_ref().unwrap(),
-                        device_targets,
-                        self.losses.as_mut().unwrap(),
-                        config,
-                        u32::from(request.capture_terminal),
-                    ),
-                )
-            }
-            .context("scoring fused substrate raw-bit lives")?;
-        } else {
-            let observe = self.launch_config(config.worlds, false);
-            let step = self.launch_config(config.worlds * config.volume, false);
-            for bit in 0..config.total_bits {
-                // SAFETY: one thread per world, with loss initialized at bit zero.
-                unsafe {
-                    self.runtime.observe_reveal.clone().launch(
-                        observe,
-                        (
-                            self.states.as_mut().unwrap(),
-                            self.inputs.as_ref().unwrap(),
-                            device_targets,
-                            self.losses.as_mut().unwrap(),
-                            config,
-                            bit,
-                        ),
-                    )
-                }
-                .context("observing and revealing substrate raw bit")?;
-                advance_global(
-                    &self.runtime,
-                    self.states.as_mut().unwrap(),
-                    self.next.as_mut().unwrap(),
-                    config,
-                    step,
-                    config.steps_per_bit as u64,
-                )?;
-            }
-        }
-        let loss_bits = dev
-            .dtoh_sync_copy(&self.losses.as_ref().unwrap().slice(..states.len()))
+        self.launch(
+            genomes.len(),
+            config,
+            false,
+            request.capture_terminal,
+            inputs == targets,
+        )?;
+        let loss_bits = self
+            .runtime
+            .dev
+            .dtoh_sync_copy(&self.losses.as_ref().unwrap().slice(..genomes.len()))
             .context("downloading substrate f64 losses")?;
         ensure!(
             loss_bits
@@ -452,7 +436,7 @@ impl Engine {
             "substrate CUDA produced nonfinite or negative loss"
         );
         let terminal = if request.capture_terminal {
-            Some(self.download_states()?)
+            Some(self.download_states(genomes.len())?)
         } else {
             None
         };
@@ -460,5 +444,64 @@ impl Engine {
             loss_bits,
             terminal,
         })
+    }
+
+    pub fn transition(
+        &mut self,
+        genomes: &[Genome],
+        states: &[State],
+        outcomes: &[u8],
+        valid: &[u8],
+    ) -> Result<Vec<State>> {
+        ensure!(
+            states.len() == genomes.len()
+                && outcomes.len() == genomes.len()
+                && valid.len() == genomes.len(),
+            "substrate transition batch lengths must match"
+        );
+        ensure!(
+            outcomes.iter().chain(valid).all(|&bit| bit <= 1),
+            "substrate transition ports must be binary"
+        );
+        for state in states {
+            validate_state(&self.layout, state)?;
+        }
+        self.prepare(genomes)?;
+        self.host_states.clear();
+        self.host_states
+            .try_reserve(states.len() * (self.layout.state_bits + 1))
+            .context("reserving substrate transition staging")?;
+        for state in states {
+            self.host_states
+                .extend(state.bits.iter().map(|&bit| u32::from(bit)));
+            self.host_states.push(state.prediction);
+        }
+        self.runtime
+            .dev
+            .htod_sync_copy_into(
+                &self.host_states,
+                &mut self
+                    .states
+                    .as_mut()
+                    .unwrap()
+                    .slice_mut(..self.host_states.len()),
+            )
+            .context("uploading substrate transition states")?;
+        upload_cached(
+            &self.runtime.dev,
+            &mut self.inputs,
+            &mut self.host_inputs,
+            outcomes,
+        )?;
+        upload_cached(
+            &self.runtime.dev,
+            &mut self.targets,
+            &mut self.host_targets,
+            valid,
+        )?;
+        let mut config = self.config;
+        config.total_bits = 1;
+        self.launch(genomes.len(), config, true, true, false)?;
+        self.download_states(genomes.len())
     }
 }

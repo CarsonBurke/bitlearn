@@ -17,61 +17,73 @@ Discovery experiments may challenge that representation; alternative substrates
 must disclose their priors and cannot contain a supplied task-solving learner.
 Historical native results retain their original physics and accounting.
 
-## Parallel soft-sphere substrate
+## Boolean feedback substrate
 
-`substrate` evolves the initial particle configuration of a homogeneous,
-reversible lattice gas. Each site applies the same local physics:
-**stream particles, then reversibly combine a compatible pair into a moving
-compound or split that compound**. Other encounters pass through. There are
-no seeded circuits, fitted readout weights, learning algorithms, fixed mirrors,
-or gate/wire cell types.
+`substrate` evolves a **digital Boolean program with writable bit memory**,
+not a particle field or a supplied learner. A genome contains three-input
+truth-table gates, acyclic source connections, inherited memory bits, next-memory
+and prediction routing, and an initial prediction code. Defaults are **256 gates,
+128 memory bits, and 16 prediction bits**. These are explicit digital-program
+priors: this representation is not architecture-free.
 
-The periodic lattice supports 2–4 dimensions and odd rectangular shapes.
-Every coordinate plane contributes four diagonal particles and four mass-two
-compounds; a rest particle is the remaining channel. All 9/25/49 occupancy bits
-fit in one `u64` per site. Simultaneous occupancy inhibits reactions, so material
-arrangements can change signal interactions. Autonomous mass and momentum are
-exactly conserved, and the entire autonomous dynamics is reversible.
+There are no neural layers, gradients, optimizers, context estimators, fitted
+readouts or task-solving founders. Random founders sample valid wiring, all
+eight truth-table bits, binary birth memory and initial prediction without data.
+Eight mutation events per birth by default choose among connection rerouting,
+truth-table flips, birth-memory flips, memory/output rerouting and initial-code
+flips. Evolution must construct any useful update procedure itself.
 
-The 2D subsystem is [Margolus's mirrorless soft-sphere model](https://people.csail.mit.edu/nhm/cca.pdf),
-with a published construction of universal computation. It embeds exactly into
-each higher-dimensional model. **This is not a proof of universal approximation
-with our fixed online ports, nor evidence of evolved learning.** The proof
-uses constructed particle arrangements; evolution receives only random founders.
-See [the rule, proof scope and compute budget](./PLAN.md#parallel-soft-sphere-substrate).
+### Prediction, causal feedback and memory
 
-Default **2D, side 16, 256 sites**, with **one update per revealed bit**.
-`--steps-per-bit 0` selects one, independent of dimension. There are no numerical
-integration substeps. At population 128, eight 256-byte training windows and a
-2048-byte calibration file, one generation costs 1.074 billion site updates:
-512 times fewer than the cancelled quartic-field configuration. Work per site
-also changed; this is not a measured wall-time speedup.
+For prediction precision `B` (supported **1..31**), code `q` means
+`p = (q + 0.5) / 2^B`. For each raw-byte bit, MSB first:
 
-Founders have independent Bernoulli-1/8 occupancy in all channels. A mutation
-toggles one channel at a local-walk site; optional spatial copies move whole
-site masks. Prediction precedes reveal, MSB first. Revealing a bit changes only
-input channel 1, leaving all other particles intact. The probability decoder is
-the occupied fraction of moving channels over the observation patch, mixed
-with endpoint support `ε=1/65536`. Neutral input clears the injected channel
-and therefore changes particle flux. These ports, decoder, occupancy prior,
-periodic geometry and fresh-window resets remain explicit harness choices.
+1. Score the **current** prediction against the target.
+2. Reveal the input, never the score target, alongside feedback from that same
+   prediction.
+3. Evaluate every gate in topological order from old memory and the ports.
+4. Commit every next-memory bit and next prediction simultaneously.
 
-**Measured:** generation-equivalent scoring takes **70–77 ms in 2D** and
-**83–89 ms in 4D**, both at 256 sites and the evidence budget above, excluding
-reproduction/checkpoint I/O. Mass-preserving local particle relocations produce
-repeatable fitness changes: split-window sign agreement 67.2% versus a 49.7%
-permutation null in 2D. Random founders still score poorly (10.26 bpb in 2D,
-11.35 in 4D). This is a fast, programmable physical substrate—not a discovered
-learner. No evolution run was launched for this cutover.
+The first prediction is inherited and sees no observations. Each scoring life
+resets to the genome's inherited state; final captured state includes the
+transition after the final reveal. There is no microtick option: combinational
+depth is determined by the program.
+
+Ports, relative to the end of old memory, are `ZERO=0`, `ONE=1`, `VALID=2`,
+`INPUT=3`, `Q=4..4+B`, and `ERROR=4+B..2*B+6` (half-open ranges).
+Prediction and residual bits are LSB first. Error is the exact signed numerator
+`input*2^(B+1) - (2*q+1)`, represented in **B+2-bit two's complement**;
+dividing by `2^(B+1)` yields `input-p`. Invalid/neutral experience zeros **all**
+ports except ONE, including prediction and residual. The harness supplies this
+feedback encoding, but no rule for using it. An independently changed score
+target cannot affect a state transition.
+
+NAND is included in the truth-table vocabulary. With scalable gate count and
+depth, finite Boolean input/output maps and finite-state transitions can be
+constructed. Quantization extends that statement to approximation of continuous
+functions on compact domains in a **scalable encoding family**: input resolution,
+output precision, circuit size and possibly depth must grow. Fixed resources
+and the shipped 31-bit maximum do **not** imply arbitrary accuracy or exact real
+computation. See [the precise scope and priors](./PLAN.md#boolean-feedback-substrate).
+
+Diagnostics execute NAND/NOT/AND/OR/XOR constructions and a four-gate
+signed-error counter on real CUDA. The counter acquires a quantized prediction,
+retains it when feedback is absent, and revises it incrementally on reversal.
+**These are deliberately constructed witnesses, never evolutionary seeds or
+evolved-learning results. No evolution experiment was launched for this cutover.**
+
+### Running and inspecting
 
 Every candidate receives the same `--trials` complete training windows before
-reproduction (default 8 × 256 bytes, with corpus-tail byte weighting). Selection
-uses tie-averaged linear rank plus 5% uniform exploration; there are no elites.
-`--development` evaluates the **entire explicitly supplied file for every
-candidate**, only to select the exported champion. Use a deliberately sized
-calibration file; passing a large corpus increases every generation's cost.
-Without development, `best.json` exports the **current training-cohort winner**,
-never the historical minimum across incomparable rotating windows.
+reproduction (default 8 × 256 bytes, with corpus-tail byte weighting).
+Tie-averaged linear-rank selection includes 5% uniform exploration and no elites.
+`--development` evaluates the entire supplied calibration file for every
+candidate to select the exported champion, not to mutate it. Without development,
+`best.json` is the current training-cohort winner, not the historical minimum
+across incomparable rotating windows.
+
+These are invocation examples, not reported experimental results. GPU execution
+must use the exclusive queue:
 
 ```bash
 cargo build --release
@@ -80,74 +92,101 @@ mlq submit --name bitlearn-substrate --max-parallel-runs 1 \
   target/release/bitlearn substrate \
   --train /absolute/path/train.utf8 \
   --development /absolute/path/calibration.utf8 \
-  --run-dir runs/substrate --steps-per-bit 0 --time-limit-seconds 660
+  --run-dir runs/substrate --gates 256 --state-bits 128 \
+  --prediction-bits 16 --mutation-events 8 --time-limit-seconds 660
+
+# Relabeled-life environment arm (per-life random byte-alphabet permutation;
+# static predictors cannot transfer across lives, within-life acquisition can):
+# add --life-relabel to the substrate command above. See PLAN.md,
+# "Measured reachability and the relabeled-life environment", for the measured
+# clock-champion diagnosis, analytic signal, and pre-registered caveats.
+# Probe: cargo run --release --example boolean_reach -- <train.bin> [best.json]
 
 mlq submit --name bitlearn-substrate-resume --max-parallel-runs 1 \
   --time-limit 12m --cwd "$PWD" -- \
   target/release/bitlearn substrate-resume --run-dir runs/substrate
 
 mlq submit --name bitlearn-substrate-diagnose --max-parallel-runs 1 \
-  --time-limit 12m --cwd "$PWD" -- \
+  --time-limit 5m --cwd "$PWD" -- \
   target/release/bitlearn substrate-diagnose \
   --checkpoint runs/substrate/best.json --data /absolute/path/probe.utf8 \
+  --window-bytes 64 --windows 8 --trace-bits 512 \
   --report runs/substrate/trace.json --html runs/substrate/viewer.html
+
+# Independent random founder and disclosed synthetic diagnostic input, no evolution:
+mlq submit --name substrate-founder-diagnostic --max-parallel-runs 1 \
+  --time-limit 5m --cwd "$PWD" -- \
+  target/release/bitlearn substrate-diagnose \
+  --gates 256 --state-bits 128 --prediction-bits 16 --seed 1 \
+  --report /tmp/boolean-trace.json --html /tmp/boolean-viewer.html
 ```
 
-TensorBoard logs live to `RUN_DIR/tb`. Pass `--tb-logdir` to place a run under
-another checkout's existing TensorBoard root; the path is preserved on resume.
-The main curves are `fitness/{best,mean,median}_bpb`,
-`development/best_bpb` (when calibration is supplied), and
-`baseline/uniform_bpb`. Work, evidence, mutation and state-variance counters
-are also logged. Resume rebuilds the projection from the committed journal,
-discarding stale uncommitted events and recovering missing event history.
-Each log directory has one active writer; backfill refuses a live destination
-rather than interrupting its curves. Export to a different directory or wait
-until that writer closes.
+Output files must not already exist. The standalone viewer makes **no network
+requests**. It shows all gates and connections, selectable gate inputs and truth
+tables, old→new memory bits and routing, exact feedback, predictions/outcomes,
+loss and memory-change timelines. Schema-5 JSON includes complete topology,
+birth state, every captured before/after state, prediction codes, feedback and
+gate inspection values. CUDA produces transitions; host-side combinational
+inspection checks gate values against CUDA routing; the browser does not
+simulate a different program.
 
-Backfill an existing run without GPU execution:
+Frozen-genome diagnostics compare informative, neutral and opposite prefixes
+from identical initial states, then score identical suffix targets and inputs.
+Opposite feedback is self-consistent with each condition's own prediction;
+neutral removes all feedback except ONE. Reported paired suffix deltas and
+terminal memory expose causal dependence. Useful history dependence alone is
+not a discovered learner. Synthetic-probe bpb, text-corpus predictive bpb, and
+native-VM scores with their own accounting must remain distinct axes.
+
+There is **no production CPU inference fallback**. CPU reference execution is
+only a correctness oracle and construction checker. `gate_evaluations` counts
+`bytes * 8 * gates` per genome; feedback construction, memory/output routing,
+transfers and reproduction are additional work, not FLOPs hidden in that count.
+At population 128, eight 256-byte training windows plus a 2048-byte calibration
+file, the default program evaluates 1,073,741,824 gates per generation. This is
+arithmetic accounting, **not** a measured speedup over retired site updates.
+
+TensorBoard logs to `RUN_DIR/tb` or `--tb-logdir`. Primary curves remain
+`fitness/{best,mean,median}_bpb`, `development/best_bpb` and
+`baseline/uniform_bpb`; work uses Boolean gate evaluations and inherited
+bit variance. Resume rebuilds committed journal events and removes stale
+uncommitted events. Each log directory has one active writer.
 
 ```bash
 target/release/bitlearn substrate-tensorboard \
-  --run-dir runs/substrate \
-  --log-dir /absolute/path/main/runs/substrate/tb
+  --run-dir runs/substrate --log-dir /absolute/path/main/runs/substrate/tb
 ```
 
-Backfilled events use export-time wall timestamps. Use generation steps or
-`time/elapsed_seconds` for the original trajectory, not the relative wall axis.
+Backfilled events have export-time wall timestamps. Use generation or
+`time/elapsed_seconds`, not the relative wall axis, for historical timing.
+Schema-4 Boolean checkpoints contain evaluated genomes, ancestry, layout,
+configuration, source identities, implementation/PTX digest and journal commit
+offset/digest. `latest.json` is authoritative; `best.json` is derived.
+Resume requires the original implementation and isolated source copies.
+Frozen `substrate-eval --checkpoint ... --data ...` rejects training/development
+identity and scores every supplied byte without changing the run. Distinct
+paths alone do not establish an untouched scientific test set.
 
-Open the exported HTML locally: orbit/zoom, time playback, fourth-coordinate
-slicing, clipping, physical values, saved-frame activity, and signed paired
-differences. It displays captured states, not a different browser simulation.
-Autonomous activity does not establish prediction. Diagnostic paired losses
-hold targets and timing fixed while removing all input, neutralizing only the
-prefix, or permuting only the prefix; useful dependence is still weaker evidence
-than acquisition of a learning procedure.
-Paired state interventions toggle one `--particle` channel and report both
-raw masks and the signed occupancy change. The viewer can isolate a particle
-channel or display moving-particle density and differences.
+**Retired:** soft-sphere, packed lattice, scalar-field and BBM results describe
+different models, encodings and work units. Their checkpoints require original
+binaries; they are not accepted as Boolean programs or reinterpreted as gate
+work. Historical standalone HTML exports remain self-contained. No historical
+lattice throughput, bpb or acquisition claim transfers to this model.
 
-CUDA uses fused shared-memory lives with two mask buffers for fitting worlds,
-and one ordered stream-and-collide launch per step for larger worlds.
-There is **no production CPU inference fallback**; CPU is the correctness oracle.
-`site_steps` counts complete dense site updates, not particle operations or FLOPs.
-Predictive bpb excludes description and compute rent; it is not a native-VM score.
+Correctness contracts live in `tests/substrate_boolean.rs`,
+`tests/substrate_cuda.rs` and `tests/substrate_cli.rs`. Real-device fixtures are
+ignored by default and must run through exclusive `mlq` with
+`BITLEARN_REQUIRE_CUDA=1`.
 
-Schema-3 checkpoints contain the complete evaluated population, ancestry,
-cursor, champion, immutable configuration, source identities, implementation/PTX
-digest, and journal commit offset/digest. Replay uses isolated source copies;
-metrics after the last committed checkpoint are discarded. `latest.json` is
-authoritative, `best.json` a derived export. Resume requires the original
-implementation; preserve experiment executables. Current physics is
-`soft-sphere-lattice-gas-v5`; old BBM and quartic checkpoints require their
-original binaries. Historical schema-1/2 journals can still be exported to
-TensorBoard with their original work units, never reinterpreted as gas runs.
-Frozen `substrate-eval --checkpoint ... --data ...` rejects training/development source
-identity and scores every byte of the explicitly supplied file without changing
-the run. Distinct files alone do not certify an untouched scientific test set.
-
-Correctness fixtures: `tests/substrate_physics.rs`, `tests/substrate_cuda.rs`,
-and `tests/substrate_cli.rs`. Real-device fixtures are ignored by default and
-must run through exclusive `mlq` with `BITLEARN_REQUIRE_CUDA=1`.
+Verified in exclusive **mlq job 6833**: release suite **322 passed, 52 ignored**;
+explicit substrate CUDA/CLI suite **10 passed**. Real CUDA constructions and
+browser playback cover persistent error-driven updates, causal feedback,
+simultaneous memory, and exact 33-bit residuals. The random-program benchmark
+(128 programs × eight 256-byte lives, default layout) measured **55.39 ms median**
+over five repetitions, including program scheduling/upload and loss download,
+but excluding development, births and persistence. This is execution throughput,
+not evidence of evolved learning. Logs, diagnostic JSON, standalone viewers and
+screenshots: `runs/boolean_feedback_verification/`.
 
 ## Collective predictive contribution
 

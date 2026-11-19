@@ -74,7 +74,7 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 
 fn row(event: &str, generation: u64) -> Value {
     json!({
-        "schema": 3,
+        "schema": 4,
         "kind": "substrate_metrics",
         "event": event,
         "generation": generation,
@@ -82,13 +82,12 @@ fn row(event: &str, generation: u64) -> Value {
         "train_mean_bpb": 7.5,
         "train_median_bpb": 7.4,
         "population": 4,
-        "mean_site_variance": 0.1,
+        "mean_initial_bit_variance": 0.1,
         "evidence_windows_per_candidate": 3,
         "scored_bytes_per_candidate": 15,
         "evaluated_bytes": 60,
-        "site_steps": 7680,
+        "gate_evaluations": 7680,
         "mutation_dose": 0,
-        "copied_sites": 0,
         "elapsed_seconds": 2.0,
         "round_seconds": 1.0,
         "best_bpb": 7.0,
@@ -176,57 +175,27 @@ fn scalars(dir: &Path) -> std::collections::BTreeMap<String, f64> {
 }
 
 #[test]
-fn archived_scalar_field_variance_survives_tensorboard_export() {
-    let fixture = Fixture::new();
-    let mut large = row("initial", 0);
-    large["schema"] = json!(2);
-    large["mean_site_variance"] = json!(1e60);
-    fixture.commit(&[large], b"");
-    fixture.export("charts").unwrap();
-    assert_eq!(
-        scalars(&fixture.0.join("charts"))["state/mean_site_variance"],
-        1e60
-    );
-}
-
-#[test]
-fn current_and_archived_journals_preserve_distinct_work_units() {
+fn digital_journals_export_gate_work_and_reject_obsolete_schemas() {
     let current = Fixture::new();
-    current.commit(&[row("initial", 0), row("stop", 0)], b"");
+    current.commit(&[row("initial", 0), row("stop", 0)], b"{uncommitted append");
     current.export("charts").unwrap();
     let current_scalars = scalars(&current.0.join("charts"));
-    assert_eq!(current_scalars["compute/site_steps"], 7680.0);
-    assert_eq!(current_scalars["compute/site_steps_per_second"], 3840.0);
-    assert!(!current_scalars.contains_key("compute/block_updates"));
-    assert!(!current_scalars.contains_key("compute/block_updates_per_second"));
+    assert_eq!(current_scalars["compute/gate_evaluations"], 7680.0);
+    assert_eq!(
+        current_scalars["compute/gate_evaluations_per_second"],
+        3840.0
+    );
 
-    // Archive projection requires neither an executable nor a model state.
-    let archived = Fixture::new();
-    let mut old = row("initial", 0);
-    old["schema"] = json!(1);
-    old.as_object_mut().unwrap().remove("site_steps");
-    old["block_updates"] = json!(1920);
-    archived.commit(&[old.clone()], b"{uncommitted append");
-    archived.export("charts").unwrap();
-    let archived_scalars = scalars(&archived.0.join("charts"));
-    assert_eq!(archived_scalars["compute/block_updates"], 1920.0);
-    assert_eq!(archived_scalars["compute/block_updates_per_second"], 960.0);
-    assert!(!archived_scalars.contains_key("compute/site_steps"));
-    assert!(!archived_scalars.contains_key("compute/site_steps_per_second"));
-
-    let mut live = bitlearn::tb::TbLogger::create(archived.0.join("live"), 0).unwrap();
-    assert!(bitlearn::substrate::tensorboard::write_row(&mut live, &old).is_err());
-
-    let scalar_archive = Fixture::new();
-    let mut scalar = row("initial", 0);
-    scalar["schema"] = json!(2);
-    scalar_archive.commit(&[scalar.clone()], b"");
-    scalar_archive.export("charts").unwrap();
-    let scalar_scalars = scalars(&scalar_archive.0.join("charts"));
-    assert_eq!(scalar_scalars["compute/site_steps"], 7680.0);
-    assert_eq!(scalar_scalars["compute/site_steps_per_second"], 3840.0);
-    assert!(!scalar_scalars.contains_key("compute/block_updates"));
-    assert!(bitlearn::substrate::tensorboard::write_row(&mut live, &scalar).is_err());
+    let before = files(&current.0.join("charts"));
+    for schema in [1, 2, 3] {
+        let mut old = row("initial", 0);
+        old["schema"] = json!(schema);
+        current.commit(&[old], b"");
+        assert!(current.export("charts").is_err());
+        assert_eq!(files(&current.0.join("charts")), before);
+        assert!(current.export("new-charts").is_err());
+        assert!(!current.0.join("new-charts").exists());
+    }
 }
 
 #[test]
@@ -247,8 +216,11 @@ fn malformed_committed_rows_cannot_purge_existing_charts_or_create_output() {
     let mut overflow_throughput = row("round", 1);
     overflow_throughput["elapsed_seconds"] = json!(1e-308);
     let mut old_counter = row("round", 1);
-    old_counter.as_object_mut().unwrap().remove("site_steps");
-    old_counter["block_updates"] = json!(1920);
+    old_counter
+        .as_object_mut()
+        .unwrap()
+        .remove("gate_evaluations");
+    old_counter["site_steps"] = json!(1920);
     let mut mixed_schema = row("round", 1);
     mixed_schema["schema"] = json!(1);
     for invalid in [

@@ -1,4 +1,4 @@
-//! External evolution of initial conditions, never of the substrate's physics.
+//! External evolution of Boolean programs with causal feedback and writable memory.
 //! Every generation receives the same K raw-byte windows before any births.
 //! Development can select the exported champion, but cannot select parents.
 
@@ -9,9 +9,9 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{validate_state, Boundary, Shape};
+use super::{validate_genome, Genome, Layout};
 
-pub const SCHEMA: u32 = 3;
+pub const SCHEMA: u32 = 4;
 const KIND: &str = "substrate_checkpoint";
 
 #[derive(Args, Debug, Clone, Serialize, Deserialize)]
@@ -28,10 +28,15 @@ pub struct RunArgs {
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tb_logdir: Option<PathBuf>,
-    #[arg(long, default_value_t = 2)]
-    pub dimensions: usize,
+    /// Three-input Boolean truth-table gates; a disclosed digital-program prior.
+    #[arg(long, default_value_t = 256)]
+    pub gates: usize,
+    /// Writable bits, inherited at birth and reset for every scoring life.
+    #[arg(long, default_value_t = 128)]
+    pub state_bits: usize,
+    /// Prediction-code precision, from 1 through 31 bits.
     #[arg(long, default_value_t = 16)]
-    pub side: usize,
+    pub prediction_bits: u32,
     #[arg(long, default_value_t = 128)]
     pub population: usize,
     #[arg(long, default_value_t = 256)]
@@ -39,9 +44,6 @@ pub struct RunArgs {
     /// Identical complete evaluation windows per candidate before reproduction.
     #[arg(long, default_value_t = 8)]
     pub trials: usize,
-    /// Complete stream-and-collide lattice steps per revealed bit; 0 selects one.
-    #[arg(long, default_value_t = 0)]
-    pub steps_per_bit: u32,
     #[arg(long, default_value_t = 10000)]
     pub generations: u64,
     /// Per-invocation wall budget; 0 disables. Finish the current evidence round.
@@ -51,22 +53,39 @@ pub struct RunArgs {
     pub checkpoint_seconds: u64,
     #[arg(long, default_value_t = 1)]
     pub seed: u64,
-    /// Local-walk mutation events per birth; each toggles one random channel.
+    /// Events per birth: uniformly choose source reroute, truth-table flip, birth
+    /// bit flip, memory-route reroute, output reroute, or initial-prediction flip.
+    /// Each location and eligible wire/bit is chosen uniformly; reroutes may be unchanged.
     #[arg(long, default_value_t = 8)]
-    pub mutation_sites: usize,
-    /// Probability of also copying one periodic spatial segment within a world.
-    #[arg(long, default_value_t = 0.25)]
-    pub spatial_copy_probability: f64,
+    pub mutation_events: usize,
+    /// Environment arm: relabel every life's byte alphabet by a fresh random
+    /// permutation (identical for all candidates in a trial; development
+    /// chunks keep fixed permutations so champion comparisons stay paired).
+    /// Static predictors cannot transfer across lives; only within-life
+    /// acquisition exploits the preserved sequence structure. Default off:
+    /// the plain-text arm is the control.
+    #[arg(long, default_value_t = false)]
+    #[serde(default)]
+    pub life_relabel: bool,
 }
 
 impl RunArgs {
+    pub fn layout(&self) -> Layout {
+        Layout {
+            gates: self.gates,
+            state_bits: self.state_bits,
+            prediction_bits: self.prediction_bits,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
-        let shape = Shape::uniform(self.dimensions, self.side)?;
+        let layout = self.layout();
+        layout.validate()?;
         ensure!(self.population >= 2, "population must be at least two");
         ensure!(
             self.population
-                .checked_mul(shape.volume())
-                .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()))
+                .checked_mul(layout.wire_count())
+                .and_then(|n| n.checked_mul(std::mem::size_of::<u32>()))
                 .is_some(),
             "population storage overflows"
         );
@@ -89,12 +108,7 @@ impl RunArgs {
             self.checkpoint_seconds > 0,
             "checkpoint-seconds must be positive"
         );
-        ensure!(self.mutation_sites > 0, "mutation-sites must be positive");
-        ensure!(
-            self.spatial_copy_probability.is_finite()
-                && (0.0..=1.0).contains(&self.spatial_copy_probability),
-            "spatial-copy-probability must be in [0,1]"
-        );
+        ensure!(self.mutation_events > 0, "mutation-events must be positive");
         ensure!(
             self.generations
                 .checked_add(1)
@@ -118,7 +132,8 @@ pub struct Source {
 pub struct Individual {
     pub id: u64,
     pub parent: Option<u64>,
-    pub state: Vec<u64>,
+    /// Heritable program and initial memory/prediction; never a terminal life state.
+    pub genome: Genome,
     pub train_bpb: f64,
     pub trials: usize,
     pub scored_bytes: usize,
@@ -139,8 +154,7 @@ pub struct Snapshot {
     pub schema: u32,
     pub kind: String,
     pub args: RunArgs,
-    pub shape: Shape,
-    pub boundary: Boundary,
+    pub layout: Layout,
     pub train: Source,
     pub development: Option<Source>,
     pub implementation_sha256: String,
@@ -150,10 +164,9 @@ pub struct Snapshot {
     pub population: Vec<Individual>,
     pub best: Champion,
     pub evaluated_bytes: u64,
-    /// Complete lattice-site updates, not particle updates or FLOPs.
-    pub site_steps: u64,
+    /// Boolean gate evaluations; excludes memory/output routing and feedback work.
+    pub gate_evaluations: u64,
     pub mutation_dose: u64,
-    pub copied_sites: u64,
     pub elapsed_seconds: f64,
     pub metrics_bytes: u64,
     pub metrics_sha256: String,
@@ -209,14 +222,8 @@ impl Snapshot {
         );
         self.args.validate()?;
         ensure!(
-            self.shape == Shape::uniform(self.args.dimensions, self.args.side)?,
-            "shape disagrees with configuration"
-        );
-        self.boundary.validate(&self.shape)?;
-        let expected = Boundary::for_shape(&self.shape, self.args.steps_per_bit);
-        ensure!(
-            serde_json::to_value(&self.boundary)? == serde_json::to_value(expected)?,
-            "boundary disagrees with configuration"
+            self.layout == self.args.layout(),
+            "layout disagrees with configuration"
         );
         ensure!(
             self.generation <= self.args.generations,
@@ -296,7 +303,7 @@ impl Snapshot {
     }
 
     fn validate_individual(&self, individual: &Individual) -> Result<()> {
-        validate_state(&self.shape, &individual.state)?;
+        validate_genome(&self.layout, &individual.genome)?;
         ensure!(
             individual.train_bpb.is_finite() && individual.train_bpb >= 0.0,
             "invalid fitness"
@@ -362,19 +369,23 @@ pub fn evaluate(checkpoint: &Path, data: &Path) -> Result<()> {
 }
 
 /// Read a frozen champion without opening or changing its training run.
-pub fn load_champion(path: &Path) -> Result<(Shape, Boundary, Vec<u64>)> {
+pub fn load_champion(path: &Path) -> Result<(Layout, Genome)> {
     let state = read_snapshot(path)?;
-    Ok((state.shape, state.boundary, state.best.individual.state))
+    Ok((state.layout, state.best.individual.genome))
 }
 
 #[cfg(feature = "cuda")]
 mod runtime {
     use super::*;
     use crate::rng::stream_rng;
-    use crate::substrate::{cuda::Engine, sample_state, ScoreRequest};
+    use crate::substrate::{
+        apply_mutation_event, byte_permutation, cuda::Engine, relabel_bytes, sample_genome,
+        ScoreRequest,
+    };
     use rand::Rng;
     use serde_json::{json, Value};
     use std::{
+        borrow::Cow,
         fs::{self, File, OpenOptions},
         io::{Seek, SeekFrom, Write},
         time::Instant,
@@ -505,40 +516,33 @@ mod runtime {
         }
     }
 
-    fn work(state: &mut Snapshot, bytes_per_world: usize, worlds: usize) -> Result<()> {
-        let bytes = (bytes_per_world as u64)
-            .checked_mul(worlds as u64)
+    fn work(state: &mut Snapshot, bytes_per_genome: usize, genomes: usize) -> Result<()> {
+        let bytes = (bytes_per_genome as u64)
+            .checked_mul(genomes as u64)
             .context("byte counter overflow")?;
-        let steps = bytes
+        let evaluations = bytes
             .checked_mul(8)
-            .and_then(|n| n.checked_mul(state.boundary.steps_per_bit as u64))
-            .and_then(|n| n.checked_mul(state.shape.volume() as u64))
-            .context("site-step counter overflow")?;
+            .and_then(|n| n.checked_mul(state.layout.gates as u64))
+            .context("gate-evaluation counter overflow")?;
         let evaluated_bytes = state
             .evaluated_bytes
             .checked_add(bytes)
             .context("byte counter overflow")?;
-        let site_steps = state
-            .site_steps
-            .checked_add(steps)
-            .context("site-step counter overflow")?;
+        let gate_evaluations = state
+            .gate_evaluations
+            .checked_add(evaluations)
+            .context("gate-evaluation counter overflow")?;
         state.evaluated_bytes = evaluated_bytes;
-        state.site_steps = site_steps;
+        state.gate_evaluations = gate_evaluations;
         Ok(())
     }
 
-    fn losses(
-        engine: &mut Engine,
-        worlds: &[Vec<u64>],
-        bytes: &[u8],
-        boundary: &Boundary,
-    ) -> Result<Vec<f64>> {
+    fn losses(engine: &mut Engine, genomes: &[Genome], bytes: &[u8]) -> Result<Vec<f64>> {
         let result = engine.score(
-            worlds,
+            genomes,
             bytes,
             bytes,
             &ScoreRequest {
-                boundary: boundary.clone(),
                 neutral_prefix_bits: 0,
                 score_start_bit: 0,
                 score_end_bit: bytes.len() * 8,
@@ -546,27 +550,47 @@ mod runtime {
             },
         )?;
         ensure!(
-            result.loss_bits.len() == worlds.len()
+            result.loss_bits.len() == genomes.len()
                 && result.loss_bits.iter().all(|x| x.is_finite() && *x >= 0.0),
             "CUDA returned invalid losses"
         );
         Ok(result.loss_bits)
     }
 
+    /// Namespaces relabel permutations away from birth and founder streams.
+    const RELABEL_ROOT_XOR: u64 = 0x5EED_1ABE_0000_0001;
+
+    /// The bytes of one life. With relabeling, the permutation is a
+    /// deterministic function of (seed, stream) only, so every candidate in
+    /// the life sees the same relabeled bytes and a resumed run replays the
+    /// identical life. Training streams are train-cursor offsets (fresh
+    /// permutation per life); development streams are chunk indices (the
+    /// same relabeled development lives every generation, keeping champion
+    /// comparisons paired).
+    fn life_bytes<'a>(seed: u64, stream: u64, chunk: &'a [u8], relabel: bool) -> Cow<'a, [u8]> {
+        if relabel {
+            let perm = byte_permutation(&mut stream_rng(seed ^ RELABEL_ROOT_XOR, stream));
+            Cow::Owned(relabel_bytes(chunk, &perm))
+        } else {
+            Cow::Borrowed(chunk)
+        }
+    }
+
     fn full_source(
         engine: &mut Engine,
-        worlds: &[Vec<u64>],
+        genomes: &[Genome],
         bytes: &[u8],
         window: usize,
-        boundary: &Boundary,
+        seed: u64,
+        relabel: bool,
     ) -> Result<Vec<f64>> {
-        let mut sums = vec![0.0; worlds.len()];
+        let mut sums = vec![0.0; genomes.len()];
         // Each window is a fresh life, including the final short byte window.
-        for chunk in bytes.chunks(window) {
-            for (sum, loss) in sums
-                .iter_mut()
-                .zip(losses(engine, worlds, chunk, boundary)?)
-            {
+        for (index, chunk) in bytes.chunks(window).enumerate() {
+            // High-bit namespace keeps full-source streams disjoint from
+            // training train-cursor streams.
+            let chunk = life_bytes(seed, (1u64 << 63) | index as u64, chunk, relabel);
+            for (sum, loss) in sums.iter_mut().zip(losses(engine, genomes, &chunk)?) {
                 *sum += loss;
             }
         }
@@ -582,29 +606,31 @@ mod runtime {
         train: &[u8],
         development: Option<&[u8]>,
     ) -> Result<()> {
-        let worlds: Vec<_> = state
+        let genomes: Vec<_> = state
             .population
             .iter_mut()
-            .map(|p| std::mem::take(&mut p.state))
+            .map(|p| std::mem::take(&mut p.genome))
             .collect();
-        let mut sums = vec![0.0; worlds.len()];
+        let mut sums = vec![0.0; genomes.len()];
         let mut scored_bytes = 0usize;
         for _ in 0..state.args.trials {
             let end = state
                 .train_cursor
                 .saturating_add(state.args.window_bytes)
                 .min(train.len());
-            let chunk = &train[state.train_cursor..end];
-            for (sum, loss) in sums
-                .iter_mut()
-                .zip(losses(engine, &worlds, chunk, &state.boundary)?)
-            {
+            let chunk = life_bytes(
+                state.args.seed,
+                state.train_cursor as u64,
+                &train[state.train_cursor..end],
+                state.args.life_relabel,
+            );
+            for (sum, loss) in sums.iter_mut().zip(losses(engine, &genomes, &chunk)?) {
                 *sum += loss;
             }
             scored_bytes += chunk.len();
             state.train_cursor = if end == train.len() { 0 } else { end };
         }
-        work(state, scored_bytes, worlds.len())?;
+        work(state, scored_bytes, genomes.len())?;
         for (individual, sum) in state.population.iter_mut().zip(sums) {
             individual.train_bpb = sum / scored_bytes as f64;
             individual.scored_bytes = scored_bytes;
@@ -613,12 +639,13 @@ mod runtime {
         let (scores, source, denominator) = if let Some(bytes) = development {
             let scores = full_source(
                 engine,
-                &worlds,
+                &genomes,
                 bytes,
                 state.args.window_bytes,
-                &state.boundary,
+                state.args.seed,
+                state.args.life_relabel,
             )?;
-            work(state, bytes.len(), worlds.len())?;
+            work(state, bytes.len(), genomes.len())?;
             (scores, "development", bytes.len())
         } else {
             (
@@ -627,15 +654,15 @@ mod runtime {
                 scored_bytes,
             )
         };
-        for (individual, world) in state.population.iter_mut().zip(worlds) {
-            individual.state = world;
+        for (individual, genome) in state.population.iter_mut().zip(genomes) {
+            individual.genome = genome;
         }
         let winner = (0..scores.len())
             .min_by(|&a, &b| scores[a].total_cmp(&scores[b]).then(a.cmp(&b)))
             .unwrap();
         // Rotating training cohorts are incomparable across generations. Without
         // fixed development evidence, export the current cohort's winner instead
-        // of retaining whichever historical world encountered the easiest text.
+        // of retaining whichever historical program encountered the easiest text.
         if development.is_none() || state.generation == 0 || scores[winner] < state.best.bpb {
             state.best = Champion {
                 individual: state.population[winner].clone(),
@@ -700,39 +727,18 @@ mod runtime {
                 order[rank]
             };
             let parent = &state.population[selected];
-            let mut world = parent.state.clone();
-            if rng.gen_bool(state.args.spatial_copy_probability) {
-                let axis = rng.gen_range(0..state.shape.dims.len());
-                let length = rng.gen_range(1..=state.shape.dims[axis]);
-                let mut source = rng.gen_range(0..world.len());
-                let mut destination = rng.gen_range(0..world.len());
-                for _ in 0..length {
-                    world[destination] = parent.state[source];
-                    source = state.shape.neighbor(source, axis, true);
-                    destination = state.shape.neighbor(destination, axis, true);
-                }
-                state.copied_sites = state
-                    .copied_sites
-                    .checked_add(length as u64)
-                    .context("copy dose overflow")?;
-            }
-            let mut site = rng.gen_range(0..world.len());
-            for _ in 0..state.args.mutation_sites {
-                world[site] ^= 1u64 << rng.gen_range(0..state.shape.channel_count());
-                site = state.shape.neighbor(
-                    site,
-                    rng.gen_range(0..state.shape.dims.len()),
-                    rng.gen_bool(0.5),
-                );
+            let mut genome = parent.genome.clone();
+            for _ in 0..state.args.mutation_events {
+                apply_mutation_event(&state.layout, &mut genome, &mut rng);
             }
             state.mutation_dose = state
                 .mutation_dose
-                .checked_add(state.args.mutation_sites as u64)
+                .checked_add(state.args.mutation_events as u64)
                 .context("mutation dose overflow")?;
             children.push(Individual {
                 id,
                 parent: Some(parent.id),
-                state: world,
+                genome,
                 train_bpb: 0.0,
                 trials: 0,
                 scored_bytes: 0,
@@ -747,22 +753,14 @@ mod runtime {
         let mut ranked: Vec<_> = state.population.iter().map(|p| p.train_bpb).collect();
         ranked.sort_by(f64::total_cmp);
         let mut variance = 0.0;
-        let moving_channels = (state.shape.channel_count() - 1) as f64;
-        for site in 0..state.shape.volume() {
+        for bit in 0..state.layout.state_bits {
             let mean = state
                 .population
                 .iter()
-                .map(|p| (p.state[site] >> 1).count_ones() as f64 / moving_channels)
+                .map(|p| f64::from(p.genome.initial_state[bit]))
                 .sum::<f64>()
                 / state.population.len() as f64;
-            variance += state
-                .population
-                .iter()
-                .map(|p| {
-                    ((p.state[site] >> 1).count_ones() as f64 / moving_channels - mean).powi(2)
-                })
-                .sum::<f64>()
-                / state.population.len() as f64;
+            variance += mean * (1.0 - mean);
         }
         json!({"schema": SCHEMA, "kind": "substrate_metrics", "event": event,
             "generation": state.generation, "population": state.population.len(),
@@ -773,12 +771,16 @@ mod runtime {
             "train_cursor": state.train_cursor, "best_bpb": state.best.bpb,
             "best_generation": state.best.generation, "best_selection_source": state.best.selection_source,
             "best_scored_bytes": state.best.scored_bytes, "evaluated_bytes": state.evaluated_bytes,
-            "site_steps": state.site_steps, "mutation_dose": state.mutation_dose,
-            "copied_sites": state.copied_sites, "mean_site_variance": variance / state.shape.volume() as f64,
+            "gate_evaluations": state.gate_evaluations, "mutation_dose": state.mutation_dose,
+            "mean_initial_bit_variance": variance / state.layout.state_bits as f64,
+            "work_accounting": "gate_evaluations=bytes*8*gates; excludes feedback construction and memory/output routing",
+            "model": super::super::MODEL,
             "elapsed_seconds": state.elapsed_seconds, "round_seconds": round_seconds,
             "execution_mode": mode, "parent_selection": "tie_averaged_linear_rank_plus_0.05_uniform",
-            "mutation_policy": "local_walk_uniform_channel_toggle_plus_spatial_copy",
-            "scoring": "raw_bytes_msb_first_fresh_window_lives", "held_out_learning_claim": false})
+            "mutation_policy": "uniform_six_kinds_and_uniform_discrete_locations; reroutes_may_be_unchanged",
+            "mutation_kinds": ["gate_source_reroute", "gate_truth_table_bit_flip", "initial_memory_bit_flip", "next_state_wire_reroute", "output_wire_reroute", "initial_prediction_bit_flip"],
+            "scoring": "raw_bytes_msb_first_fresh_window_lives", "life_relabel": state.args.life_relabel,
+            "held_out_learning_claim": false})
     }
 
     pub(super) fn run(mut args: RunArgs) -> Result<()> {
@@ -794,16 +796,15 @@ mod runtime {
         }
         args.train = train_identity.path.clone();
         args.development = development.as_ref().map(|(s, _)| s.path.clone());
-        let shape = Shape::uniform(args.dimensions, args.side)?;
-        let boundary = Boundary::for_shape(&shape, args.steps_per_bit);
-        let mut engine = Engine::new(&shape)?;
+        let layout = args.layout();
+        let mut engine = Engine::new(&layout)?;
         let population: Vec<_> = (0..args.population)
             .map(|index| {
                 let mut rng = stream_rng(args.seed, index as u64);
                 Individual {
                     id: index as u64,
                     parent: None,
-                    state: sample_state(&shape, &mut rng),
+                    genome: sample_genome(&layout, &mut rng),
                     train_bpb: 0.0,
                     trials: 0,
                     scored_bytes: 0,
@@ -833,8 +834,7 @@ mod runtime {
             schema: SCHEMA,
             kind: KIND.into(),
             args,
-            shape,
-            boundary,
+            layout,
             train: train_identity,
             development: development.as_ref().map(|(s, _)| s.clone()),
             implementation_sha256: implementation_sha256(),
@@ -843,9 +843,8 @@ mod runtime {
             population,
             best,
             evaluated_bytes: 0,
-            site_steps: 0,
+            gate_evaluations: 0,
             mutation_dose: 0,
-            copied_sites: 0,
             elapsed_seconds: 0.0,
             metrics_bytes: 0,
             metrics_sha256: String::new(),
@@ -866,7 +865,7 @@ mod runtime {
         journal.append(&metrics(
             &state,
             "initial",
-            engine.execution_mode(),
+            engine.mode(),
             state.elapsed_seconds,
         ))?;
         journal.checkpoint(&dir, &mut state, true)?;
@@ -909,7 +908,7 @@ mod runtime {
         }
         state.args.run_dir = dir.clone();
         state.args.validate()?;
-        let mut engine = Engine::new(&state.shape)?;
+        let mut engine = Engine::new(&state.layout)?;
         let tb_dir = state
             .args
             .tb_logdir
@@ -950,7 +949,7 @@ mod runtime {
             journal.append(&metrics(
                 state,
                 "round",
-                engine.execution_mode(),
+                engine.mode(),
                 round.elapsed().as_secs_f64(),
             ))?;
             if checkpointed.elapsed().as_secs() >= state.args.checkpoint_seconds {
@@ -959,7 +958,7 @@ mod runtime {
             }
         }
         state.elapsed_seconds = previous_elapsed + started.elapsed().as_secs_f64();
-        let mut stop = metrics(state, "stop", engine.execution_mode(), 0.0);
+        let mut stop = metrics(state, "stop", engine.mode(), 0.0);
         stop["reason"] = json!(if state.generation == state.args.generations {
             "generation_target"
         } else {
@@ -977,14 +976,17 @@ mod runtime {
         if let Some(development) = &state.development {
             distinct(development, &identity)?;
         }
-        let mut engine = Engine::new(&state.shape)?;
-        let worlds = vec![state.best.individual.state];
+        let mut engine = Engine::new(&state.layout)?;
+        let genomes = vec![state.best.individual.genome];
+        // Frozen evaluation always reads the explicit source as-is: it is the
+        // plain-text transfer readout, never silently relabeled.
         let scores = full_source(
             &mut engine,
-            &worlds,
+            &genomes,
             &bytes,
             state.args.window_bytes,
-            &state.boundary,
+            state.args.seed,
+            false,
         )?;
         println!(
             "{}",
@@ -994,7 +996,8 @@ mod runtime {
             "selection_source": state.best.selection_source, "source": identity,
             "bpb": scores[0], "loss_bits": scores[0] * bytes.len() as f64, "scored_bytes": bytes.len(),
             "window_bytes": state.args.window_bytes, "scoring": "raw_bytes_msb_first_fresh_window_lives",
-            "execution_mode": engine.execution_mode(), "elapsed_seconds": started.elapsed().as_secs_f64()})
+            "trained_with_life_relabel": state.args.life_relabel, "evaluation_relabel": false,
+            "execution_mode": engine.mode(), "elapsed_seconds": started.elapsed().as_secs_f64()})
         );
         Ok(())
     }
