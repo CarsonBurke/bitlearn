@@ -1902,38 +1902,38 @@ pub fn mutated<R: Rng + ?Sized>(parent: &Genome, rng: &mut R, sigma: f32, rate: 
     }
 
     let len = g.prog.len();
-    // Stay below Eigen's error threshold on multi-instruction assemblies:
-    // 80% single-event births, 15% two-event births, 5% heavy-tail 3..=10 bursts.
+    // Stay well below Eigen's error threshold on multi-instruction assemblies:
+    // 85% single-event births, 13% two-event births, 2% heavy-tail 3..=6 bursts.
     let roll_n: f32 = rng.gen();
-    let n_events = if roll_n < 0.80 {
+    let n_events = if roll_n < 0.85 {
         1
-    } else if roll_n < 0.95 {
+    } else if roll_n < 0.98 {
         2
     } else {
-        rng.gen_range(3..=10)
+        rng.gen_range(3..=6)
     };
     let step_sigma = sigma.max(0.05);
     for _ in 0..n_events {
         let slot = rng.gen_range(0..len);
         let roll: f32 = rng.gen();
-        if roll < 0.45 {
+        if roll < 0.55 {
             // Multi-scale continuous scalar step on one instruction.
             let scale = match rng.gen_range(0..3) {
-                0 => 0.25,
-                1 => 1.0,
-                _ => 4.0,
+                0 => 0.15,
+                1 => 0.5,
+                _ => 2.0,
             };
             let ins = &mut g.prog[slot];
             match rng.gen_range(0..5) {
                 0 => {
-                    if rng.gen::<f32>() < 0.20 {
+                    if rng.gen::<f32>() < 0.15 {
                         ins.imm = 0.0;
                         ins.imm_vec.fill(0.0);
                     } else {
-                        let vscale = if rng.gen::<f32>() < 0.25 { 32.0 } else { scale };
+                        let vscale = if rng.gen::<f32>() < 0.08 { 16.0 } else { scale };
                         ins.imm += gauss(rng) * step_sigma * vscale;
                         if !ins.imm_vec.is_empty() {
-                            if rng.gen::<f32>() < 0.5 {
+                            if rng.gen::<f32>() < 0.65 {
                                 let k = rng.gen_range(0..ins.imm_vec.len());
                                 ins.imm_vec[k] += gauss(rng) * step_sigma * vscale;
                             } else {
@@ -1945,7 +1945,7 @@ pub fn mutated<R: Rng + ?Sized>(parent: &Genome, rng: &mut R, sigma: f32, rate: 
                     }
                 }
                 1 => {
-                    if rng.gen::<f32>() < 0.25 {
+                    if rng.gen::<f32>() < 0.15 {
                         ins.imm_mix = -ins.imm_mix + gauss(rng) * step_sigma;
                     } else {
                         ins.imm_mix += gauss(rng) * step_sigma * scale;
@@ -1955,7 +1955,7 @@ pub fn mutated<R: Rng + ?Sized>(parent: &Genome, rng: &mut R, sigma: f32, rate: 
                 3 => ins.jump_coef += gauss(rng) * step_sigma * scale,
                 _ => ins.jump_offset += gauss(rng) * step_sigma * scale * 2.0,
             }
-        } else if roll < 0.88 {
+        } else if roll < 0.90 {
             // Single-step discrete reroute: promote a new opcode, operand
             // register, or writable destination register above the current
             // argmax so discrete routing can hop in one mutation event.
@@ -2039,14 +2039,16 @@ pub fn segment_parent_weights(seg_losses: &[Vec<f64>]) -> Vec<f64> {
             for rank in 0..gate {
                 exploit_sum += (-(rank as f64) / temp).exp();
             }
-            let explore_w = 0.05 / (pop as f64);
+            let viable = ((pop as f64) * 0.75).ceil().max(gate as f64) as usize;
+            let explore_w = 0.05 / (viable as f64);
             for (rank, &idx) in order.iter().enumerate() {
                 let exploit_w = if rank < gate {
                     0.95 * (-(rank as f64) / temp).exp() / exploit_sum
                 } else {
                     0.0
                 };
-                weights[idx] += exploit_w + explore_w;
+                let exp_w = if rank < viable { explore_w } else { 0.0 };
+                weights[idx] += exploit_w + exp_w;
             }
         }
     }
@@ -2556,11 +2558,18 @@ pub(crate) fn evolve_with_scorer(
                 (w, tot)
             })
             .collect();
+        let island_best: Vec<usize> = island_bounds
+            .iter()
+            .map(|&(lo, hi)| {
+                (lo..hi)
+                    .min_by(|&a, &b| bpbs[a].total_cmp(&bpbs[b]))
+                    .unwrap_or(lo)
+            })
+            .collect();
         let migrate_gen = n_islands > 1 && gen % 25 == 24;
-        // No elite clones and asexual birth: the project's selection lock
-        // (crossover was measured overwhelmingly destructive on the main
-        // line). Every child is a mutated draw from its island's parent
-        // distribution (with rare ring migration every 25 generations).
+        // No elite clones and asexual birth with rare biological Horizontal Gene
+        // Transfer (transposon block append from a neighboring island's leader
+        // without overwriting existing working instructions).
         let births: Vec<(usize, Genome, Option<Genome>)> = (0..cfg.population)
             .into_par_iter()
             .map(|child| {
@@ -2593,6 +2602,17 @@ pub(crate) fn evolve_with_scorer(
                 }
                 if rng.gen::<f32>() < cfg.del_rate {
                     delete_segment(&mut child, &mut rng);
+                }
+                if n_islands > 1 && rng.gen::<f32>() < 0.02 {
+                    let donor_isl = (src_isl + 1 + rng.gen_range(0..n_islands - 1)) % n_islands;
+                    let donor = &pop[island_best[donor_isl]];
+                    let dlen = donor.prog.len();
+                    if dlen >= 2 && child.prog.len() + 2 <= layout.prog {
+                        let max_k = (layout.prog - child.prog.len()).min(dlen).min(4);
+                        let k = rng.gen_range(2..=max_k);
+                        let start = rng.gen_range(0..=dlen - k);
+                        child.prog.extend_from_slice(&donor.prog[start..start + k]);
+                    }
                 }
                 (parent, child, sample)
             })
