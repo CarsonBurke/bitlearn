@@ -253,7 +253,7 @@ pub fn sample_genome<R: Rng + ?Sized>(layout: &Layout, rng: &mut R) -> Genome {
                 a: (0..layout.regs).map(|_| s(rng)).collect(),
                 b: (0..layout.regs).map(|_| s(rng)).collect(),
                 dst: (0..=layout.regs).map(|_| s(rng)).collect(),
-                imm: gauss(rng) * 0.25,
+                imm: if rng.gen::<f32>() < 0.5 { 0.0 } else { gauss(rng) * 0.25 },
                 imm_mix: s(rng),
                 jump_bias: -1.5 + s(rng),
                 jump_coef: s(rng),
@@ -1681,7 +1681,13 @@ pub fn mutated<R: Rng + ?Sized>(parent: &Genome, rng: &mut R, sigma: f32, rate: 
             };
             let ins = &mut g.prog[slot];
             match rng.gen_range(0..5) {
-                0 => ins.imm += gauss(rng) * step_sigma * scale,
+                0 => {
+                    if rng.gen::<f32>() < 0.20 {
+                        ins.imm = 0.0;
+                    } else {
+                        ins.imm += gauss(rng) * step_sigma * scale;
+                    }
+                }
                 1 => {
                     if rng.gen::<f32>() < 0.25 {
                         ins.imm_mix = -ins.imm_mix + gauss(rng) * step_sigma;
