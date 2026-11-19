@@ -37,7 +37,7 @@ fn genome(layout: &Layout, prog: Vec<Instr>) -> Genome {
 
 #[test]
 fn counter_integrates_input() {
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0 };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0, dynamic_emit: false, energy_cost: 0.0 };
     // R4 += IN every microstep (single slot, fallthrough wraps to itself).
     let g = genome(&layout, vec![instr(&layout, Op::Add, 4, REG_IN, 4)]);
     let mut st = g.initial();
@@ -48,7 +48,7 @@ fn counter_integrates_input() {
 
 #[test]
 fn jump_loops_to_same_slot() {
-    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0 };
+    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0, dynamic_emit: false, energy_cost: 0.0 };
     let mut inc = instr(&layout, Op::Add, 4, REG_ONE, 4);
     inc.jump_bias = HI; // unconditional jump to slot 0
     let g = genome(
@@ -67,7 +67,7 @@ fn jump_loops_to_same_slot() {
 
 #[test]
 fn one_instruction_addresses_any_cell_symmetrically() {
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0 };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0, dynamic_emit: false, energy_cost: 0.0 };
     // STORE ram[R5] <- R6, no register write (dst = sink).
     let store = instr(&layout, Op::Store, 5, 6, layout.regs);
     let g = genome(&layout, vec![store]);
@@ -92,7 +92,7 @@ fn one_instruction_addresses_any_cell_symmetrically() {
 
 #[test]
 fn lag_one_predictor_scores_better_on_constant_bits() {
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0 };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0, dynamic_emit: false, energy_cost: 0.0 };
     // PRED <- IN: predict the next bit equals the last revealed bit.
     let mut g = genome(&layout, vec![instr(&layout, Op::Mov, REG_IN, REG_ONE, REG_PRED)]);
     g.init_regs[REG_PRED] = 0.5; // only the first bit is unpredicted
@@ -125,7 +125,7 @@ fn random_founders_are_finite() {
 #[test]
 fn lag_one_predictor_uses_prefix_experience() {
     use bitlearn::softcpu::{suffix_loss_after_prefix, PrefixMode};
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0 };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0, dynamic_emit: false, energy_cost: 0.0 };
     let mut g = genome(&layout, vec![instr(&layout, Op::Mov, REG_IN, REG_ONE, REG_PRED)]);
     g.init_regs[REG_PRED] = 0.0;
     let bytes = [0xFFu8; 16];
@@ -156,7 +156,7 @@ fn hard_pc_founders_are_finite() {
 fn duplication_grows_and_relative_loop_still_loops() {
     use bitlearn::rng::stream_rng;
     use bitlearn::softcpu::{delete_segment, duplicate_segment};
-    let layout = Layout { regs: 8, ram: 8, prog: 8, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0 };
+    let layout = Layout { regs: 8, ram: 8, prog: 8, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1, dynamic_steps: false, study_steps: 0, dynamic_emit: false, energy_cost: 0.0 };
     let mut inc = instr(&layout, Op::Add, 4, REG_ONE, 4);
     inc.jump_bias = HI; // jump_offset 0: loop on self, wherever it sits
     let mut g = genome(&layout, vec![inc]);
@@ -190,6 +190,8 @@ fn resume_replays_uninterrupted_trajectory_exactly() {
         lanes: 1,
         dynamic_steps: false,
         study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     // 512 B with 128 B windows: the cursor wraps after generation 3, so
     // the resumed segment must replay the wrap identically.
@@ -279,6 +281,8 @@ fn resume_with_drifted_config_is_rejected() {
         lanes: 1,
         dynamic_steps: false,
         study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
     let cfg = |trials: usize, resume: Option<PopulationCheckpoint>| EvolveConfig {
@@ -335,6 +339,8 @@ fn relabel_evolve_replays_through_checkpoint() {
         lanes: 1,
         dynamic_steps: false,
         study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     let data: Vec<u8> = (0..512u32)
         .map(|i| ((i * 31 + i / 7) % 251) as u8)
@@ -392,6 +398,8 @@ fn online_unigram_learner_adapts_from_blank_ram() {
         lanes: 1,
         dynamic_steps: false,
         study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     // 1-instruction online logistic-regression unigram learner:
     // ram[R4] += 0.5 * REG_ERR (imm=0, imm_mix=0 -> 1-sigm(0)=0.5), REG_PRED <- ram[R4].
@@ -432,6 +440,8 @@ fn online_markov_context_learner_learns_multi_bit_patterns_over_long_life() {
         lanes: 1,
         dynamic_steps: false,
         study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     // 4-instruction online 5-bit Markov context learner from blank RAM:
     // [0] ACCUM sink <- ram[R4] += 0.5 * REG_ERR
@@ -503,6 +513,8 @@ fn online_context_learner_survives_byte_relabeling() {
         lanes: 1,
         dynamic_steps: false,
         study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     let mut s0 = instr(&layout, Op::Accum, 4, REG_ERR, layout.regs);
     s0.imm = 0.0;
@@ -543,6 +555,8 @@ fn hard_pc_soft_ops_is_smooth_and_matches_crisp_limit() {
         lanes: 1,
         dynamic_steps: false,
         study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     let hybrid = Layout { soft_ops: true, ..hard };
     // Crisp one-hot program: hard_pc+soft_ops agrees closely with hard_pc+hard_ops
@@ -586,6 +600,8 @@ fn complement_twin_blocks_static_predictors_and_rewards_one_op_learner() {
         lanes: 1,
         dynamic_steps: false,
         study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     // Biased ASCII-like bytes (0x20 = space, 1 one / 7 zeros): static predictor
     // with positive PRED wins one half but loses on complement so twin average >= 8.0.
@@ -637,6 +653,8 @@ fn simd_lanes_support_dynamic_perm_sum_and_gather_scatter() {
         lanes: 4,
         dynamic_steps: false,
         study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     let mut s1 = instr(&layout, Op::Add, 4, REG_IN, 4);
     s1.imm = 0.0;
@@ -691,6 +709,8 @@ fn study_buffer_and_dynamic_yield_acquire_without_online_err() {
         lanes: 4,
         dynamic_steps: true,
         study_steps: 64,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     let mut sub_half = instr(&layout, Op::Sub, 5, REG_ONE, 5);
     sub_half.imm = 0.5;
@@ -716,4 +736,58 @@ fn study_buffer_and_dynamic_yield_acquire_without_online_err() {
         inf < 2.0 && opp > 15.0 && (neu - 8.0).abs() > 1.0,
         "study buffer learner failed: inf={inf:.4} neu={neu:.4} opp={opp:.4}"
     );
+}
+
+#[test]
+fn dynamic_emit_chunks_8_bits_and_saves_energy() {
+    // 8-lane organism emitting 8 bits per Yield step vs 1 bit per Yield step
+    // on an all-1s byte stream: both predict perfectly, while the 8-bit
+    // chunker pays ~8x less energy cost.
+    let make_layout = |dynamic_emit: bool, energy_cost: f64| Layout {
+        regs: 8,
+        ram: 32,
+        prog: 3,
+        microsteps: 8,
+        hard_pc: true,
+        fetch_restart: false,
+        soft_ops: false,
+        no_accum: false,
+        lanes: 8,
+        dynamic_steps: true,
+        study_steps: 0,
+        dynamic_emit,
+        energy_cost,
+    };
+    let l_fast = make_layout(true, 0.05);
+    let l_slow = make_layout(false, 0.05);
+    // 0: ADD R4 = ONE + 7.0 (= 8.0 -> Yield width 8)
+    // 1: ADD PRED = ONE + 5.0 (= +6.0 -> p ~ 0.9975 on all 8 lanes)
+    // 2: YIELD a=R4 (loops back to 2)
+    let mut set_k = instr(&l_fast, Op::Add, REG_ONE, REG_ONE, 4);
+    set_k.imm = 7.0;
+    set_k.imm_mix = HI;
+    let mut set_pred = instr(&l_fast, Op::Add, REG_ONE, REG_ONE, REG_PRED);
+    set_pred.imm = 5.0;
+    set_pred.imm_mix = HI;
+    let mut yld = instr(&l_fast, Op::Yield, 4, 0, l_fast.regs);
+    yld.jump_bias = HI;
+    yld.jump_offset = 0.0;
+    let g = genome(&l_fast, vec![set_k, set_pred, yld]);
+    let bytes = [0xFFu8; 64];
+    let bpb_chunked = segment_losses(&l_fast, &g, &bytes, 64)[0] / 64.0;
+    let bpb_single = segment_losses(&l_slow, &g, &bytes, 64)[0] / 64.0;
+    // Pure predictive bpb is ~0.03; energy adds 0.05*8 = 0.40 for 1-bit vs ~0.05 for 8-bit.
+    assert!(
+        bpb_chunked < 0.20 && bpb_single > 0.40 && bpb_single - bpb_chunked > 0.25,
+        "expected 8-bit dynamic_emit to save energy: chunked={bpb_chunked:.4} single={bpb_single:.4}"
+    );
+    // And pure held-out predictive suffix bpb (no energy cost) is near 0 on both.
+    let pred_only = bitlearn::softcpu::suffix_loss_after_prefix(
+        &l_fast,
+        &g,
+        &bytes,
+        16,
+        bitlearn::softcpu::PrefixMode::Informative,
+    ) / 48.0;
+    assert!(pred_only < 0.10, "expected near-zero predictive bpb, got {pred_only:.4}");
 }

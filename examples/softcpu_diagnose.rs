@@ -32,6 +32,7 @@ fn main() {
         layout.lanes = args[i + 1].parse().expect("lanes");
     }
     layout.dynamic_steps = args.iter().any(|s| s == "--dynamic-steps");
+    layout.dynamic_emit = args.iter().any(|s| s == "--dynamic-emit");
     if let Some(i) = args.iter().position(|s| s == "--study-steps") {
         layout.study_steps = args[i + 1].parse().expect("study_steps");
     }

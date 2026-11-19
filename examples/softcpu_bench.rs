@@ -41,6 +41,8 @@ fn main() {
             lanes,
             dynamic_steps: false,
             study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
         };
         let p: Vec<_> = (0..256)
             .map(|i| {

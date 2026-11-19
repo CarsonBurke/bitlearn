@@ -267,6 +267,8 @@ fn main() {
         lanes: 1,
         dynamic_steps: false,
         study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
     };
     let pos_clock = genome(
         &clock_layout,
@@ -318,6 +320,8 @@ fn main() {
             lanes: 1,
             dynamic_steps: false,
             study_steps: 0,
+        dynamic_emit: false,
+        energy_cost: 0.0,
         };
         let f_scores: Vec<f64> = (0..128)
             .into_par_iter()
