@@ -206,6 +206,7 @@ fn resume_replays_uninterrupted_trajectory_exactly() {
         seed: 7,
         life_relabel: false,
         life_complement: false,
+        life_xor: false,
         resume,
         checkpoint_every: 3,
     };
@@ -287,6 +288,7 @@ fn resume_with_drifted_config_is_rejected() {
         seed: 7,
         life_relabel: false,
         life_complement: false,
+        life_xor: false,
         resume,
         checkpoint_every: 1,
     };
@@ -341,6 +343,7 @@ fn relabel_evolve_replays_through_checkpoint() {
         seed: 7,
         life_relabel: true,
         life_complement: false,
+        life_xor: false,
         resume,
         checkpoint_every: 2,
     };

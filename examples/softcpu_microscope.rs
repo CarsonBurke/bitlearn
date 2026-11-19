@@ -341,6 +341,7 @@ fn run_arm(
         seed: 1,
         life_relabel,
         life_complement: true,
+        life_xor: false,
         resume: None,
         checkpoint_every: 0,
     };

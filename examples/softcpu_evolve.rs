@@ -33,6 +33,7 @@ fn main() {
     layout.fetch_restart = args.iter().any(|s| s == "--fetch-restart");
     layout.microsteps = flag(&args, "--microsteps", layout.microsteps);
     layout.prog = flag(&args, "--prog-capacity", layout.prog);
+    layout.ram = flag(&args, "--ram", layout.ram);
     // `--resume <path>`: resume from a population checkpoint if the file
     // exists, else start from founders (so one command works across
     // retried attempts). The checkpoint's embedded layout wins over flags.
@@ -65,13 +66,14 @@ fn main() {
         seed: 1,
         life_relabel: args.iter().any(|s| s == "--life-relabel"),
         life_complement: args.iter().any(|s| s == "--life-complement"),
+        life_xor: args.iter().any(|s| s == "--life-xor"),
         resume,
         checkpoint_every,
     };
     println!(
-        "config: hard_pc={} soft_ops={} fetch_restart={} microsteps={} segment_bytes={} segments={} trials={} sigma={} mutation_rate={} life_relabel={} life_complement={}",
-        layout.hard_pc, layout.soft_ops, layout.fetch_restart, layout.microsteps, cfg.segment_bytes, cfg.segments_per_life, cfg.trials,
-        cfg.sigma, cfg.mutation_rate, cfg.life_relabel, cfg.life_complement
+        "config: hard_pc={} soft_ops={} no_accum={} fetch_restart={} ram={} microsteps={} segment_bytes={} segments={} trials={} sigma={} mutation_rate={} life_relabel={} life_complement={} life_xor={}",
+        layout.hard_pc, layout.soft_ops, layout.no_accum, layout.fetch_restart, layout.ram, layout.microsteps, cfg.segment_bytes, cfg.segments_per_life, cfg.trials,
+        cfg.sigma, cfg.mutation_rate, cfg.life_relabel, cfg.life_complement, cfg.life_xor
     );
     // A resumed segment restarts TB at its first generation so earlier
     // segments' samples stay visible; replayed steps replace themselves.

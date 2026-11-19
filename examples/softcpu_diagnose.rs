@@ -16,18 +16,26 @@ fn main() {
         serde_json::from_slice(&std::fs::read(&args[1]).expect("read genome")).expect("genome json");
     let data = std::fs::read(&args[2]).expect("read data");
     let mut layout = Layout::default();
+    layout.regs = genome.init_regs.len();
+    layout.ram = genome.init_ram.len();
+    layout.prog = genome.prog.len().max(layout.prog);
     layout.hard_pc = args.iter().any(|s| s == "--hard-pc");
     layout.soft_ops = args.iter().any(|s| s == "--soft-ops");
+    layout.no_accum = args.iter().any(|s| s == "--no-accum");
     layout.fetch_restart = args.iter().any(|s| s == "--fetch-restart");
     let life_relabel = args.iter().any(|s| s == "--life-relabel");
+    let life_xor = args.iter().any(|s| s == "--life-xor");
     if let Some(i) = args.iter().position(|s| s == "--microsteps") {
         layout.microsteps = args[i + 1].parse().expect("microsteps");
     }
     let raw = &data[20_000_000..20_000_000 + 32_768];
-    let relabeled;
+    let transformed;
     let window: &[u8] = if life_relabel {
-        relabeled = relabeled_window(99, 0, raw, 4096);
-        &relabeled
+        transformed = relabeled_window(99, 0, raw, 4096);
+        &transformed
+    } else if life_xor {
+        transformed = bitlearn::softcpu::xor_masked_window(99, 0, raw, 4096);
+        &transformed
     } else {
         raw
     };

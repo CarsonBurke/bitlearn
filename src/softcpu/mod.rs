@@ -1039,6 +1039,9 @@ pub struct PopulationCheckpoint {
     /// Antithetic complement-twin arm (see `complement_paired_window`).
     #[serde(default)]
     pub life_complement: bool,
+    /// Per-life random 8-bit XOR mask arm (see `xor_masked_window`).
+    #[serde(default)]
+    pub life_xor: bool,
 }
 
 pub struct EvolveConfig {
@@ -1063,6 +1066,10 @@ pub struct EvolveConfig {
     /// generation so any static predictor mathematically scores >= 8.0 bpb
     /// with zero single-window luck variance.
     pub life_complement: bool,
+    /// XOR every byte in each independent life with a fresh random 8-bit mask.
+    /// Blocks both static ASCII clocks and 1-bit polarity shortcuts while
+    /// preserving per-bit-position marginals as a smooth acquisition ramp.
+    pub life_xor: bool,
     /// Resume from this checkpoint instead of random founders.
     pub resume: Option<PopulationCheckpoint>,
     /// Invoke the checkpointer every this many generations (0 = never).
@@ -1144,6 +1151,24 @@ pub fn relabeled_window(seed: u64, generation: usize, window: &[u8], life_bytes:
 /// `0.5 * (-log2(p) - log2(1 - p)) >= 1.0` bit/bit (>= 8.0 bpb) with exact
 /// zero luck variance, while an online learner that adapts within each life
 /// beats 8.0 on both halves.
+/// XOR every byte in each `life_bytes` life with a fresh random 8-bit mask.
+/// Each bit position `0..7` is independently flipped with probability 0.5 per
+/// life, blocking both static clocks and 1-bit polarity shortcuts while
+/// preserving per-position marginal structure on pure UTF-8.
+pub fn xor_masked_window(seed: u64, generation: usize, window: &[u8], life_bytes: usize) -> Vec<u8> {
+    use crate::rng::stream_rng;
+    let mut out = Vec::with_capacity(window.len());
+    for (trial, chunk) in window.chunks(life_bytes.max(1)).enumerate() {
+        let mut rng = stream_rng(
+            seed ^ 0x5EED_0F0F_0000_0003,
+            (generation as u64).wrapping_mul(4096).wrapping_add(trial as u64),
+        );
+        let mask: u8 = rng.gen();
+        out.extend(chunk.iter().map(|&b| b ^ mask));
+    }
+    out
+}
+
 pub fn complement_paired_window(window: &[u8], life_bytes: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(window.len() * 2);
     for chunk in window.chunks(life_bytes.max(1)) {
@@ -1214,7 +1239,8 @@ pub(crate) fn evolve_with_scorer(
                         && ck.seed == cfg.seed
                         && ck.data_len == data.len()
                         && ck.life_relabel == cfg.life_relabel
-                        && ck.life_complement == cfg.life_complement,
+                        && ck.life_complement == cfg.life_complement
+                        && ck.life_xor == cfg.life_xor,
                     "checkpoint config mismatch"
                 );
                 assert!(
@@ -1268,12 +1294,15 @@ pub(crate) fn evolve_with_scorer(
         // Host-side transforms: CPU and CUDA scorers see identical bytes,
         // so backend parity needs no kernel change.
         let owned_window;
-        let window: &[u8] = if cfg.life_relabel || cfg.life_complement {
-            let base = if cfg.life_relabel {
+        let window: &[u8] = if cfg.life_relabel || cfg.life_xor || cfg.life_complement {
+            let mut base = if cfg.life_relabel {
                 relabeled_window(cfg.seed, gen, raw_window, life_bytes)
             } else {
                 raw_window.to_vec()
             };
+            if cfg.life_xor {
+                base = xor_masked_window(cfg.seed, gen, &base, life_bytes);
+            }
             owned_window = if cfg.life_complement {
                 complement_paired_window(&base, life_bytes)
             } else {
@@ -1352,6 +1381,7 @@ pub(crate) fn evolve_with_scorer(
                 data_len: data.len(),
                 life_relabel: cfg.life_relabel,
                 life_complement: cfg.life_complement,
+                life_xor: cfg.life_xor,
             });
         }
         if gen + 1 == cfg.generations {
