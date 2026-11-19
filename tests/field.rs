@@ -1,6 +1,6 @@
 use bitlearn::field::{
-    evolve_es, segment_losses_trials, suffix_loss_after_prefix, CompiledField, EsConfig,
-    FieldGenome, FieldLayout, CH_ADDR_B, CH_ERR, CH_PRED, D, N_INPUTS,
+    evolve_es, evolve_pop, segment_losses_trials, suffix_loss_after_prefix, CompiledField,
+    EsConfig, FieldGenome, FieldLayout, PopConfig, CH_ADDR_B, CH_IN, CH_PRED, D, N_INPUTS,
 };
 use bitlearn::softcpu::PrefixMode;
 
@@ -19,21 +19,21 @@ fn blank_identity_field_stays_exact_8_bpb() {
 
 #[test]
 fn pure_bilinear_field_learns_online_from_blank_state() {
-    // No coded gates, no coded decay, no coded layers:
-    // just W_s = I plus W_s[CH_PRED, CH_ERR] = 0.25 (s_0[PRED] += 0.25 * s_0[ERR]).
+    // No coded gates, no coded decay, no coded layers, no precomputed BCE gradient:
+    // just W_s[PRED, PRED] = 0.97, W_s[PRED, IN] = 0.25 (pure raw bipolar CH_IN).
     let layout = FieldLayout {
         n_cells: 16,
         steps_per_bit: 1,
     };
-    let mut g = FieldGenome::identity();
+    let mut g = FieldGenome::scaled_identity(0.97);
     let stride = 1 + N_INPUTS;
-    g.params[CH_PRED * stride + 1 + CH_ERR] = 0.25;
+    g.params[CH_PRED * stride + 1 + CH_IN] = 0.25;
     let bytes = [0xFFu8; 64];
     let inf = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Informative) / 32.0;
     let neu = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Neutral) / 32.0;
     let opp = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Opposite) / 32.0;
     assert!(
-        inf < 0.2 && inf < neu - 0.5 && neu < opp - 1.0,
+        inf < 0.05 && inf < neu - 0.1 && neu < opp - 1.0,
         "bilinear online learner failed: inf={inf:.4} neu={neu:.4} opp={opp:.4}"
     );
 }
@@ -90,6 +90,45 @@ fn es_evolves_bilinear_online_learner_on_complement_twins() {
     let opp = suffix_loss_after_prefix(&layout, &center, &data[..64], 32, PrefixMode::Opposite) / 32.0;
     assert!(
         inf < 0.05 && opp > inf + 0.2,
+        "expected strong causal acquisition (inf << opp): inf={inf:.4} opp={opp:.4}"
+    );
+}
+
+#[test]
+fn pop_evolves_bilinear_online_learner_on_complement_twins() {
+    // Pure biological multi-island population evolution (no ES, no gradients, no Adam).
+    let layout = FieldLayout {
+        n_cells: 8,
+        steps_per_bit: 1,
+    };
+    let data = [0xFFu8; 256];
+    let cfg = PopConfig {
+        pop_size: 64,
+        islands: 4,
+        generations: 80,
+        segment_bytes: 32,
+        segments_per_life: 2,
+        trials: 1,
+        select_frac: 0.25,
+        select_rank_temp: 0.15,
+        explore_frac: 0.05,
+        crossover_p: 0.25,
+        migrate_every: 20,
+        seed: 7,
+        life_relabel: false,
+        life_complement: true,
+        life_xor: false,
+    };
+    let (best, hist) = evolve_pop(&layout, &cfg, &data, None, &mut |_| {});
+    let final_bpb = hist.last().unwrap().best_bpb;
+    assert!(
+        final_bpb < 5.0,
+        "expected pop evolution to evolve online bilinear learner < 5.0 bpb, got {final_bpb:.4}"
+    );
+    let inf = suffix_loss_after_prefix(&layout, &best, &data[..64], 32, PrefixMode::Informative) / 32.0;
+    let opp = suffix_loss_after_prefix(&layout, &best, &data[..64], 32, PrefixMode::Opposite) / 32.0;
+    assert!(
+        inf < 0.1 && opp > inf + 0.5,
         "expected strong causal acquisition (inf << opp): inf={inf:.4} opp={opp:.4}"
     );
 }
