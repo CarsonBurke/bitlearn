@@ -81,6 +81,17 @@ impl TbLogger {
         Ok(())
     }
 
+    /// Write a markdown text summary (TensorBoard Text plugin).
+    pub fn add_text(&mut self, tag: &str, text: &str, step: i64) -> io::Result<()> {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let event = encode_text_event(wall, step, tag, text);
+        write_tf_record(&mut self.file, &event)?;
+        Ok(())
+    }
+
     /// Emit the protocol restart marker for this writer's initial step.
     fn restart(&mut self, step: i64) -> io::Result<()> {
         let mut session = Vec::new();
@@ -170,6 +181,29 @@ fn encode_scalar_event(wall_time: f64, step: i64, tag: &str, value: f64) -> Vec<
     let mut summary = Vec::new();
     write_proto_bytes(&mut summary, 1, &value_msg);
 
+    let mut event = Vec::new();
+    write_proto_double(&mut event, 1, wall_time);
+    write_proto_varint_field(&mut event, 2, step as u64);
+    write_proto_bytes(&mut event, 5, &summary);
+    event
+}
+
+fn encode_text_event(wall_time: f64, step: i64, tag: &str, text: &str) -> Vec<u8> {
+    // Value { tag=1, tensor=8 (DT_STRING scalar), metadata=9 { plugin "text" } }
+    let mut tensor = Vec::new();
+    write_proto_varint_field(&mut tensor, 1, 7); // DT_STRING
+    write_proto_bytes(&mut tensor, 2, &[]); // scalar TensorShapeProto
+    write_proto_bytes(&mut tensor, 7, text.as_bytes()); // string_val
+    let mut plugin = Vec::new();
+    write_proto_string(&mut plugin, 1, "text");
+    let mut metadata = Vec::new();
+    write_proto_bytes(&mut metadata, 1, &plugin);
+    let mut value_msg = Vec::new();
+    write_proto_string(&mut value_msg, 1, tag);
+    write_proto_bytes(&mut value_msg, 8, &tensor);
+    write_proto_bytes(&mut value_msg, 9, &metadata);
+    let mut summary = Vec::new();
+    write_proto_bytes(&mut summary, 1, &value_msg);
     let mut event = Vec::new();
     write_proto_double(&mut event, 1, wall_time);
     write_proto_varint_field(&mut event, 2, step as u64);
