@@ -28,6 +28,9 @@ fn main() {
     if let Some(i) = args.iter().position(|s| s == "--microsteps") {
         layout.microsteps = args[i + 1].parse().expect("microsteps");
     }
+    if let Some(i) = args.iter().position(|s| s == "--lanes") {
+        layout.lanes = args[i + 1].parse().expect("lanes");
+    }
     let raw = &data[20_000_000..20_000_000 + 32_768];
     let transformed;
     let window: &[u8] = if life_relabel {

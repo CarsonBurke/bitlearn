@@ -22,11 +22,12 @@ fn main() {
     println!("births (4096, rayon): {:.3}s", t.elapsed().as_secs_f64());
     std::hint::black_box(children.len());
 
-    // CPU scoring benchmark: pop=256, 1024B window (4x256B), hard_pc+hard_ops.
+    // CPU scoring benchmark: pop=256, 1024B window (4x256B), hard_pc+hard_ops (scalar vs SIMD).
     let bytes: Vec<u8> = (0..1024u32).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
-    for &(label, prog, ram, microsteps) in &[
-        ("p16 r32 ms6", 16usize, 32usize, 6usize),
-        ("p32 r128 ms16", 32usize, 128usize, 16usize),
+    for &(label, prog, ram, microsteps, lanes) in &[
+        ("p16 r32 ms6 w1", 16usize, 32usize, 6usize, 1usize),
+        ("p16 r64 ms8 w4", 16usize, 64usize, 8usize, 4usize),
+        ("p32 r128 ms16 w1", 32usize, 128usize, 16usize, 1usize),
     ] {
         let l = Layout {
             regs: 12,
@@ -37,6 +38,7 @@ fn main() {
             fetch_restart: false,
             soft_ops: false,
             no_accum: false,
+            lanes,
         };
         let p: Vec<_> = (0..256)
             .map(|i| {

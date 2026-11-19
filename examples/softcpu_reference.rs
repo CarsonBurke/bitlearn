@@ -72,6 +72,7 @@ fn main() {
             fetch_restart: true,
             soft_ops: false,
             no_accum: false,
+            lanes: 1,
         };
         for lr in [0.25f32, 0.5, 1.0] {
             let g = history_learner(&layout, lr);

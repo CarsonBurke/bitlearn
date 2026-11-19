@@ -264,6 +264,7 @@ fn main() {
         fetch_restart: false,
         soft_ops: false,
         no_accum: false,
+        lanes: 1,
     };
     let pos_clock = genome(
         &clock_layout,
@@ -312,6 +313,7 @@ fn main() {
             fetch_restart: false,
             soft_ops,
             no_accum: false,
+            lanes: 1,
         };
         let f_scores: Vec<f64> = (0..128)
             .into_par_iter()

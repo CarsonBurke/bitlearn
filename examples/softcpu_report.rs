@@ -38,9 +38,9 @@ fn main() {
     let total_pc: f32 = trace.pc_mass.iter().sum();
     let total_op: f32 = trace.op_mass.iter().sum();
     let total_rw: f32 = trace.reg_write_mass.iter().sum();
-    const OPS: [&str; 13] = [
+    const OPS: [&str; 16] = [
         "MOV", "ADD", "SUB", "MUL", "DIV", "NEG", "ABS", "MIN", "MAX", "CMP", "LOAD", "STORE",
-        "ACCUM",
+        "ACCUM", "SUM", "PERM", "LANE",
     ];
 
     // Prediction behaviour statistics over the traced life.

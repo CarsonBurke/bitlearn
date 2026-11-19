@@ -49,8 +49,20 @@ pub enum Op {
     Load,
     Store,
     Accum,
+    /// Horizontal sum across SIMD lanes broadcast to all lanes (`[sum; W]`).
+    Sum,
+    /// Dynamic continuous lane gather: `out[k] = lerp(a, b_val[k] mod W)`.
+    /// Enables arbitrary program-computed symmetries (rotations, reflections,
+    /// butterflies, broadcasts, data-dependent routing).
+    Perm,
+    /// Lane index vector `[0.0, 1.0, ..., (W-1) as f32]`.
+    Lane,
 }
-pub const N_OPS: usize = 13;
+pub const N_OPS: usize = 16;
+
+fn default_lanes() -> usize {
+    1
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
@@ -78,6 +90,11 @@ pub struct Layout {
     /// writes are pure `Op::Store` overwrite only (no atomic-add primitive).
     #[serde(default)]
     pub no_accum: bool,
+    /// SIMD vector width per register (`1` = scalar, `4` or `8` = SIMD vector
+    /// registers with elementwise ALU, per-lane RAM gather/scatter, `Sum`,
+    /// dynamic continuous `Perm`, and `Lane`).
+    #[serde(default = "default_lanes")]
+    pub lanes: usize,
 }
 
 impl Default for Layout {
@@ -91,6 +108,7 @@ impl Default for Layout {
             fetch_restart: false,
             soft_ops: false,
             no_accum: false,
+            lanes: 1,
         }
     }
 }
@@ -99,6 +117,11 @@ impl Layout {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.regs > REG_ONE, "need at least the port registers");
         ensure!(self.ram > 0 && self.prog > 0 && self.microsteps > 0, "empty machine");
+        ensure!(
+            matches!(self.lanes, 1 | 4 | 8),
+            "lanes must be 1, 4, or 8 (got {})",
+            self.lanes
+        );
         Ok(())
     }
 }
@@ -387,6 +410,8 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
             8 => a_val.max(b_val),
             9 => sigmoid((a_val - b_val) * 4.0),
             10 | 11 | 12 => load_val,
+            13 | 14 => a_val, // scalar W=1: Sum(a)=a, Perm(a,b)=a
+            15 => 0.0,        // scalar W=1: Lane=0
             _ => 0.0,
         }
         .clamp(-CLAMP, CLAMP);
@@ -455,6 +480,9 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
             load_val,
             load_val,
             load_val,
+            a_val,
+            a_val,
+            0.0,
         ];
         let value: f32 = ins
             .op
@@ -543,6 +571,9 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
             load_val,
             load_val,
             load_val,
+            a_val,
+            a_val,
+            0.0,
         ];
         let value: f32 = ins
             .op
@@ -767,6 +798,8 @@ fn segment_losses_trials_hard_fast(
                             ram[i1] = (ram[i1] + w1 * b_val).clamp(-CLAMP, CLAMP);
                             w0 * ram[i0] + w1 * ram[i1]
                         }
+                        13 | 14 => a_val,
+                        15 => 0.0,
                         _ => 0.0,
                     }
                     .clamp(-CLAMP, CLAMP);
@@ -787,6 +820,228 @@ fn segment_losses_trials_hard_fast(
     losses
 }
 
+#[inline(always)]
+fn simd_microstep<const W: usize>(
+    prog: &[HardInstr],
+    regs: &mut [[f32; W]],
+    ram: &mut [f32],
+    pc: &mut usize,
+) {
+    let n_regs = regs.len();
+    let n_ram = ram.len();
+    let ins = &prog[*pc];
+    let a = regs[ins.a as usize];
+    let b_reg = regs[ins.b as usize];
+    let one_m = 1.0 - ins.imm_mix;
+    let imm_s = ins.imm * ins.imm_mix;
+    let mut b_val = [0.0f32; W];
+    for k in 0..W {
+        b_val[k] = b_reg[k] * one_m + imm_s;
+    }
+    let mut value = [0.0f32; W];
+    match ins.op {
+        0 => {
+            for k in 0..W {
+                value[k] = a[k] * one_m + b_reg[k] * ins.imm_mix;
+            }
+        }
+        1 => {
+            for k in 0..W {
+                value[k] = a[k] + b_val[k];
+            }
+        }
+        2 => {
+            for k in 0..W {
+                value[k] = a[k] - b_val[k];
+            }
+        }
+        3 => {
+            for k in 0..W {
+                value[k] = a[k] * b_val[k];
+            }
+        }
+        4 => {
+            for k in 0..W {
+                let d = b_val[k];
+                value[k] = a[k] / (d + if d >= 0.0 { 0.1 } else { -0.1 });
+            }
+        }
+        5 => {
+            for k in 0..W {
+                value[k] = -a[k];
+            }
+        }
+        6 => {
+            for k in 0..W {
+                value[k] = a[k].abs();
+            }
+        }
+        7 => {
+            for k in 0..W {
+                value[k] = a[k].min(b_val[k]);
+            }
+        }
+        8 => {
+            for k in 0..W {
+                value[k] = a[k].max(b_val[k]);
+            }
+        }
+        9 => {
+            for k in 0..W {
+                value[k] = sigmoid((a[k] - b_val[k]) * 4.0);
+            }
+        }
+        10 => {
+            // Vectorized gather: each lane reads ram[a[k]] independently.
+            for k in 0..W {
+                let (i0, i1, w0, w1) = ring_taps(a[k], n_ram);
+                value[k] = w0 * ram[i0] + w1 * ram[i1];
+            }
+        }
+        11 => {
+            // Vectorized scatter overwrite: each lane writes b_val[k] to ram[a[k]].
+            for k in 0..W {
+                let (i0, i1, w0, w1) = ring_taps(a[k], n_ram);
+                ram[i0] = (ram[i0] + w0 * (b_val[k] - ram[i0])).clamp(-CLAMP, CLAMP);
+                ram[i1] = (ram[i1] + w1 * (b_val[k] - ram[i1])).clamp(-CLAMP, CLAMP);
+                value[k] = w0 * ram[i0] + w1 * ram[i1];
+            }
+        }
+        12 => {
+            // Vectorized scatter accumulate: each lane adds b_val[k] to ram[a[k]].
+            for k in 0..W {
+                let (i0, i1, w0, w1) = ring_taps(a[k], n_ram);
+                ram[i0] = (ram[i0] + w0 * b_val[k]).clamp(-CLAMP, CLAMP);
+                ram[i1] = (ram[i1] + w1 * b_val[k]).clamp(-CLAMP, CLAMP);
+                value[k] = w0 * ram[i0] + w1 * ram[i1];
+            }
+        }
+        13 => {
+            // Horizontal sum broadcast to all lanes.
+            let mut s = 0.0f32;
+            for k in 0..W {
+                s += a[k];
+            }
+            value = [s; W];
+        }
+        14 => {
+            // Dynamic continuous lane gather: out[k] = lerp(a, b_val[k] mod W).
+            for k in 0..W {
+                let (i0, i1, w0, w1) = ring_taps(b_val[k], W);
+                value[k] = w0 * a[i0] + w1 * a[i1];
+            }
+        }
+        15 => {
+            // Lane index vector [0, 1, ..., W-1].
+            for k in 0..W {
+                value[k] = k as f32;
+            }
+        }
+        _ => {}
+    }
+    for k in 0..W {
+        value[k] = value[k].clamp(-CLAMP, CLAMP);
+    }
+    let dst = ins.dst as usize;
+    if dst < n_regs {
+        if dst >= 4 {
+            for k in 0..W {
+                regs[dst][k] = wrap_reg(value[k], n_ram);
+            }
+        } else {
+            regs[dst] = value;
+        }
+    }
+    *pc = next_pc_hard(ins, a[0]);
+}
+
+fn segment_losses_trials_simd<const W: usize>(
+    layout: &Layout,
+    genome: &Genome,
+    bytes: &[u8],
+    segment_bytes: usize,
+    life_bytes: usize,
+) -> Vec<f64> {
+    let prog = decode_hard(layout, genome);
+    let init_regs: Vec<[f32; W]> = genome.init_regs.iter().map(|&v| [v; W]).collect();
+    let mut regs = init_regs.clone();
+    let mut ram = genome.init_ram.clone();
+    let mut pc = 0usize;
+    let mut losses = Vec::with_capacity(bytes.len().div_ceil(segment_bytes));
+    let mut byte_pos = 0usize;
+    let microsteps = layout.microsteps;
+    let fetch_restart = layout.fetch_restart;
+    for chunk in bytes.chunks(segment_bytes) {
+        let mut loss = 0.0f64;
+        for &byte in chunk {
+            if byte_pos > 0 && life_bytes > 0 && byte_pos % life_bytes == 0 {
+                regs.copy_from_slice(&init_regs);
+                ram.copy_from_slice(&genome.init_ram);
+                pc = 0;
+            }
+            byte_pos += 1;
+            for j in 0..8 {
+                let bit = ((byte >> (7 - j)) & 1) as f32;
+                let p = (sigmoid(regs[REG_PRED][0]) as f64).clamp(1e-6, 1.0 - 1e-6);
+                loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
+                regs[REG_IN] = [bit; W];
+                regs[REG_ERR] = [bit - p as f32; W];
+                regs[REG_ONE] = [1.0; W];
+                if fetch_restart {
+                    pc = 0;
+                }
+                for _ in 0..microsteps {
+                    simd_microstep::<W>(&prog, &mut regs, &mut ram, &mut pc);
+                }
+            }
+        }
+        losses.push(loss);
+    }
+    losses
+}
+
+fn suffix_loss_after_prefix_simd<const W: usize>(
+    layout: &Layout,
+    genome: &Genome,
+    bytes: &[u8],
+    prefix_bytes: usize,
+    mode: PrefixMode,
+) -> f64 {
+    let prog = decode_hard(layout, genome);
+    let mut regs: Vec<[f32; W]> = genome.init_regs.iter().map(|&v| [v; W]).collect();
+    let mut ram = genome.init_ram.clone();
+    let mut pc = 0usize;
+    let mut loss = 0.0f64;
+    for (byte_i, &byte) in bytes.iter().enumerate() {
+        for j in 0..8 {
+            let bit = ((byte >> (7 - j)) & 1) as f32;
+            let p = (sigmoid(regs[REG_PRED][0]) as f64).clamp(1e-6, 1.0 - 1e-6);
+            if byte_i >= prefix_bytes {
+                loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
+            }
+            let (input, err) = if byte_i < prefix_bytes {
+                match mode {
+                    PrefixMode::Informative => (bit, bit - p as f32),
+                    PrefixMode::Neutral => (0.0, 0.0),
+                    PrefixMode::Opposite => (1.0 - bit, (1.0 - bit) - p as f32),
+                }
+            } else {
+                (bit, bit - p as f32)
+            };
+            regs[REG_IN] = [input; W];
+            regs[REG_ERR] = [err; W];
+            regs[REG_ONE] = [1.0; W];
+            if layout.fetch_restart {
+                pc = 0;
+            }
+            for _ in 0..layout.microsteps {
+                simd_microstep::<W>(&prog, &mut regs, &mut ram, &mut pc);
+            }
+        }
+    }
+    loss
+}
+
 /// Like `segment_losses`, but state resets every `life_bytes` bytes:
 /// each life is an independent trial of the same genome.
 pub fn segment_losses_trials(
@@ -797,7 +1052,11 @@ pub fn segment_losses_trials(
     life_bytes: usize,
 ) -> Vec<f64> {
     if layout.hard_pc && !layout.soft_ops && !genome.prog.is_empty() {
-        return segment_losses_trials_hard_fast(layout, genome, bytes, segment_bytes, life_bytes);
+        return match layout.lanes {
+            4 => segment_losses_trials_simd::<4>(layout, genome, bytes, segment_bytes, life_bytes),
+            8 => segment_losses_trials_simd::<8>(layout, genome, bytes, segment_bytes, life_bytes),
+            _ => segment_losses_trials_hard_fast(layout, genome, bytes, segment_bytes, life_bytes),
+        };
     }
     let prog = decode(layout, genome);
     let mut st = genome.initial();
@@ -1289,7 +1548,24 @@ pub(crate) fn evolve_with_scorer(
     const HERITABILITY_SAMPLE: usize = 64;
     for gen in start_gen..cfg.generations {
         let gen_cursor = cursor;
-        let raw_window = &data[cursor..cursor + window_bytes];
+        // When scoring multiple trials on a large corpus, sample each trial from
+        // evenly spaced disjoint regions so every generation spans genuinely
+        // different documents (prose, math, code, etc.) rather than one slice.
+        let n_trials = cfg.trials.max(1);
+        let sampled_raw: Vec<u8>;
+        let raw_window: &[u8] = if n_trials > 1 && data.len() >= window_bytes * 2 {
+            let stride = data.len() / n_trials;
+            let max_off = data.len() - life_bytes;
+            let mut buf = Vec::with_capacity(window_bytes);
+            for t in 0..n_trials {
+                let off = (cursor + t * stride) % (max_off + 1);
+                buf.extend_from_slice(&data[off..off + life_bytes]);
+            }
+            sampled_raw = buf;
+            &sampled_raw
+        } else {
+            &data[cursor..cursor + window_bytes]
+        };
         cursor += window_bytes;
         if cursor + window_bytes > data.len() {
             cursor = 0;
@@ -1390,11 +1666,33 @@ pub(crate) fn evolve_with_scorer(
         if gen + 1 == cfg.generations {
             break;
         }
-        // Fold independent trials into per-segment-position sums before
-        // comparative selection. Without folding, each trial's segments rank
-        // independently, so under `--life-relabel` / `--life-complement` a
-        // static predictor that gets lucky on one half still wins budget.
-        let sel_losses: Vec<Vec<f64>> = if effective_trials > 1 {
+        // Comparative selection columns:
+        // - Under `--life-complement` with multiple disjoint-document trials,
+        //   fold each trial with its own complement twin (`orig_t + comp_t`) so
+        //   every column locks static predictors at >= 8.0 while preserving
+        //   separate document niches, PLUS aggregate generalist columns across
+        //   all trials so breakthrough generalists outcompete single-doc specialists.
+        // - Otherwise, fold independent trials by segment position.
+        let sel_losses: Vec<Vec<f64>> = if cfg.life_complement && n_trials > 1 {
+            let s_per_life = cfg.segments_per_life;
+            let n_cols = n_trials * s_per_life + s_per_life;
+            losses
+                .iter()
+                .map(|row| {
+                    let mut cols = vec![0.0f64; n_cols];
+                    for t in 0..n_trials {
+                        let base_orig = (2 * t) * s_per_life;
+                        let base_comp = (2 * t + 1) * s_per_life;
+                        for s in 0..s_per_life {
+                            let twin = row[base_orig + s] + row[base_comp + s];
+                            cols[t * s_per_life + s] = twin;
+                            cols[n_trials * s_per_life + s] += twin;
+                        }
+                    }
+                    cols
+                })
+                .collect()
+        } else if effective_trials > 1 {
             let s_per_life = cfg.segments_per_life;
             losses
                 .iter()
@@ -1519,6 +1817,29 @@ pub fn suffix_loss_after_prefix(
     prefix_bytes: usize,
     mode: PrefixMode,
 ) -> f64 {
+    if layout.hard_pc && !layout.soft_ops && !genome.prog.is_empty() {
+        match layout.lanes {
+            4 => {
+                return suffix_loss_after_prefix_simd::<4>(
+                    layout,
+                    genome,
+                    bytes,
+                    prefix_bytes,
+                    mode,
+                );
+            }
+            8 => {
+                return suffix_loss_after_prefix_simd::<8>(
+                    layout,
+                    genome,
+                    bytes,
+                    prefix_bytes,
+                    mode,
+                );
+            }
+            _ => {}
+        }
+    }
     let prog = decode(layout, genome);
     let mut st = genome.initial();
     let mut addr_buf = vec![0.0f32; layout.ram];
@@ -1639,7 +1960,7 @@ pub fn trace_life(layout: &Layout, genome: &Genome, bytes: &[u8]) -> LifeTrace {
 pub fn describe_program(layout: &Layout, genome: &Genome) -> Vec<String> {
     const OPS: [&str; N_OPS] = [
         "MOV", "ADD", "SUB", "MUL", "DIV", "NEG", "ABS", "MIN", "MAX", "CMP", "LOAD", "STORE",
-        "ACCUM",
+        "ACCUM", "SUM", "PERM", "LANE",
     ];
     let argmax = |v: &[f32]| {
         v.iter()

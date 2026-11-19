@@ -37,7 +37,7 @@ fn genome(layout: &Layout, prog: Vec<Instr>) -> Genome {
 
 #[test]
 fn counter_integrates_input() {
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1 };
     // R4 += IN every microstep (single slot, fallthrough wraps to itself).
     let g = genome(&layout, vec![instr(&layout, Op::Add, 4, REG_IN, 4)]);
     let mut st = g.initial();
@@ -48,7 +48,7 @@ fn counter_integrates_input() {
 
 #[test]
 fn jump_loops_to_same_slot() {
-    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1 };
     let mut inc = instr(&layout, Op::Add, 4, REG_ONE, 4);
     inc.jump_bias = HI; // unconditional jump to slot 0
     let g = genome(
@@ -67,7 +67,7 @@ fn jump_loops_to_same_slot() {
 
 #[test]
 fn one_instruction_addresses_any_cell_symmetrically() {
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1 };
     // STORE ram[R5] <- R6, no register write (dst = sink).
     let store = instr(&layout, Op::Store, 5, 6, layout.regs);
     let g = genome(&layout, vec![store]);
@@ -92,7 +92,7 @@ fn one_instruction_addresses_any_cell_symmetrically() {
 
 #[test]
 fn lag_one_predictor_scores_better_on_constant_bits() {
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1 };
     // PRED <- IN: predict the next bit equals the last revealed bit.
     let mut g = genome(&layout, vec![instr(&layout, Op::Mov, REG_IN, REG_ONE, REG_PRED)]);
     g.init_regs[REG_PRED] = 0.5; // only the first bit is unpredicted
@@ -125,7 +125,7 @@ fn random_founders_are_finite() {
 #[test]
 fn lag_one_predictor_uses_prefix_experience() {
     use bitlearn::softcpu::{suffix_loss_after_prefix, PrefixMode};
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1 };
     let mut g = genome(&layout, vec![instr(&layout, Op::Mov, REG_IN, REG_ONE, REG_PRED)]);
     g.init_regs[REG_PRED] = 0.0;
     let bytes = [0xFFu8; 16];
@@ -156,7 +156,7 @@ fn hard_pc_founders_are_finite() {
 fn duplication_grows_and_relative_loop_still_loops() {
     use bitlearn::rng::stream_rng;
     use bitlearn::softcpu::{delete_segment, duplicate_segment};
-    let layout = Layout { regs: 8, ram: 8, prog: 8, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 8, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false, lanes: 1 };
     let mut inc = instr(&layout, Op::Add, 4, REG_ONE, 4);
     inc.jump_bias = HI; // jump_offset 0: loop on self, wherever it sits
     let mut g = genome(&layout, vec![inc]);
@@ -187,6 +187,7 @@ fn resume_replays_uninterrupted_trajectory_exactly() {
         fetch_restart: false,
         soft_ops: false,
         no_accum: false,
+        lanes: 1,
     };
     // 512 B with 128 B windows: the cursor wraps after generation 3, so
     // the resumed segment must replay the wrap identically.
@@ -273,6 +274,7 @@ fn resume_with_drifted_config_is_rejected() {
         fetch_restart: false,
         soft_ops: false,
         no_accum: false,
+        lanes: 1,
     };
     let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
     let cfg = |trials: usize, resume: Option<PopulationCheckpoint>| EvolveConfig {
@@ -326,6 +328,7 @@ fn relabel_evolve_replays_through_checkpoint() {
         fetch_restart: false,
         soft_ops: false,
         no_accum: false,
+        lanes: 1,
     };
     let data: Vec<u8> = (0..512u32)
         .map(|i| ((i * 31 + i / 7) % 251) as u8)
@@ -380,6 +383,7 @@ fn online_unigram_learner_adapts_from_blank_ram() {
         fetch_restart: true,
         soft_ops: false,
         no_accum: false,
+        lanes: 1,
     };
     // 1-instruction online logistic-regression unigram learner:
     // ram[R4] += 0.5 * REG_ERR (imm=0, imm_mix=0 -> 1-sigm(0)=0.5), REG_PRED <- ram[R4].
@@ -417,6 +421,7 @@ fn online_markov_context_learner_learns_multi_bit_patterns_over_long_life() {
         fetch_restart: true,
         soft_ops: false,
         no_accum: false,
+        lanes: 1,
     };
     // 4-instruction online 5-bit Markov context learner from blank RAM:
     // [0] ACCUM sink <- ram[R4] += 0.5 * REG_ERR
@@ -485,6 +490,7 @@ fn online_context_learner_survives_byte_relabeling() {
         fetch_restart: true,
         soft_ops: false,
         no_accum: false,
+        lanes: 1,
     };
     let mut s0 = instr(&layout, Op::Accum, 4, REG_ERR, layout.regs);
     s0.imm = 0.0;
@@ -522,6 +528,7 @@ fn hard_pc_soft_ops_is_smooth_and_matches_crisp_limit() {
         fetch_restart: false,
         soft_ops: false,
         no_accum: false,
+        lanes: 1,
     };
     let hybrid = Layout { soft_ops: true, ..hard };
     // Crisp one-hot program: hard_pc+soft_ops agrees closely with hard_pc+hard_ops
@@ -562,6 +569,7 @@ fn complement_twin_blocks_static_predictors_and_rewards_one_op_learner() {
         fetch_restart: true,
         soft_ops: false,
         no_accum: false,
+        lanes: 1,
     };
     // Biased ASCII-like bytes (0x20 = space, 1 one / 7 zeros): static predictor
     // with positive PRED wins one half but loses on complement so twin average >= 8.0.
@@ -587,5 +595,57 @@ fn complement_twin_blocks_static_predictors_and_rewards_one_op_learner() {
     assert!(
         learner_bpb < 5.0,
         "1-op online learner must strongly beat 8.0 on complement twin, got {learner_bpb}"
+    );
+}
+
+#[test]
+fn simd_lanes_support_dynamic_perm_sum_and_gather_scatter() {
+    use bitlearn::softcpu::{suffix_loss_after_prefix, PrefixMode, REG_ERR};
+    // 4-lane SIMD online learner using LANE + ACCUM (vectorized scatter) +
+    // PERM (dynamic lane rotation) + SUM (horizontal reduction into PRED):
+    // [0] LANE  R4   <- [0, 1, 2, 3]
+    // [1] ADD   R4   <- R4 + 4*IN          (4 distinct RAM addresses per input bit!)
+    // [2] ACCUM R5   <- ram[R4] += 0.25*ERR (simultaneous 4-cell scatter accumulate!)
+    // [3] ADD   R6   <- R4 + 1             (rotation index = lane + 1)
+    // [4] PERM  R7   <- perm(R5, R6)       (dynamic lane rotation!)
+    // [5] SUM   PRED <- sum(R7)            (horizontal reduction into PRED!)
+    let layout = Layout {
+        regs: 12,
+        ram: 32,
+        prog: 6,
+        microsteps: 6,
+        hard_pc: true,
+        fetch_restart: true,
+        soft_ops: false,
+        no_accum: false,
+        lanes: 4,
+    };
+    let mut s1 = instr(&layout, Op::Add, 4, REG_IN, 4);
+    s1.imm = 0.0;
+    s1.imm_mix = LO;
+    let mut s2 = instr(&layout, Op::Accum, 4, REG_ERR, 5);
+    s2.imm = 0.0;
+    s2.imm_mix = 1.0986123; // 1 - sigm(ln 3) = 0.25
+    let mut s3 = instr(&layout, Op::Add, 4, REG_ONE, 6);
+    s3.imm = 1.0;
+    s3.imm_mix = HI;
+    let g = genome(
+        &layout,
+        vec![
+            instr(&layout, Op::Lane, 0, 0, 4),
+            s1,
+            s2,
+            s3,
+            instr(&layout, Op::Perm, 5, 6, 7),
+            instr(&layout, Op::Sum, 7, 0, REG_PRED),
+        ],
+    );
+    let bytes = [0xFFu8; 64];
+    let inf = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Informative) / 32.0;
+    let neu = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Neutral) / 32.0;
+    let opp = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Opposite) / 32.0;
+    assert!(
+        inf < 0.05 && neu > inf + 0.1 && opp > neu,
+        "4-lane SIMD learner failed: inf={inf:.4} neu={neu:.4} opp={opp:.4}"
     );
 }
