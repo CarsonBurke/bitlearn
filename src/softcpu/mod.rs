@@ -874,12 +874,15 @@ pub fn mutated<R: Rng + ?Sized>(parent: &Genome, rng: &mut R, sigma: f32, rate: 
     }
 
     let len = g.prog.len();
-    let n_events = if rng.gen::<f32>() < 0.15 {
-        rng.gen_range(3..=5)
-    } else if rng.gen::<f32>() < 0.55 {
+    // Stay below Eigen's error threshold on multi-instruction assemblies:
+    // 80% single-event births, 15% two-event births, 5% heavy-tail 3..=5 bursts.
+    let roll_n: f32 = rng.gen();
+    let n_events = if roll_n < 0.80 {
         1
-    } else {
+    } else if roll_n < 0.95 {
         2
+    } else {
+        rng.gen_range(3..=5)
     };
     let step_sigma = sigma.max(0.05);
     for _ in 0..n_events {
