@@ -39,6 +39,8 @@ fn main() {
             soft_ops: false,
             no_accum: false,
             lanes,
+            dynamic_steps: false,
+            study_steps: 0,
         };
         let p: Vec<_> = (0..256)
             .map(|i| {

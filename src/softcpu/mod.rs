@@ -57,8 +57,13 @@ pub enum Op {
     Perm,
     /// Lane index vector `[0.0, 1.0, ..., (W-1) as f32]`.
     Lane,
+    /// Dynamic compute halt/yield: end the current bit or study phase early.
+    Yield,
+    /// Random-access bit read from the life's read-only study buffer:
+    /// lane `k` reads bit `floor(a[k]) mod (buf.len() * 8)` as `0.0` or `1.0`.
+    ReadBuf,
 }
-pub const N_OPS: usize = 16;
+pub const N_OPS: usize = 18;
 
 fn default_lanes() -> usize {
     1
@@ -95,6 +100,15 @@ pub struct Layout {
     /// dynamic continuous `Perm`, and `Lane`).
     #[serde(default = "default_lanes")]
     pub lanes: usize,
+    /// Dynamic compute per bit: stop executing early when `Op::Yield` fires
+    /// (with `microsteps` acting as the per-bit step cap).
+    #[serde(default)]
+    pub dynamic_steps: bool,
+    /// Optional free-form study phase before each life's causal scoring:
+    /// run up to `study_steps` microsteps (stopping early on `Op::Yield`)
+    /// with `Op::ReadBuf` reading the life's study buffer.
+    #[serde(default)]
+    pub study_steps: usize,
 }
 
 impl Default for Layout {
@@ -109,6 +123,8 @@ impl Default for Layout {
             soft_ops: false,
             no_accum: false,
             lanes: 1,
+            dynamic_steps: false,
+            study_steps: 0,
         }
     }
 }
@@ -411,7 +427,7 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
             9 => sigmoid((a_val - b_val) * 4.0),
             10 | 11 | 12 => load_val,
             13 | 14 => a_val, // scalar W=1: Sum(a)=a, Perm(a,b)=a
-            15 => 0.0,        // scalar W=1: Lane=0
+            15 | 16 | 17 => 0.0,
             _ => 0.0,
         }
         .clamp(-CLAMP, CLAMP);
@@ -482,6 +498,8 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
             load_val,
             a_val,
             a_val,
+            0.0,
+            0.0,
             0.0,
         ];
         let value: f32 = ins
@@ -573,6 +591,8 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
             load_val,
             a_val,
             a_val,
+            0.0,
+            0.0,
             0.0,
         ];
         let value: f32 = ins
@@ -821,15 +841,37 @@ fn segment_losses_trials_hard_fast(
 }
 
 #[inline(always)]
+fn read_buf_bit(buf: &[u8], addr: f32) -> f32 {
+    let total_bits = buf.len() * 8;
+    if total_bits == 0 {
+        return 0.0;
+    }
+    let m = total_bits as f32;
+    let ac = if addr.is_finite() { addr.clamp(-1.0e7, 1.0e7) } else { 0.0 };
+    let mut wrapped = ac - m * (ac / m).floor();
+    if wrapped >= m || wrapped < 0.0 {
+        wrapped = 0.0;
+    }
+    let idx = (wrapped as usize) % total_bits;
+    ((buf[idx >> 3] >> (7 - (idx & 7))) & 1) as f32
+}
+
+/// Returns `true` when `Op::Yield` fired.
+#[inline(always)]
 fn simd_microstep<const W: usize>(
     prog: &[HardInstr],
     regs: &mut [[f32; W]],
     ram: &mut [f32],
+    buf: &[u8],
     pc: &mut usize,
-) {
+) -> bool {
     let n_regs = regs.len();
     let n_ram = ram.len();
     let ins = &prog[*pc];
+    if ins.op == Op::Yield as u8 {
+        *pc = next_pc_hard(ins, regs[ins.a as usize][0]);
+        return true;
+    }
     let a = regs[ins.a as usize];
     let b_reg = regs[ins.b as usize];
     let one_m = 1.0 - ins.imm_mix;
@@ -937,6 +979,12 @@ fn simd_microstep<const W: usize>(
                 value[k] = k as f32;
             }
         }
+        17 => {
+            // Random-access bit read from the life's study buffer.
+            for k in 0..W {
+                value[k] = read_buf_bit(buf, a[k]);
+            }
+        }
         _ => {}
     }
     for k in 0..W {
@@ -953,6 +1001,7 @@ fn simd_microstep<const W: usize>(
         }
     }
     *pc = next_pc_hard(ins, a[0]);
+    false
 }
 
 fn segment_losses_trials_simd<const W: usize>(
@@ -971,13 +1020,46 @@ fn segment_losses_trials_simd<const W: usize>(
     let mut byte_pos = 0usize;
     let microsteps = layout.microsteps;
     let fetch_restart = layout.fetch_restart;
-    for chunk in bytes.chunks(segment_bytes) {
+    let dynamic_steps = layout.dynamic_steps;
+    let study_steps = layout.study_steps;
+    let eff_life = if life_bytes > 0 { life_bytes } else { bytes.len() };
+    let mut life_start = 0usize;
+    let mut study_buf: &[u8] = &[];
+
+    for (seg_idx, chunk) in bytes.chunks(segment_bytes).enumerate() {
+        let is_life_start = byte_pos == 0 || (life_bytes > 0 && byte_pos % life_bytes == 0);
+        if is_life_start {
+            regs.copy_from_slice(&init_regs);
+            ram.copy_from_slice(&genome.init_ram);
+            pc = 0;
+            life_start = byte_pos;
+            if study_steps > 0 {
+                // Segment 0 of each life is the unscored free-form study buffer;
+                // subsequent segments are causally scored with zero future leakage.
+                study_buf = chunk;
+                regs[REG_IN] = [0.0; W];
+                regs[REG_ERR] = [0.0; W];
+                regs[REG_ONE] = [1.0; W];
+                for _ in 0..study_steps {
+                    if simd_microstep::<W>(&prog, &mut regs, &mut ram, study_buf, &mut pc) {
+                        break;
+                    }
+                }
+                byte_pos += chunk.len();
+                losses.push(0.0);
+                continue;
+            } else {
+                study_buf = &[];
+            }
+        }
+        let _ = (seg_idx, eff_life, life_start);
         let mut loss = 0.0f64;
         for &byte in chunk {
             if byte_pos > 0 && life_bytes > 0 && byte_pos % life_bytes == 0 {
                 regs.copy_from_slice(&init_regs);
                 ram.copy_from_slice(&genome.init_ram);
                 pc = 0;
+                study_buf = &[];
             }
             byte_pos += 1;
             for j in 0..8 {
@@ -991,7 +1073,10 @@ fn segment_losses_trials_simd<const W: usize>(
                     pc = 0;
                 }
                 for _ in 0..microsteps {
-                    simd_microstep::<W>(&prog, &mut regs, &mut ram, &mut pc);
+                    let yielded = simd_microstep::<W>(&prog, &mut regs, &mut ram, study_buf, &mut pc);
+                    if dynamic_steps && yielded {
+                        break;
+                    }
                 }
             }
         }
@@ -1012,7 +1097,34 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
     let mut ram = genome.init_ram.clone();
     let mut pc = 0usize;
     let mut loss = 0.0f64;
-    for (byte_i, &byte) in bytes.iter().enumerate() {
+    let dynamic_steps = layout.dynamic_steps;
+    let opp_buf: Vec<u8>;
+    let study_buf: &[u8] = if layout.study_steps > 0 {
+        let buf: &[u8] = match mode {
+            PrefixMode::Informative => &bytes[..prefix_bytes.min(bytes.len())],
+            PrefixMode::Neutral => &[],
+            PrefixMode::Opposite => {
+                opp_buf = bytes[..prefix_bytes.min(bytes.len())]
+                    .iter()
+                    .map(|&b| !b)
+                    .collect();
+                &opp_buf
+            }
+        };
+        regs[REG_IN] = [0.0; W];
+        regs[REG_ERR] = [0.0; W];
+        regs[REG_ONE] = [1.0; W];
+        for _ in 0..layout.study_steps {
+            if simd_microstep::<W>(&prog, &mut regs, &mut ram, buf, &mut pc) {
+                break;
+            }
+        }
+        buf
+    } else {
+        &[]
+    };
+    let start_byte = if layout.study_steps > 0 { prefix_bytes } else { 0 };
+    for (byte_i, &byte) in bytes.iter().enumerate().skip(start_byte) {
         for j in 0..8 {
             let bit = ((byte >> (7 - j)) & 1) as f32;
             let p = (sigmoid(regs[REG_PRED][0]) as f64).clamp(1e-6, 1.0 - 1e-6);
@@ -1035,7 +1147,10 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
                 pc = 0;
             }
             for _ in 0..layout.microsteps {
-                simd_microstep::<W>(&prog, &mut regs, &mut ram, &mut pc);
+                let yielded = simd_microstep::<W>(&prog, &mut regs, &mut ram, study_buf, &mut pc);
+                if dynamic_steps && yielded {
+                    break;
+                }
             }
         }
     }
@@ -1055,6 +1170,9 @@ pub fn segment_losses_trials(
         return match layout.lanes {
             4 => segment_losses_trials_simd::<4>(layout, genome, bytes, segment_bytes, life_bytes),
             8 => segment_losses_trials_simd::<8>(layout, genome, bytes, segment_bytes, life_bytes),
+            _ if layout.dynamic_steps || layout.study_steps > 0 => {
+                segment_losses_trials_simd::<1>(layout, genome, bytes, segment_bytes, life_bytes)
+            }
             _ => segment_losses_trials_hard_fast(layout, genome, bytes, segment_bytes, life_bytes),
         };
     }
@@ -1591,7 +1709,12 @@ pub(crate) fn evolve_with_scorer(
         } else {
             raw_window
         };
-        let scored_bytes = window.len();
+        let scored_bytes = if layout.study_steps > 0 && cfg.segments_per_life > 1 {
+            // Segment 0 of each life is the unscored study buffer.
+            window.len() * (cfg.segments_per_life - 1) / cfg.segments_per_life
+        } else {
+            window.len()
+        };
         let effective_trials = cfg.trials.max(1) * if cfg.life_complement { 2 } else { 1 };
         let losses: Vec<Vec<f64>> = scorer(&pop, window);
         let bpbs: Vec<f64> = losses
@@ -1673,9 +1796,15 @@ pub(crate) fn evolve_with_scorer(
         //   separate document niches, PLUS aggregate generalist columns across
         //   all trials so breakthrough generalists outcompete single-doc specialists.
         // - Otherwise, fold independent trials by segment position.
+        let s_start = if layout.study_steps > 0 && cfg.segments_per_life > 1 {
+            1
+        } else {
+            0
+        };
+        let s_scored = cfg.segments_per_life - s_start;
         let sel_losses: Vec<Vec<f64>> = if cfg.life_complement && n_trials > 1 {
             let s_per_life = cfg.segments_per_life;
-            let n_cols = n_trials * s_per_life + s_per_life;
+            let n_cols = n_trials * s_scored + s_scored;
             losses
                 .iter()
                 .map(|row| {
@@ -1683,10 +1812,11 @@ pub(crate) fn evolve_with_scorer(
                     for t in 0..n_trials {
                         let base_orig = (2 * t) * s_per_life;
                         let base_comp = (2 * t + 1) * s_per_life;
-                        for s in 0..s_per_life {
+                        for s in s_start..s_per_life {
+                            let si = s - s_start;
                             let twin = row[base_orig + s] + row[base_comp + s];
-                            cols[t * s_per_life + s] = twin;
-                            cols[n_trials * s_per_life + s] += twin;
+                            cols[t * s_scored + si] = twin;
+                            cols[n_trials * s_scored + si] += twin;
                         }
                     }
                     cols
@@ -1697,13 +1827,18 @@ pub(crate) fn evolve_with_scorer(
             losses
                 .iter()
                 .map(|row| {
-                    let mut folded = vec![0.0f64; s_per_life];
+                    let mut folded = vec![0.0f64; s_scored];
                     for (idx, &v) in row.iter().enumerate() {
-                        folded[idx % s_per_life] += v;
+                        let s = idx % s_per_life;
+                        if s >= s_start {
+                            folded[s - s_start] += v;
+                        }
                     }
                     folded
                 })
                 .collect()
+        } else if s_start > 0 {
+            losses.iter().map(|row| row[s_start..].to_vec()).collect()
         } else {
             losses.clone()
         };
@@ -1837,6 +1972,15 @@ pub fn suffix_loss_after_prefix(
                     mode,
                 );
             }
+            _ if layout.dynamic_steps || layout.study_steps > 0 => {
+                return suffix_loss_after_prefix_simd::<1>(
+                    layout,
+                    genome,
+                    bytes,
+                    prefix_bytes,
+                    mode,
+                );
+            }
             _ => {}
         }
     }
@@ -1960,7 +2104,7 @@ pub fn trace_life(layout: &Layout, genome: &Genome, bytes: &[u8]) -> LifeTrace {
 pub fn describe_program(layout: &Layout, genome: &Genome) -> Vec<String> {
     const OPS: [&str; N_OPS] = [
         "MOV", "ADD", "SUB", "MUL", "DIV", "NEG", "ABS", "MIN", "MAX", "CMP", "LOAD", "STORE",
-        "ACCUM", "SUM", "PERM", "LANE",
+        "ACCUM", "SUM", "PERM", "LANE", "YIELD", "RDBUF",
     ];
     let argmax = |v: &[f32]| {
         v.iter()

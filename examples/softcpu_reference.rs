@@ -73,6 +73,8 @@ fn main() {
             soft_ops: false,
             no_accum: false,
             lanes: 1,
+            dynamic_steps: false,
+            study_steps: 0,
         };
         for lr in [0.25f32, 0.5, 1.0] {
             let g = history_learner(&layout, lr);

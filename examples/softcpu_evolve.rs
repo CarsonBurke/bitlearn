@@ -35,6 +35,8 @@ fn main() {
     layout.prog = flag(&args, "--prog-capacity", layout.prog);
     layout.ram = flag(&args, "--ram", layout.ram);
     layout.lanes = flag(&args, "--lanes", layout.lanes);
+    layout.dynamic_steps = args.iter().any(|s| s == "--dynamic-steps");
+    layout.study_steps = flag(&args, "--study-steps", layout.study_steps);
     // `--resume <path>`: resume from a population checkpoint if the file
     // exists, else start from founders (so one command works across
     // retried attempts). The checkpoint's embedded layout wins over flags.
@@ -72,8 +74,8 @@ fn main() {
         checkpoint_every,
     };
     println!(
-        "config: hard_pc={} soft_ops={} no_accum={} fetch_restart={} lanes={} ram={} microsteps={} segment_bytes={} segments={} trials={} sigma={} mutation_rate={} life_relabel={} life_complement={} life_xor={}",
-        layout.hard_pc, layout.soft_ops, layout.no_accum, layout.fetch_restart, layout.lanes, layout.ram, layout.microsteps, cfg.segment_bytes, cfg.segments_per_life, cfg.trials,
+        "config: hard_pc={} soft_ops={} no_accum={} fetch_restart={} lanes={} dynamic_steps={} study_steps={} ram={} microsteps={} segment_bytes={} segments={} trials={} sigma={} mutation_rate={} life_relabel={} life_complement={} life_xor={}",
+        layout.hard_pc, layout.soft_ops, layout.no_accum, layout.fetch_restart, layout.lanes, layout.dynamic_steps, layout.study_steps, layout.ram, layout.microsteps, cfg.segment_bytes, cfg.segments_per_life, cfg.trials,
         cfg.sigma, cfg.mutation_rate, cfg.life_relabel, cfg.life_complement, cfg.life_xor
     );
     // A resumed segment restarts TB at its first generation so earlier

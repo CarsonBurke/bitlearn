@@ -181,6 +181,8 @@ fn run_l4_multienv(utf8: &[u8], tb_root: &str, gens: usize, pop_size: usize) {
         soft_ops: false,
         no_accum: false,
         lanes: 1,
+        dynamic_steps: false,
+        study_steps: 0,
     };
     let tb_dir = format!("{tb_root}/microscope_l4_multienv/tb");
     let _ = std::fs::remove_dir_all(&tb_dir);
@@ -430,6 +432,8 @@ fn main() {
                 soft_ops,
                 no_accum,
                 lanes: 1,
+                dynamic_steps: false,
+                study_steps: 0,
             };
             run_arm(
                 &format!("l0_{slug}"),
@@ -459,6 +463,8 @@ fn main() {
                 soft_ops,
                 no_accum,
                 lanes: 1,
+                dynamic_steps: false,
+                study_steps: 0,
             };
             run_arm(
                 &format!("l1_{slug}"),
@@ -488,6 +494,8 @@ fn main() {
                 soft_ops,
                 no_accum,
                 lanes: 1,
+                dynamic_steps: false,
+                study_steps: 0,
             };
             run_arm(
                 &format!("l2_{slug}"),
@@ -519,6 +527,8 @@ fn main() {
             soft_ops,
             no_accum,
             lanes: 1,
+            dynamic_steps: false,
+            study_steps: 0,
         };
         run_arm(
             &format!("l3_{slug}"),

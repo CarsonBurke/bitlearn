@@ -31,6 +31,10 @@ fn main() {
     if let Some(i) = args.iter().position(|s| s == "--lanes") {
         layout.lanes = args[i + 1].parse().expect("lanes");
     }
+    layout.dynamic_steps = args.iter().any(|s| s == "--dynamic-steps");
+    if let Some(i) = args.iter().position(|s| s == "--study-steps") {
+        layout.study_steps = args[i + 1].parse().expect("study_steps");
+    }
     let raw = &data[20_000_000..20_000_000 + 32_768];
     let transformed;
     let window: &[u8] = if life_relabel {

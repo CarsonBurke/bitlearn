@@ -20,7 +20,7 @@ static_assert(sizeof(SoftConfig) == 72, "softcpu config ABI");
 #define MAX_REGS 32
 #define MAX_RAM 128
 #define MAX_PROG 256
-#define N_OPS 16
+#define N_OPS 18
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -151,7 +151,7 @@ __device__ void hard_life(const float* prog, const float* tail, uint32_t L,
                         a_val / (b_val + (b_val >= 0.0f ? 0.1f : -0.1f)),
                         -a_val, fabsf(a_val), fminf(a_val, b_val), fmaxf(a_val, b_val),
                         sigm((a_val - b_val) * 4.0f), load_val, load_val, load_val,
-                        a_val, a_val, 0.0f};
+                        a_val, a_val, 0.0f, 0.0f, 0.0f};
                     float value = 0.0f;
                     for (uint32_t i = 0; i < N_OPS; ++i) value += ins[i] * results[i];
                     value = fminf(fmaxf(value, -1.0e4f), 1.0e4f);
@@ -294,7 +294,7 @@ extern "C" __global__ void softcpu_lives(const float* programs,
                         a_val / (b_val + (b_val >= 0.0f ? 1e-3f : -1e-3f)),
                         -a_val, fabsf(a_val), fminf(a_val, b_val), fmaxf(a_val, b_val),
                         sigm((a_val - b_val) * 4.0f), load_val, load_val, load_val,
-                        a_val, a_val, 0.0f};
+                        a_val, a_val, 0.0f, 0.0f, 0.0f};
                     float value = 0.0f;
                     for (uint32_t i = 0; i < N_OPS; ++i) value += ins[i] * results[i];
                     value = fminf(fmaxf(value, -1.0e4f), 1.0e4f);
