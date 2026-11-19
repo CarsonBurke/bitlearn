@@ -48,8 +48,9 @@ pub enum Op {
     Cmp,
     Load,
     Store,
+    Accum,
 }
-pub const N_OPS: usize = 12;
+pub const N_OPS: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
@@ -73,6 +74,10 @@ pub struct Layout {
     /// hybrid: discrete fetch with smooth continuous instruction semantics).
     #[serde(default)]
     pub soft_ops: bool,
+    /// Diagnostic A/B toggle: mask `Op::Accum` out during decode so memory
+    /// writes are pure `Op::Store` overwrite only (no atomic-add primitive).
+    #[serde(default)]
+    pub no_accum: bool,
 }
 
 impl Default for Layout {
@@ -85,6 +90,7 @@ impl Default for Layout {
             hard_pc: false,
             fetch_restart: false,
             soft_ops: false,
+            no_accum: false,
         }
     }
 }
@@ -284,20 +290,24 @@ fn decode(layout: &Layout, genome: &Genome) -> Vec<Decoded> {
         .map(|(slot, i)| {
             let mut jump_target = vec![0.0f32; l];
             addr_weights(slot as f32 + i.jump_offset, l, &mut jump_target);
-            let op_idx = argmax_idx(&i.op);
+            let mut op_logits = i.op.clone();
+            if layout.no_accum && op_logits.len() > Op::Accum as usize {
+                op_logits[Op::Accum as usize] = f32::NEG_INFINITY;
+            }
+            let op_idx = argmax_idx(&op_logits);
             let a_idx = argmax_idx(&i.a);
             let b_idx = argmax_idx(&i.b);
             let dst_idx = writable_dst_argmax(&i.dst);
             let (op, a, b, dst) = if layout.hard_pc && !layout.soft_ops {
                 (
-                    one_hot_vec(i.op.len(), op_idx),
+                    one_hot_vec(op_logits.len(), op_idx),
                     one_hot_vec(i.a.len(), a_idx),
                     one_hot_vec(i.b.len(), b_idx),
                     one_hot_vec(i.dst.len(), dst_idx),
                 )
             } else {
                 (
-                    softmax(&i.op),
+                    softmax(&op_logits),
                     softmax(&i.a),
                     softmax(&i.b),
                     softmax(&i.dst),
@@ -340,14 +350,19 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
         let b_reg = st.regs[ins.b_idx];
         let b_val = b_reg * (1.0 - ins.imm_mix) + ins.imm * ins.imm_mix;
         let mut load_val = 0.0f32;
-        if ins.op_idx == Op::Load as usize || ins.op_idx == Op::Store as usize {
+        if ins.op_idx == Op::Load as usize
+            || ins.op_idx == Op::Store as usize
+            || ins.op_idx == Op::Accum as usize
+        {
             let (i0, i1, w0, w1) = ring_taps(a_val, layout.ram);
             if ins.op_idx == Op::Store as usize {
-                let decay = 1.0 - ins.imm_mix;
-                let gain = decay + ins.imm_mix * ins.imm;
                 let ram = &mut st.ram;
-                ram[i0] = (ram[i0] + w0 * (gain * b_reg - decay * ram[i0])).clamp(-CLAMP, CLAMP);
-                ram[i1] = (ram[i1] + w1 * (gain * b_reg - decay * ram[i1])).clamp(-CLAMP, CLAMP);
+                ram[i0] = (ram[i0] + w0 * (b_val - ram[i0])).clamp(-CLAMP, CLAMP);
+                ram[i1] = (ram[i1] + w1 * (b_val - ram[i1])).clamp(-CLAMP, CLAMP);
+            } else if ins.op_idx == Op::Accum as usize {
+                let ram = &mut st.ram;
+                ram[i0] = (ram[i0] + w0 * b_val).clamp(-CLAMP, CLAMP);
+                ram[i1] = (ram[i1] + w1 * b_val).clamp(-CLAMP, CLAMP);
             }
             load_val = w0 * st.ram[i0] + w1 * st.ram[i1];
         }
@@ -362,7 +377,7 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
             7 => a_val.min(b_val),
             8 => a_val.max(b_val),
             9 => sigmoid((a_val - b_val) * 4.0),
-            10 | 11 => load_val,
+            10 | 11 | 12 => load_val,
             _ => 0.0,
         }
         .clamp(-CLAMP, CLAMP);
@@ -402,16 +417,17 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
         let b_val = b_reg * (1.0 - ins.imm_mix) + ins.imm * ins.imm_mix;
         let w_load = ins.op[Op::Load as usize];
         let w_store = ins.op[Op::Store as usize];
+        let w_accum = ins.op[Op::Accum as usize];
         let mut load_val = 0.0f32;
-        if w_load > 1e-4 || w_store > 1e-4 {
+        if w_load > 1e-4 || w_store > 1e-4 || w_accum > 1e-4 {
             let (i0, i1, w0, w1) = ring_taps(a_val, layout.ram);
-            if w_store > 1e-4 {
-                let decay = 1.0 - ins.imm_mix;
-                let gain = decay + ins.imm_mix * ins.imm;
+            if w_store > 1e-4 || w_accum > 1e-4 {
                 let ram = &mut st.ram;
-                ram[i0] = (ram[i0] + w_store * w0 * (gain * b_reg - decay * ram[i0]))
+                let r0 = ram[i0];
+                let r1 = ram[i1];
+                ram[i0] = (r0 + w0 * (w_store * (b_val - r0) + w_accum * b_val))
                     .clamp(-CLAMP, CLAMP);
-                ram[i1] = (ram[i1] + w_store * w1 * (gain * b_reg - decay * ram[i1]))
+                ram[i1] = (r1 + w1 * (w_store * (b_val - r1) + w_accum * b_val))
                     .clamp(-CLAMP, CLAMP);
             }
             load_val = w0 * st.ram[i0] + w1 * st.ram[i1];
@@ -427,6 +443,7 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
             a_val.min(b_val),
             a_val.max(b_val),
             sigmoid((a_val - b_val) * 4.0),
+            load_val,
             load_val,
             load_val,
         ];
@@ -488,15 +505,16 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
         // Memory ops only pay the addressing cost when actually mixed in.
         let w_load = ins.op[Op::Load as usize];
         let w_store = ins.op[Op::Store as usize];
+        let w_accum = ins.op[Op::Accum as usize];
         let mut load_val = 0.0f32;
-        if w_load > 1e-4 || w_store > 1e-4 {
+        if w_load > 1e-4 || w_store > 1e-4 || w_accum > 1e-4 {
             addr_weights(a_val, layout.ram, addr_buf);
-            if w_store > 1e-4 {
-                let s = w_pc * w_store;
-                let decay = 1.0 - ins.imm_mix;
-                let gain = decay + ins.imm_mix * ins.imm;
+            if w_store > 1e-4 || w_accum > 1e-4 {
+                let s_store = w_pc * w_store;
+                let s_accum = w_pc * w_accum;
                 for (i, cell) in new_ram.iter_mut().enumerate() {
-                    *cell = (*cell + s * addr_buf[i] * (gain * b_reg - decay * ram[i]))
+                    *cell = (*cell
+                        + addr_buf[i] * (s_store * (b_val - ram[i]) + s_accum * b_val))
                         .clamp(-CLAMP, CLAMP);
                 }
             }
@@ -513,6 +531,7 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
             a_val.min(b_val),
             a_val.max(b_val),
             sigmoid((a_val - b_val) * 4.0),
+            load_val,
             load_val,
             load_val,
         ];
@@ -1387,6 +1406,7 @@ pub fn trace_life(layout: &Layout, genome: &Genome, bytes: &[u8]) -> LifeTrace {
 pub fn describe_program(layout: &Layout, genome: &Genome) -> Vec<String> {
     const OPS: [&str; N_OPS] = [
         "MOV", "ADD", "SUB", "MUL", "DIV", "NEG", "ABS", "MIN", "MAX", "CMP", "LOAD", "STORE",
+        "ACCUM",
     ];
     let argmax = |v: &[f32]| {
         v.iter()

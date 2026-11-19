@@ -96,7 +96,7 @@ fn stage(layout: &Layout) {
 fn cuda_matches_cpu_exactly_on_crisp_programs() {
     // Crisp (near-discrete) programs are non-chaotic: GPU and CPU must
     // agree to tight tolerance over long lives. This pins semantics.
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false, no_accum: false };
     let engine = Engine::new(&layout).unwrap();
     let lag = Genome {
         prog: vec![Instr {
@@ -137,7 +137,7 @@ fn cuda_matches_cpu_on_crisp_jumping_program_hard_pc() {
     // per bit execute exactly one loop iteration. Crisp margins make the
     // trajectory non-chaotic, so GPU and CPU must agree tightly over a
     // long life — this pins hard-PC fetch/jump semantics on device.
-    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 2, hard_pc: true, fetch_restart: false, soft_ops: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 2, hard_pc: true, fetch_restart: false, soft_ops: false, no_accum: false };
     let engine = Engine::new(&layout).unwrap();
     let mk = |op: Op, a: usize, dst: usize, target: f32| Instr {
         op: one_hot(N_OPS, op as usize),
@@ -200,6 +200,7 @@ fn cuda_matches_cpu_on_online_markov_context_learner() {
         hard_pc: true,
         fetch_restart: true,
         soft_ops: false,
+        no_accum: false,
     };
     let engine = Engine::new(&layout).unwrap();
     let mk = |op: Op, a: usize, b: usize, dst: usize, imm: f32, imm_mix: f32| Instr {
@@ -215,7 +216,7 @@ fn cuda_matches_cpu_on_online_markov_context_learner() {
     };
     let learner = Genome {
         prog: vec![
-            mk(Op::Store, 4, REG_ERR, layout.regs, 0.5, HI),
+            mk(Op::Accum, 4, REG_ERR, layout.regs, 0.0, 0.0),
             mk(Op::Add, 4, 4, 4, 0.0, LO),
             mk(Op::Add, 4, REG_IN, 4, 0.0, LO),
             mk(Op::Load, 4, REG_ONE, REG_PRED, 0.0, LO),

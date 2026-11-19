@@ -20,7 +20,7 @@ static_assert(sizeof(SoftConfig) == 72, "softcpu config ABI");
 #define MAX_REGS 32
 #define MAX_RAM 128
 #define MAX_PROG 256
-#define N_OPS 12
+#define N_OPS 13
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -131,17 +131,17 @@ __device__ void hard_life(const float* prog, const float* tail, uint32_t L,
                         b_reg += bw[i] * regs[i];
                     }
                     const float b_val = b_reg * (1.0f - imm_mix) + imm * imm_mix;
-                    const float w_load = ins[10], w_store = ins[11];
+                    const float w_load = ins[10], w_store = ins[11], w_accum = ins[12];
                     float load_val = 0.0f;
-                    if (w_load > 1e-4f || w_store > 1e-4f) {
+                    if (w_load > 1e-4f || w_store > 1e-4f || w_accum > 1e-4f) {
                         uint32_t i0, i1;
                         float w0, w1;
                         ring_lerp(a_val, c.ram, i0, i1, w0, w1);
-                        if (w_store > 1e-4f) {
-                            const float decay = 1.0f - imm_mix;
-                            const float gain = decay + imm_mix * imm;
-                            ramv[i0] = fminf(fmaxf(ramv[i0] + w_store * w0 * (gain * b_reg - decay * ramv[i0]), -1.0e4f), 1.0e4f);
-                            ramv[i1] = fminf(fmaxf(ramv[i1] + w_store * w1 * (gain * b_reg - decay * ramv[i1]), -1.0e4f), 1.0e4f);
+                        if (w_store > 1e-4f || w_accum > 1e-4f) {
+                            const float r0 = ramv[i0];
+                            const float r1 = ramv[i1];
+                            ramv[i0] = fminf(fmaxf(r0 + w0 * (w_store * (b_val - r0) + w_accum * b_val), -1.0e4f), 1.0e4f);
+                            ramv[i1] = fminf(fmaxf(r1 + w1 * (w_store * (b_val - r1) + w_accum * b_val), -1.0e4f), 1.0e4f);
                         }
                         load_val = w0 * ramv[i0] + w1 * ramv[i1];
                     }
@@ -150,7 +150,7 @@ __device__ void hard_life(const float* prog, const float* tail, uint32_t L,
                         a_val + b_val, a_val - b_val, a_val * b_val,
                         a_val / (b_val + (b_val >= 0.0f ? 0.1f : -0.1f)),
                         -a_val, fabsf(a_val), fminf(a_val, b_val), fmaxf(a_val, b_val),
-                        sigm((a_val - b_val) * 4.0f), load_val, load_val};
+                        sigm((a_val - b_val) * 4.0f), load_val, load_val, load_val};
                     float value = 0.0f;
                     for (uint32_t i = 0; i < N_OPS; ++i) value += ins[i] * results[i];
                     value = fminf(fmaxf(value, -1.0e4f), 1.0e4f);
@@ -181,15 +181,16 @@ __device__ void hard_life(const float* prog, const float* tail, uint32_t L,
                         case 7: value = fminf(a_val, b_val); break;
                         case 8: value = fmaxf(a_val, b_val); break;
                         case 9: value = sigm((a_val - b_val) * 4.0f); break;
-                        case 10: case 11: {
+                        case 10: case 11: case 12: {
                             uint32_t i0, i1;
                             float w0, w1;
                             ring_lerp(a_val, c.ram, i0, i1, w0, w1);
                             if (op == 11) {
-                                const float decay = 1.0f - imm_mix;
-                                const float gain = decay + imm_mix * imm;
-                                ramv[i0] = fminf(fmaxf(ramv[i0] + w0 * (gain * b_reg - decay * ramv[i0]), -1.0e4f), 1.0e4f);
-                                ramv[i1] = fminf(fmaxf(ramv[i1] + w1 * (gain * b_reg - decay * ramv[i1]), -1.0e4f), 1.0e4f);
+                                ramv[i0] = fminf(fmaxf(ramv[i0] + w0 * (b_val - ramv[i0]), -1.0e4f), 1.0e4f);
+                                ramv[i1] = fminf(fmaxf(ramv[i1] + w1 * (b_val - ramv[i1]), -1.0e4f), 1.0e4f);
+                            } else if (op == 12) {
+                                ramv[i0] = fminf(fmaxf(ramv[i0] + w0 * b_val, -1.0e4f), 1.0e4f);
+                                ramv[i1] = fminf(fmaxf(ramv[i1] + w1 * b_val, -1.0e4f), 1.0e4f);
                             }
                             value = w0 * ramv[i0] + w1 * ramv[i1];
                             break;
@@ -272,16 +273,15 @@ extern "C" __global__ void softcpu_lives(const float* programs,
                     gate += w_pc * sigm(scalars[2] + scalars[3] * a_val);
                     addr_weights(float(slot) + scalars[4], L, buf);
                     for (uint32_t i = 0; i < L; ++i) target[i] += w_pc * buf[i];
-                    const float w_load = ins[10], w_store = ins[11];
+                    const float w_load = ins[10], w_store = ins[11], w_accum = ins[12];
                     float load_val = 0.0f;
-                    if (w_load > 1e-4f || w_store > 1e-4f) {
+                    if (w_load > 1e-4f || w_store > 1e-4f || w_accum > 1e-4f) {
                         addr_weights(a_val, c.ram, buf);
-                        if (w_store > 1e-4f) {
-                            const float s = w_pc * w_store;
-                            const float decay = 1.0f - imm_mix;
-                            const float gain = decay + imm_mix * imm;
+                        if (w_store > 1e-4f || w_accum > 1e-4f) {
+                            const float s_store = w_pc * w_store;
+                            const float s_accum = w_pc * w_accum;
                             for (uint32_t i = 0; i < c.ram; ++i)
-                                new_ram[i] = fminf(fmaxf(new_ram[i] + s * buf[i] * (gain * b_reg - decay * ramv[i]), -1.0e4f), 1.0e4f);
+                                new_ram[i] = fminf(fmaxf(new_ram[i] + buf[i] * (s_store * (b_val - ramv[i]) + s_accum * b_val), -1.0e4f), 1.0e4f);
                         }
                         for (uint32_t i = 0; i < c.ram; ++i) load_val += buf[i] * new_ram[i];
                     }
@@ -290,7 +290,7 @@ extern "C" __global__ void softcpu_lives(const float* programs,
                         a_val + b_val, a_val - b_val, a_val * b_val,
                         a_val / (b_val + (b_val >= 0.0f ? 1e-3f : -1e-3f)),
                         -a_val, fabsf(a_val), fminf(a_val, b_val), fmaxf(a_val, b_val),
-                        sigm((a_val - b_val) * 4.0f), load_val, load_val};
+                        sigm((a_val - b_val) * 4.0f), load_val, load_val, load_val};
                     float value = 0.0f;
                     for (uint32_t i = 0; i < N_OPS; ++i) value += ins[i] * results[i];
                     value = fminf(fmaxf(value, -1.0e4f), 1.0e4f);
