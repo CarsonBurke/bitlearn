@@ -147,7 +147,8 @@ fn main() {
             let _ = tb.add_scalar("train/best_bpb", st.best_bpb, step);
             let _ = tb.add_scalar("train/median_bpb", st.median_bpb, step);
             let _ = tb.add_scalar("train/mean_bpb", st.mean_bpb, step);
-            let _ = tb.add_scalar("train/mean_mut_scale", st.mean_mut_scale, step);
+            let _ = tb.add_scalar("genome/mean_rules", st.mean_rules, step);
+            let _ = tb.add_scalar("genome/best_rules", st.best_rules as f64, step);
             let _ = tb.flush();
         }
         if st.generation % 25 == 0 {
@@ -185,12 +186,13 @@ fn main() {
         }
         if st.generation % 10 == 0 {
             println!(
-                "gen {:4}: best {:.4}  med {:.4}  mean {:.4}  mut {:.4}  val_best {:.4}  ({:.2}s/gen)",
+                "gen {:4}: best {:.4}  med {:.4}  mean {:.4}  rules {:.2}(best:{})  val_best {:.4}  ({:.2}s/gen)",
                 st.generation,
                 st.best_bpb,
                 st.median_bpb,
                 st.mean_bpb,
-                st.mean_mut_scale,
+                st.mean_rules,
+                st.best_rules,
                 if val_best_bpb.is_finite() { val_best_bpb } else { 0.0 },
                 t0.elapsed().as_secs_f64() / (st.generation + 1) as f64,
             );

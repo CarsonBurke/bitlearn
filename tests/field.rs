@@ -27,7 +27,7 @@ fn pure_bilinear_field_learns_online_from_blank_state() {
     };
     let mut g = FieldGenome::scaled_identity(0.97);
     let stride = 1 + N_INPUTS;
-    g.params[CH_PRED * stride + 1 + CH_IN] = 0.25;
+    g.rules[0][CH_PRED * stride + 1 + CH_IN] = 0.25;
     let bytes = [0xFFu8; 64];
     let inf = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Informative) / 32.0;
     let neu = suffix_loss_after_prefix(&layout, &g, &bytes, 32, PrefixMode::Neutral) / 32.0;
@@ -44,7 +44,7 @@ fn field_deposit_writes_dynamically_to_addressed_cell() {
     let mut g = FieldGenome::identity();
     let stride = 1 + N_INPUTS;
     // deposit[CH_PRED] = 1.0 * s_i[CH_PRED]
-    g.params[(D + CH_PRED) * stride + 1 + CH_PRED] = 1.0;
+    g.rules[0][(D + CH_PRED) * stride + 1 + CH_PRED] = 1.0;
     let compiled = CompiledField::compile(&g);
     let mut field = vec![[0.0f32; D]; 16];
     let mut next = vec![[0.0f32; D]; 16];
@@ -131,4 +131,21 @@ fn pop_evolves_bilinear_online_learner_on_complement_twins() {
         inf < 0.1 && opp > inf + 0.5,
         "expected strong causal acquisition (inf << opp): inf={inf:.4} opp={opp:.4}"
     );
+}
+
+#[test]
+fn gene_duplication_is_exact_neutral() {
+    let layout = FieldLayout {
+        n_cells: 16,
+        steps_per_bit: 2,
+    };
+    let mut rng = bitlearn::rng::stream_rng(42, 0);
+    let g0 = FieldGenome::random_diverse(&mut rng);
+    let mut g1 = g0.clone();
+    g1.duplicate_rule(layout.n_cells, &mut rng);
+    assert_eq!(g1.n_rules(), 2);
+    let data = b"The quick brown fox jumps over the lazy dog. 0123456789!@#$%^&*()";
+    let l0 = segment_losses_trials(&layout, &g0, data, 32, 64);
+    let l1 = segment_losses_trials(&layout, &g1, data, 32, 64);
+    assert_eq!(l0, l1, "neutral gene duplication must preserve exact dynamics");
 }

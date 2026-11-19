@@ -51,20 +51,23 @@ impl Default for FieldLayout {
     }
 }
 
-fn default_mut_scale() -> f32 {
-    0.02
-}
+/// Maximum distinct cell-type rules per organism (fits comfortably in L1D cache:
+/// 8 rules × 2.6 KiB = 21 KiB). Organisms start with 1 rule and grow via neutral
+/// biological gene duplication.
+pub const MAX_RULES: usize = 8;
 
-/// Purely continuous genome encoding the shared bilinear field physics:
-/// for each output channel `o in 0..16`:
-///   `out[o] = params[o*41] + sum_{k=0..40} params[o*41 + 1 + k] * feat[k]`
+/// Purely continuous genome encoding one or more shared bilinear field rules:
+/// for each rule `r` and output channel `o in 0..16`:
+///   `out[o] = rules[r][o*41] + sum_{k=0..40} rules[r][o*41 + 1 + k] * feat[k]`
 /// where `feat = [s_i (0..8), a (8..16), b (16..24), a*b (24..32), s_i*a (32..40)]`.
+///
+/// Organisms start homogeneous (`rules.len() == 1`) and may evolve multicellular
+/// specialization through neutral gene duplication (`duplicate_rule`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FieldGenome {
-    pub params: Vec<f32>,
-    /// Heritable mutation scale (biological evolvability; not an optimizer state).
-    #[serde(default = "default_mut_scale")]
-    pub mut_scale: f32,
+    pub rules: Vec<Vec<f32>>,
+    #[serde(default)]
+    pub cell_rule: Vec<u8>,
 }
 
 impl FieldGenome {
@@ -74,75 +77,160 @@ impl FieldGenome {
     }
 
     /// Scaled identity genome: `s'_i = diag * s_i`, `deposit = 0`.
-    /// Starting with `diag < 1.0` (e.g. `0.85`) places initial perturbations
-    /// strictly inside the stable spectral disk while leaving evolution free
-    /// to move any eigenvalue to `>= 1.0`.
+    /// Starting with `diag < 1.0` places initial perturbations inside the stable
+    /// spectral disk while leaving evolution free to move any eigenvalue to `>= 1.0`.
     pub fn scaled_identity(diag: f32) -> Self {
         let mut params = vec![0.0f32; N_PARAMS];
         for o in 0..D {
             params[o * (1 + N_INPUTS) + 1 + o] = diag;
         }
         Self {
-            params,
-            mut_scale: default_mut_scale(),
+            rules: vec![params],
+            cell_rule: Vec::new(),
         }
     }
 
     /// Random perturbation around neutral conservation-of-state (`W_s = I + eps`).
     pub fn random<R: Rng + ?Sized>(rng: &mut R, init_scale: f32) -> Self {
         let mut g = Self::identity();
-        for p in &mut g.params {
+        for p in &mut g.rules[0] {
             *p += gauss(rng) * init_scale;
         }
         g
     }
 
-    /// Diverse initial organism: random spectral diagonal in `[0.5, 0.98]`,
-    /// log-uniform heritable mutation scale in `[0.005, 0.08]`, plus light sparse seed noise.
+    /// Diverse initial organism: 1 homogeneous rule with random spectral diagonal
+    /// in `[0.50, 0.98]` plus light sparse seed noise.
     pub fn random_diverse<R: Rng + ?Sized>(rng: &mut R) -> Self {
         let diag = rng.gen_range(0.50f32..0.98f32);
         let mut g = Self::scaled_identity(diag);
-        g.mut_scale = (rng.gen_range((-5.3f32)..(-2.5f32))).exp(); // ~0.005 .. 0.082
         let k = rng.gen_range(4..=16);
         for _ in 0..k {
             let idx = rng.gen_range(0..N_PARAMS);
-            g.params[idx] = (g.params[idx] + gauss(rng) * 0.05).clamp(-20.0, 20.0);
+            g.rules[0][idx] = (g.rules[0][idx] + gauss(rng) * 0.05).clamp(-20.0, 20.0);
         }
         g
     }
 
+    pub fn n_rules(&self) -> usize {
+        self.rules.len()
+    }
+
     pub fn add_scaled_noise<R: Rng + ?Sized>(&self, rng: &mut R, sigma: f32, sign: f32) -> Self {
-        let mut out = self.params.clone();
+        let mut out = self.clone();
         let s = sigma * sign;
-        for p in &mut out {
-            *p += gauss(rng) * s;
+        for rule in &mut out.rules {
+            for p in rule {
+                *p += gauss(rng) * s;
+            }
         }
-        Self {
-            params: out,
-            mut_scale: self.mut_scale,
+        out
+    }
+
+    /// Neutral gene duplication: clones an existing rule and assigns a contiguous
+    /// span of cells to the new copy. At the moment of duplication the organism's
+    /// dynamics are 100% bit-for-bit identical (zero fitness cliff), enabling
+    /// subsequent mutations to specialize cell types without pleiotropy.
+    pub fn duplicate_rule<R: Rng + ?Sized>(&mut self, n_cells: usize, rng: &mut R) {
+        if self.rules.len() >= MAX_RULES || n_cells < 2 {
+            return;
+        }
+        if self.cell_rule.len() < n_cells {
+            let nr = self.rules.len() as u8;
+            let old_len = self.cell_rule.len();
+            self.cell_rule.resize(n_cells, 0);
+            for i in old_len..n_cells {
+                self.cell_rule[i] = if old_len > 0 {
+                    self.cell_rule[i % old_len] % nr
+                } else {
+                    0
+                };
+            }
+        }
+        let src = rng.gen_range(0..self.rules.len());
+        let new_id = self.rules.len() as u8;
+        let cloned = self.rules[src].clone();
+        self.rules.push(cloned);
+        // Reassign a random contiguous span of cells currently using `src` (or any
+        // random span if `src` is sparse) to `new_id`, keeping duplication neutral
+        // for cells that came from `src`.
+        let src_cells: Vec<usize> = (0..n_cells)
+            .filter(|&i| (self.cell_rule[i] as usize) % (new_id as usize) == src)
+            .collect();
+        if src_cells.len() >= 2 {
+            let split = rng.gen_range(1..src_cells.len());
+            if rng.gen::<bool>() {
+                for &idx in &src_cells[..split] {
+                    self.cell_rule[idx] = new_id;
+                }
+            } else {
+                for &idx in &src_cells[split..] {
+                    self.cell_rule[idx] = new_id;
+                }
+            }
+        } else if let Some(&idx) = src_cells.first() {
+            self.cell_rule[idx] = new_id;
         }
     }
 
-    /// Biological mutation with heritable scale:
-    /// - 50% sparse heavy-tailed point mutations (`k = min(floor(u^-2), 32)`) so
-    ///   evolution can tune a single eigenvalue or routing weight cleanly.
-    /// - 50% isotropic whole-genome drift (L2-normalized by `1/sqrt(N_PARAMS)`).
-    pub fn mutate_bio<R: Rng + ?Sized>(&self, rng: &mut R) -> Self {
+    /// Inverse of gene duplication: deletes one rule when `rules.len() > 1` and
+    /// remaps its cells to a surviving rule so genome complexity is reversible.
+    pub fn delete_rule<R: Rng + ?Sized>(&mut self, rng: &mut R) {
+        if self.rules.len() <= 1 {
+            return;
+        }
+        let victim = rng.gen_range(0..self.rules.len());
+        self.rules.remove(victim);
+        let new_nr = self.rules.len();
+        let fallback = rng.gen_range(0..new_nr) as u8;
+        for r in &mut self.cell_rule {
+            let ri = *r as usize;
+            if ri == victim {
+                *r = fallback;
+            } else if ri > victim {
+                *r = (ri - 1) as u8;
+            }
+            *r %= new_nr as u8;
+        }
+    }
+
+    /// Biological mutation with fixed multi-scale step mixture (immune to mutator
+    /// collapse) + rare structural gene duplication / deletion / cell reassignment:
+    /// - Per-birth step scale drawn log-uniformly from `[0.001, 0.10]` so evolution
+    ///   can always make both fine eigenvalue refinements and bold exploratory jumps.
+    /// - 70% sparse heavy-tailed point bursts (`k = min(floor(u^-2), 16)`) on 1 rule.
+    /// - 30% gentle L2-normalized whole-rule drift on 1 rule.
+    pub fn mutate_bio<R: Rng + ?Sized>(&self, n_cells: usize, rng: &mut R) -> Self {
         let mut out = self.clone();
-        out.mut_scale = (out.mut_scale * (0.15 * gauss(rng)).exp()).clamp(1e-4, 0.25);
-        if rng.gen::<f32>() < 0.5 {
-            // Heavy-tailed sparse point mutation burst
+
+        // Structural evolution: neutral gene duplication / deletion / cell reassignment.
+        let p_struct: f32 = rng.gen();
+        if p_struct < 0.03 && out.rules.len() < MAX_RULES {
+            out.duplicate_rule(n_cells, rng);
+        } else if p_struct < 0.04 && out.rules.len() > 1 {
+            out.delete_rule(rng);
+        } else if p_struct < 0.09 && out.rules.len() > 1 && n_cells > 0 {
+            if out.cell_rule.len() < n_cells {
+                out.cell_rule.resize(n_cells, 0);
+            }
+            let c = rng.gen_range(0..n_cells);
+            out.cell_rule[c] = rng.gen_range(0..out.rules.len()) as u8;
+        }
+
+        // Fixed log-uniform multi-scale step size in [0.001, 0.10] (no mutator collapse).
+        let step_scale = (rng.gen_range((-6.907_755f32)..(-2.302_585f32))).exp();
+        let r_idx = rng.gen_range(0..out.rules.len());
+        let rule = &mut out.rules[r_idx];
+        if rng.gen::<f32>() < 0.7 {
             let u = rng.gen::<f32>().clamp(1e-4, 1.0);
-            let k = ((u * u).recip().floor() as usize).clamp(1, 32);
-            let scale = out.mut_scale * 2.0;
+            let k = ((u * u).recip().floor() as usize).clamp(1, 16);
             for _ in 0..k {
                 let idx = rng.gen_range(0..N_PARAMS);
-                out.params[idx] = (out.params[idx] + gauss(rng) * scale).clamp(-20.0, 20.0);
+                rule[idx] = (rule[idx] + gauss(rng) * step_scale).clamp(-20.0, 20.0);
             }
         } else {
-            // Subtle whole-genome drift
-            let scale = out.mut_scale / (N_PARAMS as f32).sqrt();
-            for p in &mut out.params {
+            let scale = step_scale / (N_PARAMS as f32).sqrt();
+            for p in rule.iter_mut() {
                 *p = (*p + gauss(rng) * scale).clamp(-20.0, 20.0);
             }
         }
@@ -154,24 +242,23 @@ impl FieldGenome {
     /// deposit (`deposit[k]`) together from one parent, preserving paired wiring.
     pub fn crossover_channels<R: Rng + ?Sized>(&self, other: &Self, rng: &mut R) -> Self {
         let stride = 1 + N_INPUTS;
-        let mut params = vec![0.0f32; N_PARAMS];
-        for k in 0..D {
-            let src = if rng.gen::<bool>() {
-                &self.params
-            } else {
-                &other.params
-            };
-            let lo_s = k * stride;
-            params[lo_s..lo_s + stride].copy_from_slice(&src[lo_s..lo_s + stride]);
-            let lo_d = (D + k) * stride;
-            params[lo_d..lo_d + stride].copy_from_slice(&src[lo_d..lo_d + stride]);
+        let mut rules = Vec::with_capacity(self.rules.len());
+        for (r_idx, my_rule) in self.rules.iter().enumerate() {
+            let oth_rule = &other.rules[r_idx % other.rules.len()];
+            let mut params = vec![0.0f32; N_PARAMS];
+            for k in 0..D {
+                let src = if rng.gen::<bool>() { my_rule } else { oth_rule };
+                let lo_s = k * stride;
+                params[lo_s..lo_s + stride].copy_from_slice(&src[lo_s..lo_s + stride]);
+                let lo_d = (D + k) * stride;
+                params[lo_d..lo_d + stride].copy_from_slice(&src[lo_d..lo_d + stride]);
+            }
+            rules.push(params);
         }
-        let mut_scale = if rng.gen::<bool>() {
-            self.mut_scale
-        } else {
-            other.mut_scale
-        };
-        Self { params, mut_scale }
+        Self {
+            rules,
+            cell_rule: self.cell_rule.clone(),
+        }
     }
 }
 
@@ -231,26 +318,46 @@ fn read_cell(field: &[[f32; D]], i0: usize, i1: usize, w0: f32, w1: f32) -> [f32
     out
 }
 
-/// One parallel synchronous step of the pure bilinear self-routing field.
-/// Transposed 64-byte-aligned weight layout `[41][16]` puts both `s_next[0..8]`
+/// One 64-byte-aligned bilinear rule `[41][16]` putting both `s_next[0..8]`
 /// and `deposit[0..8]` into a single 16-wide AVX-512 `zmm` register (or two
 /// 8-wide AVX2 `ymm` registers) per feature row for straight-line FMA.
 #[repr(C, align(64))]
-pub struct CompiledField {
+pub struct CompiledRule {
     w: [[f32; N_OUTPUTS]; 1 + N_INPUTS],
+}
+
+/// Compiled multi-rule bilinear self-routing field (`1..=MAX_RULES` cell types,
+/// all fitting comfortably inside L1D cache).
+pub struct CompiledField {
+    rules: Vec<CompiledRule>,
+    cell_rule: Vec<usize>,
 }
 
 impl CompiledField {
     pub fn compile(genome: &FieldGenome) -> Self {
-        assert_eq!(genome.params.len(), N_PARAMS);
-        let mut w = [[0.0f32; N_OUTPUTS]; 1 + N_INPUTS];
+        assert!(!genome.rules.is_empty(), "genome must have at least 1 rule");
         let stride = 1 + N_INPUTS;
-        for o in 0..N_OUTPUTS {
-            for r in 0..stride {
-                w[r][o] = genome.params[o * stride + r];
-            }
-        }
-        Self { w }
+        let rules: Vec<CompiledRule> = genome
+            .rules
+            .iter()
+            .map(|params| {
+                assert_eq!(params.len(), N_PARAMS);
+                let mut w = [[0.0f32; N_OUTPUTS]; 1 + N_INPUTS];
+                for o in 0..N_OUTPUTS {
+                    for r in 0..stride {
+                        w[r][o] = params[o * stride + r];
+                    }
+                }
+                CompiledRule { w }
+            })
+            .collect();
+        let nr = rules.len();
+        let cell_rule: Vec<usize> = genome
+            .cell_rule
+            .iter()
+            .map(|&r| (r as usize) % nr)
+            .collect();
+        Self { rules, cell_rule }
     }
 
     #[inline(always)]
@@ -259,6 +366,8 @@ impl CompiledField {
         debug_assert!(n > 0 && next.len() == n);
         let is_pow2 = n.is_power_of_two();
         let mask = n.wrapping_sub(1);
+        let single_rule = self.rules.len() == 1;
+        let cr_len = self.cell_rule.len();
         for cell in next.iter_mut() {
             *cell = [0.0; D];
         }
@@ -284,10 +393,15 @@ impl CompiledField {
                 sa[k] = s[k] * a[k];
             }
 
+            let rw = if single_rule || cr_len == 0 {
+                &self.rules[0].w
+            } else {
+                &self.rules[self.cell_rule[i % cr_len]].w
+            };
+
             // Straight-line branchless 4-accumulator 16-wide FMA over all 40 features:
             // each row is 16 f32s = 1 AVX-512 zmm register (or 2 AVX2 ymm registers).
-            // 4 independent accumulators saturate both Zen 5 512-bit FMA pipes.
-            let mut out0 = self.w[0];
+            let mut out0 = rw[0];
             let mut out1 = [0.0f32; N_OUTPUTS];
             let mut out2 = [0.0f32; N_OUTPUTS];
             let mut out3 = [0.0f32; N_OUTPUTS];
@@ -300,10 +414,10 @@ impl CompiledField {
                     let f1 = grp[k + 1];
                     let f2 = grp[k + 2];
                     let f3 = grp[k + 3];
-                    let w0 = &self.w[base + k];
-                    let w1 = &self.w[base + k + 1];
-                    let w2 = &self.w[base + k + 2];
-                    let w3 = &self.w[base + k + 3];
+                    let w0 = &rw[base + k];
+                    let w1 = &rw[base + k + 1];
+                    let w2 = &rw[base + k + 2];
+                    let w3 = &rw[base + k + 3];
                     for o in 0..N_OUTPUTS {
                         out0[o] = f0.mul_add(w0[o], out0[o]);
                         out1[o] = f1.mul_add(w1[o], out1[o]);
@@ -596,7 +710,7 @@ pub fn evolve_es(
         let mut mult = 1.0f32;
         for _ in 0..4 {
             let mut cand = center.clone();
-            for (w, g_i) in cand.params.iter_mut().zip(grad.iter()) {
+            for (w, g_i) in cand.rules[0].iter_mut().zip(grad.iter()) {
                 *w = (*w + mult * step_scale * *g_i).clamp(-20.0, 20.0);
             }
             let cand_bpb =
@@ -648,7 +762,8 @@ pub struct PopStats {
     pub best_bpb: f64,
     pub mean_bpb: f64,
     pub median_bpb: f64,
-    pub mean_mut_scale: f64,
+    pub mean_rules: f64,
+    pub best_rules: usize,
     pub best: FieldGenome,
 }
 
@@ -738,7 +853,7 @@ pub fn evolve_pop(
                 if i % 8 == 0 {
                     seed_g.clone()
                 } else {
-                    seed_g.mutate_bio(&mut rng)
+                    seed_g.mutate_bio(layout.n_cells, &mut rng)
                 }
             } else {
                 FieldGenome::random_diverse(&mut rng)
@@ -781,16 +896,18 @@ pub fn evolve_pop(
         let best_bpb = scores[best_idx];
         let median_bpb = scores[global_order[pop.len() / 2]];
         let mean_bpb = scores.iter().sum::<f64>() / pop.len() as f64;
-        let mean_mut_scale =
-            pop.iter().map(|g| g.mut_scale as f64).sum::<f64>() / pop.len() as f64;
+        let mean_rules =
+            pop.iter().map(|g| g.n_rules() as f64).sum::<f64>() / pop.len() as f64;
         best_ever = pop[best_idx].clone();
+        let best_rules = best_ever.n_rules();
 
         let st = PopStats {
             generation: gen,
             best_bpb,
             mean_bpb,
             median_bpb,
-            mean_mut_scale,
+            mean_rules,
+            best_rules,
             best: best_ever.clone(),
         };
         observer(&st);
@@ -848,9 +965,9 @@ pub fn evolve_pop(
                     }
                     pop[pa]
                         .crossover_channels(&pop[pb], &mut rng)
-                        .mutate_bio(&mut rng)
+                        .mutate_bio(layout.n_cells, &mut rng)
                 } else {
-                    pop[pa].mutate_bio(&mut rng)
+                    pop[pa].mutate_bio(layout.n_cells, &mut rng)
                 };
                 next_pop.push(child);
             }
