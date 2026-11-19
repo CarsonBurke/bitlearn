@@ -18,7 +18,12 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 pub const D: usize = 8;
-pub const CLAMP: f32 = 16.0;
+/// Natural bilinear field bound (`±5.0`): cuts quadratic `a ⊙ b` blowups by 10×
+/// (25 vs 256) and prevents 23-bpb saturation explosions while `sigmoid(±5.0)`
+/// still reaches `[0.0067, 0.9933]` (`0.077 bpb` floor).
+pub const CLAMP: f32 = 5.0;
+/// Spatial velocity scale so `s[CH_ADDR_*] ∈ [-5, 5]` can jump up to `±20` cells/step.
+pub const POS_SCALE: f32 = 4.0;
 
 // Boundary port channels on cell 0 (pointers live in channels 0..2).
 // Raw sensory input only (`CH_IN` in {-1.0, +1.0}, 0.0 = neutral):
@@ -464,8 +469,8 @@ impl CompiledField {
                 };
             }
             particles[p] = next_s;
-            pos_a[p] = (pa + next_s[CH_ADDR_A]).rem_euclid(n_f);
-            pos_b[p] = (pb + next_s[CH_ADDR_B]).rem_euclid(n_f);
+            pos_a[p] = (pa + POS_SCALE * next_s[CH_ADDR_A]).rem_euclid(n_f);
+            pos_b[p] = (pb + POS_SCALE * next_s[CH_ADDR_B]).rem_euclid(n_f);
 
             if use_stack {
                 deposits[p] = (dep, ib0, ib1, wb0, wb1);
