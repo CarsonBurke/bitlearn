@@ -24,6 +24,7 @@ fn instr(layout: &Layout, op: Op, a: usize, b: usize, dst: usize) -> Instr {
         dst: one_hot(layout.regs + 1, dst),
         jump_offset: 0.0,
         imm: 0.0,
+        imm_vec: Vec::new(),
         imm_mix: LO,
         jump_bias: LO,
         jump_coef: 0.0,

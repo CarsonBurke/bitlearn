@@ -177,6 +177,11 @@ pub struct Instr {
     pub b: Vec<f32>,   // logits over regs (source B)
     pub dst: Vec<f32>, // logits over regs + 1 sink (no write)
     pub imm: f32,
+    /// Optional per-lane SIMD vector immediate (length `lanes`; empty falls
+    /// back to broadcasting scalar `imm`). Gives vector instructions distinct
+    /// per-lane constants / projections without needing multi-op synthesis.
+    #[serde(default)]
+    pub imm_vec: Vec<f32>,
     pub imm_mix: f32, // logit: B operand = mix(reg B, imm)
     pub jump_bias: f32,
     pub jump_coef: f32, // jump gate = sigmoid(bias + coef * A value)
@@ -254,6 +259,18 @@ pub fn sample_genome<R: Rng + ?Sized>(layout: &Layout, rng: &mut R) -> Genome {
                 b: (0..layout.regs).map(|_| s(rng)).collect(),
                 dst: (0..=layout.regs).map(|_| s(rng)).collect(),
                 imm: if rng.gen::<f32>() < 0.5 { 0.0 } else { gauss(rng) * 0.25 },
+                imm_vec: if layout.lanes > 1 {
+                    let roll: f32 = rng.gen();
+                    if roll < 0.40 {
+                        vec![0.0; layout.lanes]
+                    } else if roll < 0.70 {
+                        (0..layout.lanes).map(|_| gauss(rng) * 0.5).collect()
+                    } else {
+                        (0..layout.lanes).map(|_| gauss(rng) * 32.0).collect()
+                    }
+                } else {
+                    Vec::new()
+                },
                 imm_mix: s(rng),
                 jump_bias: -1.5 + s(rng),
                 jump_coef: s(rng),
@@ -706,6 +723,7 @@ struct HardInstr {
     j1: u16,
     imm: f32,
     imm_mix: f32,
+    imm_s: [f32; 8],
     jump_bias: f32,
     jump_coef: f32,
     jw0: f32,
@@ -739,6 +757,13 @@ fn decode_hard(layout: &Layout, genome: &Genome) -> Vec<HardInstr> {
                 argmax_idx(&i.op)
             };
             let (j0, j1, jw0, jw1) = ring_taps(slot as f32 + i.jump_offset, l);
+            let imm_mix = sigmoid(i.imm_mix);
+            let mut imm_s = [i.imm * imm_mix; 8];
+            if !i.imm_vec.is_empty() {
+                for (k, &v) in i.imm_vec.iter().take(8).enumerate() {
+                    imm_s[k] = v * imm_mix;
+                }
+            }
             HardInstr {
                 op: op as u8,
                 a: argmax_idx(&i.a) as u8,
@@ -748,7 +773,8 @@ fn decode_hard(layout: &Layout, genome: &Genome) -> Vec<HardInstr> {
                 j0: j0 as u16,
                 j1: j1 as u16,
                 imm: i.imm,
-                imm_mix: sigmoid(i.imm_mix),
+                imm_mix,
+                imm_s,
                 jump_bias: i.jump_bias,
                 jump_coef: i.jump_coef,
                 jw0,
@@ -942,10 +968,9 @@ fn simd_microstep<const W: usize>(
     let a = regs[ins.a as usize];
     let b_reg = regs[ins.b as usize];
     let one_m = 1.0 - ins.imm_mix;
-    let imm_s = ins.imm * ins.imm_mix;
     let mut b_val = [0.0f32; W];
     for k in 0..W {
-        b_val[k] = b_reg[k] * one_m + imm_s;
+        b_val[k] = b_reg[k] * one_m + ins.imm_s[k];
     }
     let mut value = [0.0f32; W];
     match ins.op {
@@ -1687,8 +1712,20 @@ pub fn mutated<R: Rng + ?Sized>(parent: &Genome, rng: &mut R, sigma: f32, rate: 
                 0 => {
                     if rng.gen::<f32>() < 0.20 {
                         ins.imm = 0.0;
+                        ins.imm_vec.fill(0.0);
                     } else {
-                        ins.imm += gauss(rng) * step_sigma * scale;
+                        let vscale = if rng.gen::<f32>() < 0.25 { 32.0 } else { scale };
+                        ins.imm += gauss(rng) * step_sigma * vscale;
+                        if !ins.imm_vec.is_empty() {
+                            if rng.gen::<f32>() < 0.5 {
+                                let k = rng.gen_range(0..ins.imm_vec.len());
+                                ins.imm_vec[k] += gauss(rng) * step_sigma * vscale;
+                            } else {
+                                for v in &mut ins.imm_vec {
+                                    *v += gauss(rng) * step_sigma * vscale;
+                                }
+                            }
+                        }
                     }
                 }
                 1 => {
