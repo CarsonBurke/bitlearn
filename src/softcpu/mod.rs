@@ -60,7 +60,9 @@ pub enum Op {
     /// Dynamic compute halt/yield: end the current bit or study phase early.
     Yield,
     /// Random-access bit read from the life's read-only study buffer:
-    /// lane `k` reads bit `floor(a[k]) mod (buf.len() * 8)` as `0.0` or `1.0`.
+    /// lane `k` reads bit `floor(a[k] + b_val[k] * n_ram) mod (buf.len() * 8)`
+    /// as `0.0` or `1.0` (so 1-register scans use `a` directly when `b_val=0`,
+    /// while 2D `(page, offset)` addressing reaches up to `n_ram^2` bits).
     ReadBuf,
 }
 pub const N_OPS: usize = 18;
@@ -980,9 +982,12 @@ fn simd_microstep<const W: usize>(
             }
         }
         17 => {
-            // Random-access bit read from the life's study buffer.
+            // Random-access bit read from the life's study buffer with 2D
+            // `(page, offset)` addressing (`a + b_val * n_ram`) so scratch
+            // registers wrapped to `[-n_ram, n_ram)` can address multi-KiB buffers.
+            let page_stride = n_ram as f32;
             for k in 0..W {
-                value[k] = read_buf_bit(buf, a[k]);
+                value[k] = read_buf_bit(buf, a[k] + b_val[k] * page_stride);
             }
         }
         _ => {}
