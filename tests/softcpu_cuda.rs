@@ -96,7 +96,7 @@ fn stage(layout: &Layout) {
 fn cuda_matches_cpu_exactly_on_crisp_programs() {
     // Crisp (near-discrete) programs are non-chaotic: GPU and CPU must
     // agree to tight tolerance over long lives. This pins semantics.
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false };
     let engine = Engine::new(&layout).unwrap();
     let lag = Genome {
         prog: vec![Instr {
@@ -137,7 +137,7 @@ fn cuda_matches_cpu_on_crisp_jumping_program_hard_pc() {
     // per bit execute exactly one loop iteration. Crisp margins make the
     // trajectory non-chaotic, so GPU and CPU must agree tightly over a
     // long life — this pins hard-PC fetch/jump semantics on device.
-    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 2, hard_pc: true, fetch_restart: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 2, hard_pc: true, fetch_restart: false, soft_ops: false };
     let engine = Engine::new(&layout).unwrap();
     let mk = |op: Op, a: usize, dst: usize, target: f32| Instr {
         op: one_hot(N_OPS, op as usize),
@@ -199,6 +199,7 @@ fn cuda_matches_cpu_on_online_markov_context_learner() {
         microsteps: 4,
         hard_pc: true,
         fetch_restart: true,
+        soft_ops: false,
     };
     let engine = Engine::new(&layout).unwrap();
     let mk = |op: Op, a: usize, b: usize, dst: usize, imm: f32, imm_mix: f32| Instr {
@@ -231,5 +232,34 @@ fn cuda_matches_cpu_on_online_markov_context_learner() {
             (a - b).abs() <= 1e-5 * b.max(1.0),
             "online markov learner segment {s}: GPU {a} vs CPU {b}"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires a real CUDA device; run through mlq"]
+fn cuda_matches_cpu_on_hard_pc_soft_ops() {
+    let layout = Layout {
+        regs: 12,
+        ram: 32,
+        prog: 16,
+        microsteps: 4,
+        hard_pc: true,
+        fetch_restart: false,
+        soft_ops: true,
+    };
+    let engine = Engine::new(&layout).unwrap();
+    let genomes: Vec<_> = (0..64)
+        .map(|i| sample_genome(&layout, &mut stream_rng(99, i)))
+        .collect();
+    let bytes: Vec<u8> = (0..512u32).map(|i| (i * 73 + 19) as u8).collect();
+    let gpu = engine.segment_losses(&genomes, &bytes, 128, 256).unwrap();
+    for (gi, g) in genomes.iter().enumerate() {
+        let cpu = segment_losses_trials(&layout, g, &bytes, 128, 256);
+        for (s, (a, b)) in gpu[gi].iter().zip(&cpu).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.max(1.0),
+                "hard_pc+soft_ops genome {gi} segment {s}: GPU {a} vs CPU {b}"
+            );
+        }
     }
 }

@@ -68,6 +68,11 @@ pub struct Layout {
     /// phase, so appended/duplicated code does not retime existing code.
     #[serde(default)]
     pub fetch_restart: bool,
+    /// Keep opcodes and operand/destination routing as continuous softmax
+    /// mixtures even when `hard_pc` is true (restoring the `abl_a1`/`abl_a2`
+    /// hybrid: discrete fetch with smooth continuous instruction semantics).
+    #[serde(default)]
+    pub soft_ops: bool,
 }
 
 impl Default for Layout {
@@ -79,6 +84,7 @@ impl Default for Layout {
             microsteps: 4,
             hard_pc: false,
             fetch_restart: false,
+            soft_ops: false,
         }
     }
 }
@@ -282,7 +288,7 @@ fn decode(layout: &Layout, genome: &Genome) -> Vec<Decoded> {
             let a_idx = argmax_idx(&i.a);
             let b_idx = argmax_idx(&i.b);
             let dst_idx = writable_dst_argmax(&i.dst);
-            let (op, a, b, dst) = if layout.hard_pc {
+            let (op, a, b, dst) = if layout.hard_pc && !layout.soft_ops {
                 (
                     one_hot_vec(i.op.len(), op_idx),
                     one_hot_vec(i.a.len(), a_idx),
@@ -322,7 +328,7 @@ const CLAMP: f32 = 1.0e4;
 /// One microstep of the soft machine.
 fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [f32]) {
     let l = prog.len();
-    if layout.hard_pc {
+    if layout.hard_pc && !layout.soft_ops {
         let slot = st
             .pc
             .iter()
@@ -366,6 +372,81 @@ fn microstep(layout: &Layout, prog: &[Decoded], st: &mut State, addr_buf: &mut [
             } else {
                 value
             };
+        }
+        let g = sigmoid(ins.jump_bias + ins.jump_coef * a_val).clamp(0.0, 1.0);
+        let fall = (slot + 1) % l;
+        let mut best = 0usize;
+        let mut best_v = -1.0f32;
+        for (i, &jw) in ins.jump_target.iter().enumerate() {
+            let v = (if i == fall { 1.0 - g } else { 0.0 }) + g * jw;
+            if v >= best_v {
+                best_v = v;
+                best = i;
+            }
+        }
+        st.pc[slot] = 0.0;
+        st.pc[best] = 1.0;
+        return;
+    }
+
+    if layout.hard_pc && layout.soft_ops {
+        let slot = st
+            .pc
+            .iter()
+            .position(|&w| w > 0.5)
+            .unwrap_or(0)
+            .min(l.saturating_sub(1));
+        let ins = &prog[slot];
+        let a_val: f32 = ins.a.iter().zip(&st.regs).map(|(w, r)| w * r).sum();
+        let b_reg: f32 = ins.b.iter().zip(&st.regs).map(|(w, r)| w * r).sum();
+        let b_val = b_reg * (1.0 - ins.imm_mix) + ins.imm * ins.imm_mix;
+        let w_load = ins.op[Op::Load as usize];
+        let w_store = ins.op[Op::Store as usize];
+        let mut load_val = 0.0f32;
+        if w_load > 1e-4 || w_store > 1e-4 {
+            let (i0, i1, w0, w1) = ring_taps(a_val, layout.ram);
+            if w_store > 1e-4 {
+                let decay = 1.0 - ins.imm_mix;
+                let gain = decay + ins.imm_mix * ins.imm;
+                let ram = &mut st.ram;
+                ram[i0] = (ram[i0] + w_store * w0 * (gain * b_reg - decay * ram[i0]))
+                    .clamp(-CLAMP, CLAMP);
+                ram[i1] = (ram[i1] + w_store * w1 * (gain * b_reg - decay * ram[i1]))
+                    .clamp(-CLAMP, CLAMP);
+            }
+            load_val = w0 * st.ram[i0] + w1 * st.ram[i1];
+        }
+        let results = [
+            a_val * (1.0 - ins.imm_mix) + b_reg * ins.imm_mix,
+            a_val + b_val,
+            a_val - b_val,
+            a_val * b_val,
+            a_val / (b_val + if b_val >= 0.0 { 0.1 } else { -0.1 }),
+            -a_val,
+            a_val.abs(),
+            a_val.min(b_val),
+            a_val.max(b_val),
+            sigmoid((a_val - b_val) * 4.0),
+            load_val,
+            load_val,
+        ];
+        let value: f32 = ins
+            .op
+            .iter()
+            .zip(&results)
+            .map(|(w, r)| w * r)
+            .sum::<f32>()
+            .clamp(-CLAMP, CLAMP);
+        for r in 0..layout.regs {
+            if r == REG_PRED || r >= 4 {
+                let w = ins.dst[r].min(1.0);
+                let next = (st.regs[r] + w * (value - st.regs[r])).clamp(-CLAMP, CLAMP);
+                st.regs[r] = if r >= 4 {
+                    wrap_reg(next, layout.ram)
+                } else {
+                    next
+                };
+            }
         }
         let g = sigmoid(ins.jump_bias + ins.jump_coef * a_val).clamp(0.0, 1.0);
         let fall = (slot + 1) % l;
@@ -736,6 +817,9 @@ pub struct PopulationCheckpoint {
     /// checkpoints predate the field and resume as plain-text lives.
     #[serde(default)]
     pub life_relabel: bool,
+    /// Antithetic complement-twin arm (see `complement_paired_window`).
+    #[serde(default)]
+    pub life_complement: bool,
 }
 
 pub struct EvolveConfig {
@@ -756,6 +840,10 @@ pub struct EvolveConfig {
     pub seed: u64,
     /// Relabel each independent life (trial) by a fresh byte permutation.
     pub life_relabel: bool,
+    /// Pair each life with its bitwise complement (`b ^ 0xFF`) in the same
+    /// generation so any static predictor mathematically scores >= 8.0 bpb
+    /// with zero single-window luck variance.
+    pub life_complement: bool,
     /// Resume from this checkpoint instead of random founders.
     pub resume: Option<PopulationCheckpoint>,
     /// Invoke the checkpointer every this many generations (0 = never).
@@ -831,6 +919,21 @@ pub fn relabeled_window(seed: u64, generation: usize, window: &[u8], life_bytes:
     out
 }
 
+/// Pair each `life_bytes` life in `window` with its bitwise complement
+/// (`b ^ 0xFF`). Because every bit position appears with both 0 and 1 across
+/// the twin pair, any static predictor (independent of `IN`/`ERR`) satisfies
+/// `0.5 * (-log2(p) - log2(1 - p)) >= 1.0` bit/bit (>= 8.0 bpb) with exact
+/// zero luck variance, while an online learner that adapts within each life
+/// beats 8.0 on both halves.
+pub fn complement_paired_window(window: &[u8], life_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(window.len() * 2);
+    for chunk in window.chunks(life_bytes.max(1)) {
+        out.extend_from_slice(chunk);
+        out.extend(chunk.iter().map(|&b| !b));
+    }
+    out
+}
+
 /// Population lives on a data stream. Each generation every genome lives
 /// over the same rotating window (paired segments), parents are drawn by
 /// per-segment comparative weights, and children are mutated copies.
@@ -891,7 +994,8 @@ pub(crate) fn evolve_with_scorer(
                         && ck.del_rate == cfg.del_rate
                         && ck.seed == cfg.seed
                         && ck.data_len == data.len()
-                        && ck.life_relabel == cfg.life_relabel,
+                        && ck.life_relabel == cfg.life_relabel
+                        && ck.life_complement == cfg.life_complement,
                     "checkpoint config mismatch"
                 );
                 assert!(
@@ -942,19 +1046,30 @@ pub(crate) fn evolve_with_scorer(
         if cursor + window_bytes > data.len() {
             cursor = 0;
         }
-        // Host-side transform: CPU and CUDA scorers see identical bytes,
+        // Host-side transforms: CPU and CUDA scorers see identical bytes,
         // so backend parity needs no kernel change.
         let owned_window;
-        let window: &[u8] = if cfg.life_relabel {
-            owned_window = relabeled_window(cfg.seed, gen, raw_window, life_bytes);
+        let window: &[u8] = if cfg.life_relabel || cfg.life_complement {
+            let base = if cfg.life_relabel {
+                relabeled_window(cfg.seed, gen, raw_window, life_bytes)
+            } else {
+                raw_window.to_vec()
+            };
+            owned_window = if cfg.life_complement {
+                complement_paired_window(&base, life_bytes)
+            } else {
+                base
+            };
             &owned_window
         } else {
             raw_window
         };
+        let scored_bytes = window.len();
+        let effective_trials = cfg.trials.max(1) * if cfg.life_complement { 2 } else { 1 };
         let losses: Vec<Vec<f64>> = scorer(&pop, window);
         let bpbs: Vec<f64> = losses
             .iter()
-            .map(|l| l.iter().sum::<f64>() / window_bytes as f64)
+            .map(|l| l.iter().sum::<f64>() / scored_bytes as f64)
             .collect();
         let (best_i, best_bpb) = bpbs
             .iter()
@@ -989,7 +1104,7 @@ pub(crate) fn evolve_with_scorer(
             let mut deltas: Vec<f64> = parent_losses
                 .iter()
                 .enumerate()
-                .map(|(i, l)| bpbs[i] - l.iter().sum::<f64>() / window_bytes as f64)
+                .map(|(i, l)| bpbs[i] - l.iter().sum::<f64>() / scored_bytes as f64)
                 .collect();
             let stats = history.last_mut().unwrap();
             stats.expressed_frac =
@@ -1017,12 +1132,32 @@ pub(crate) fn evolve_with_scorer(
                 seed: cfg.seed,
                 data_len: data.len(),
                 life_relabel: cfg.life_relabel,
+                life_complement: cfg.life_complement,
             });
         }
         if gen + 1 == cfg.generations {
             break;
         }
-        let weights = segment_parent_weights(&losses);
+        // Fold independent trials into per-segment-position sums before
+        // comparative selection. Without folding, each trial's segments rank
+        // independently, so under `--life-relabel` / `--life-complement` a
+        // static predictor that gets lucky on one half still wins budget.
+        let sel_losses: Vec<Vec<f64>> = if effective_trials > 1 {
+            let s_per_life = cfg.segments_per_life;
+            losses
+                .iter()
+                .map(|row| {
+                    let mut folded = vec![0.0f64; s_per_life];
+                    for (idx, &v) in row.iter().enumerate() {
+                        folded[idx % s_per_life] += v;
+                    }
+                    folded
+                })
+                .collect()
+        } else {
+            losses.clone()
+        };
+        let weights = segment_parent_weights(&sel_losses);
         let total: f64 = weights.iter().sum();
         // No elite clones and asexual birth: the project's selection lock
         // (crossover was measured overwhelmingly destructive on the main

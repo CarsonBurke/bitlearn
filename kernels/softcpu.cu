@@ -12,7 +12,7 @@ struct SoftConfig {
     uint64_t total_bytes, segment_bytes;
     uint32_t regs, ram, prog_capacity, microsteps;
     uint32_t n_segments, population;
-    uint32_t hard_pc, reserved;
+    uint32_t hard_pc, soft_ops;
     uint32_t fetch_restart, life_bytes;
 };
 static_assert(sizeof(SoftConfig) == 72, "softcpu config ABI");
@@ -123,42 +123,82 @@ __device__ void hard_life(const float* prog, const float* tail, uint32_t L,
                 const float* dst = bw + c.regs;
                 const float* scalars = dst + c.regs + 1;
                 const float imm = scalars[0], imm_mix = scalars[1];
-                const uint32_t op = onehot_idx(ins, N_OPS);
-                const uint32_t ai = onehot_idx(aw, c.regs);
-                const uint32_t bi = onehot_idx(bw, c.regs);
-                const uint32_t di = onehot_idx(dst, c.regs + 1);
-                const float a_val = regs[ai];
-                const float b_reg = regs[bi];
-                const float b_val = b_reg * (1.0f - imm_mix) + imm * imm_mix;
-                float value = 0.0f;
-                switch (op) {
-                    case 0: value = a_val * (1.0f - imm_mix) + b_reg * imm_mix; break;
-                    case 1: value = a_val + b_val; break;
-                    case 2: value = a_val - b_val; break;
-                    case 3: value = a_val * b_val; break;
-                    case 4: value = a_val / (b_val + (b_val >= 0.0f ? 0.1f : -0.1f)); break;
-                    case 5: value = -a_val; break;
-                    case 6: value = fabsf(a_val); break;
-                    case 7: value = fminf(a_val, b_val); break;
-                    case 8: value = fmaxf(a_val, b_val); break;
-                    case 9: value = sigm((a_val - b_val) * 4.0f); break;
-                    case 10: case 11: {
+                float a_val = 0.0f;
+                if (c.soft_ops) {
+                    float b_reg = 0.0f;
+                    for (uint32_t i = 0; i < c.regs; ++i) {
+                        a_val += aw[i] * regs[i];
+                        b_reg += bw[i] * regs[i];
+                    }
+                    const float b_val = b_reg * (1.0f - imm_mix) + imm * imm_mix;
+                    const float w_load = ins[10], w_store = ins[11];
+                    float load_val = 0.0f;
+                    if (w_load > 1e-4f || w_store > 1e-4f) {
                         uint32_t i0, i1;
                         float w0, w1;
                         ring_lerp(a_val, c.ram, i0, i1, w0, w1);
-                        if (op == 11) {
+                        if (w_store > 1e-4f) {
                             const float decay = 1.0f - imm_mix;
                             const float gain = decay + imm_mix * imm;
-                            ramv[i0] = fminf(fmaxf(ramv[i0] + w0 * (gain * b_reg - decay * ramv[i0]), -1.0e4f), 1.0e4f);
-                            ramv[i1] = fminf(fmaxf(ramv[i1] + w1 * (gain * b_reg - decay * ramv[i1]), -1.0e4f), 1.0e4f);
+                            ramv[i0] = fminf(fmaxf(ramv[i0] + w_store * w0 * (gain * b_reg - decay * ramv[i0]), -1.0e4f), 1.0e4f);
+                            ramv[i1] = fminf(fmaxf(ramv[i1] + w_store * w1 * (gain * b_reg - decay * ramv[i1]), -1.0e4f), 1.0e4f);
                         }
-                        value = w0 * ramv[i0] + w1 * ramv[i1];
-                        break;
+                        load_val = w0 * ramv[i0] + w1 * ramv[i1];
                     }
-                    default: value = 0.0f;
+                    const float results[N_OPS] = {
+                        a_val * (1.0f - imm_mix) + b_reg * imm_mix,
+                        a_val + b_val, a_val - b_val, a_val * b_val,
+                        a_val / (b_val + (b_val >= 0.0f ? 0.1f : -0.1f)),
+                        -a_val, fabsf(a_val), fminf(a_val, b_val), fmaxf(a_val, b_val),
+                        sigm((a_val - b_val) * 4.0f), load_val, load_val};
+                    float value = 0.0f;
+                    for (uint32_t i = 0; i < N_OPS; ++i) value += ins[i] * results[i];
+                    value = fminf(fmaxf(value, -1.0e4f), 1.0e4f);
+                    for (uint32_t i = 0; i < c.regs; ++i) {
+                        if (i == 1 || i >= 4) {
+                            const float w = fminf(dst[i], 1.0f);
+                            const float next = fminf(fmaxf(regs[i] + w * (value - regs[i]), -1.0e4f), 1.0e4f);
+                            regs[i] = i >= 4 ? wrap_reg(next, c.ram) : next;
+                        }
+                    }
+                } else {
+                    const uint32_t op = onehot_idx(ins, N_OPS);
+                    const uint32_t ai = onehot_idx(aw, c.regs);
+                    const uint32_t bi = onehot_idx(bw, c.regs);
+                    const uint32_t di = onehot_idx(dst, c.regs + 1);
+                    a_val = regs[ai];
+                    const float b_reg = regs[bi];
+                    const float b_val = b_reg * (1.0f - imm_mix) + imm * imm_mix;
+                    float value = 0.0f;
+                    switch (op) {
+                        case 0: value = a_val * (1.0f - imm_mix) + b_reg * imm_mix; break;
+                        case 1: value = a_val + b_val; break;
+                        case 2: value = a_val - b_val; break;
+                        case 3: value = a_val * b_val; break;
+                        case 4: value = a_val / (b_val + (b_val >= 0.0f ? 0.1f : -0.1f)); break;
+                        case 5: value = -a_val; break;
+                        case 6: value = fabsf(a_val); break;
+                        case 7: value = fminf(a_val, b_val); break;
+                        case 8: value = fmaxf(a_val, b_val); break;
+                        case 9: value = sigm((a_val - b_val) * 4.0f); break;
+                        case 10: case 11: {
+                            uint32_t i0, i1;
+                            float w0, w1;
+                            ring_lerp(a_val, c.ram, i0, i1, w0, w1);
+                            if (op == 11) {
+                                const float decay = 1.0f - imm_mix;
+                                const float gain = decay + imm_mix * imm;
+                                ramv[i0] = fminf(fmaxf(ramv[i0] + w0 * (gain * b_reg - decay * ramv[i0]), -1.0e4f), 1.0e4f);
+                                ramv[i1] = fminf(fmaxf(ramv[i1] + w1 * (gain * b_reg - decay * ramv[i1]), -1.0e4f), 1.0e4f);
+                            }
+                            value = w0 * ramv[i0] + w1 * ramv[i1];
+                            break;
+                        }
+                        default: value = 0.0f;
+                    }
+                    value = fminf(fmaxf(value, -1.0e4f), 1.0e4f);
+                    if (di < c.regs) regs[di] = di >= 4 ? wrap_reg(value, c.ram) : value;
                 }
-                value = fminf(fmaxf(value, -1.0e4f), 1.0e4f);
-                if (di < c.regs) regs[di] = di >= 4 ? wrap_reg(value, c.ram) : value;
                 const float g = fminf(fmaxf(sigm(scalars[2] + scalars[3] * a_val), 0.0f), 1.0f);
                 pc = next_pc_hard(pc, L, scalars[4], g);
             }

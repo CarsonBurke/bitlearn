@@ -37,7 +37,7 @@ fn genome(layout: &Layout, prog: Vec<Instr>) -> Genome {
 
 #[test]
 fn counter_integrates_input() {
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false };
     // R4 += IN every microstep (single slot, fallthrough wraps to itself).
     let g = genome(&layout, vec![instr(&layout, Op::Add, 4, REG_IN, 4)]);
     let mut st = g.initial();
@@ -48,7 +48,7 @@ fn counter_integrates_input() {
 
 #[test]
 fn jump_loops_to_same_slot() {
-    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 1, hard_pc: false, fetch_restart: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 2, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false };
     let mut inc = instr(&layout, Op::Add, 4, REG_ONE, 4);
     inc.jump_bias = HI; // unconditional jump to slot 0
     let g = genome(
@@ -67,7 +67,7 @@ fn jump_loops_to_same_slot() {
 
 #[test]
 fn one_instruction_addresses_any_cell_symmetrically() {
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false };
     // STORE ram[R5] <- R6, no register write (dst = sink).
     let store = instr(&layout, Op::Store, 5, 6, layout.regs);
     let g = genome(&layout, vec![store]);
@@ -92,7 +92,7 @@ fn one_instruction_addresses_any_cell_symmetrically() {
 
 #[test]
 fn lag_one_predictor_scores_better_on_constant_bits() {
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false };
     // PRED <- IN: predict the next bit equals the last revealed bit.
     let mut g = genome(&layout, vec![instr(&layout, Op::Mov, REG_IN, REG_ONE, REG_PRED)]);
     g.init_regs[REG_PRED] = 0.5; // only the first bit is unpredicted
@@ -125,7 +125,7 @@ fn random_founders_are_finite() {
 #[test]
 fn lag_one_predictor_uses_prefix_experience() {
     use bitlearn::softcpu::{suffix_loss_after_prefix, PrefixMode};
-    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 1, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false };
     let mut g = genome(&layout, vec![instr(&layout, Op::Mov, REG_IN, REG_ONE, REG_PRED)]);
     g.init_regs[REG_PRED] = 0.0;
     let bytes = [0xFFu8; 16];
@@ -156,7 +156,7 @@ fn hard_pc_founders_are_finite() {
 fn duplication_grows_and_relative_loop_still_loops() {
     use bitlearn::rng::stream_rng;
     use bitlearn::softcpu::{delete_segment, duplicate_segment};
-    let layout = Layout { regs: 8, ram: 8, prog: 8, microsteps: 1, hard_pc: false, fetch_restart: false };
+    let layout = Layout { regs: 8, ram: 8, prog: 8, microsteps: 1, hard_pc: false, fetch_restart: false, soft_ops: false };
     let mut inc = instr(&layout, Op::Add, 4, REG_ONE, 4);
     inc.jump_bias = HI; // jump_offset 0: loop on self, wherever it sits
     let mut g = genome(&layout, vec![inc]);
@@ -185,6 +185,7 @@ fn resume_replays_uninterrupted_trajectory_exactly() {
         microsteps: 2,
         hard_pc: true,
         fetch_restart: false,
+        soft_ops: false,
     };
     // 512 B with 128 B windows: the cursor wraps after generation 3, so
     // the resumed segment must replay the wrap identically.
@@ -203,6 +204,7 @@ fn resume_replays_uninterrupted_trajectory_exactly() {
         del_rate: 0.1,
         seed: 7,
         life_relabel: false,
+        life_complement: false,
         resume,
         checkpoint_every: 3,
     };
@@ -267,6 +269,7 @@ fn resume_with_drifted_config_is_rejected() {
         microsteps: 2,
         hard_pc: true,
         fetch_restart: false,
+        soft_ops: false,
     };
     let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
     let cfg = |trials: usize, resume: Option<PopulationCheckpoint>| EvolveConfig {
@@ -281,6 +284,7 @@ fn resume_with_drifted_config_is_rejected() {
         del_rate: 0.0,
         seed: 7,
         life_relabel: false,
+        life_complement: false,
         resume,
         checkpoint_every: 1,
     };
@@ -316,6 +320,7 @@ fn relabel_evolve_replays_through_checkpoint() {
         microsteps: 2,
         hard_pc: true,
         fetch_restart: false,
+        soft_ops: false,
     };
     let data: Vec<u8> = (0..512u32)
         .map(|i| ((i * 31 + i / 7) % 251) as u8)
@@ -332,6 +337,7 @@ fn relabel_evolve_replays_through_checkpoint() {
         del_rate: 0.0,
         seed: 7,
         life_relabel: true,
+        life_complement: false,
         resume,
         checkpoint_every: 2,
     };
@@ -366,6 +372,7 @@ fn online_unigram_learner_adapts_from_blank_ram() {
         microsteps: 1,
         hard_pc: true,
         fetch_restart: true,
+        soft_ops: false,
     };
     // 1-instruction online logistic-regression unigram learner:
     // ram[R4] += 0.5 * REG_ERR, and REG_PRED <- ram[R4].
@@ -401,6 +408,7 @@ fn online_markov_context_learner_learns_multi_bit_patterns_over_long_life() {
         microsteps: 4,
         hard_pc: true,
         fetch_restart: true,
+        soft_ops: false,
     };
     // 4-instruction online 5-bit Markov context learner from blank RAM:
     // [0] STORE sink <- ram[R4] += 0.5 * REG_ERR
@@ -467,6 +475,7 @@ fn online_context_learner_survives_byte_relabeling() {
         microsteps: 4,
         hard_pc: true,
         fetch_restart: true,
+        soft_ops: false,
     };
     let mut s0 = instr(&layout, Op::Store, 4, REG_ERR, layout.regs);
     s0.imm = 0.5;
@@ -488,5 +497,84 @@ fn online_context_learner_survives_byte_relabeling() {
     assert!(
         neutral / 4096.0 > info_bpb + 0.035,
         "relabeled learner must still need its prefix"
+    );
+}
+
+#[test]
+fn hard_pc_soft_ops_is_smooth_and_matches_crisp_limit() {
+    use bitlearn::rng::stream_rng;
+    use bitlearn::softcpu::{mutated, sample_genome};
+    let hard = Layout {
+        regs: 12,
+        ram: 32,
+        prog: 16,
+        microsteps: 4,
+        hard_pc: true,
+        fetch_restart: false,
+        soft_ops: false,
+    };
+    let hybrid = Layout { soft_ops: true, ..hard };
+    // Crisp one-hot program: hard_pc+soft_ops agrees closely with hard_pc+hard_ops
+    // (when registers stay within [-ram, ram) so wrap_reg is inactive).
+    let bytes: Vec<u8> = (0..128u32).map(|i| (i * 53 + 17) as u8).collect();
+    let mut store = instr(&hard, Op::Store, 4, bitlearn::softcpu::REG_ERR, REG_PRED);
+    store.imm = 0.25;
+    store.imm_mix = HI;
+    let crisp = genome(&hard, vec![store]);
+    let l_hard = segment_losses(&hard, &crisp, &bytes, 128)[0];
+    let l_hybrid = segment_losses(&hybrid, &crisp, &bytes, 128)[0];
+    assert!(
+        (l_hard - l_hybrid).abs() < 1e-4,
+        "crisp limit mismatch: hard {l_hard} vs hybrid {l_hybrid}"
+    );
+    // Random soft founder: tiny logit nudge changes behaviour smoothly under soft_ops
+    // even when it does not flip any argmax.
+    let g0 = sample_genome(&hybrid, &mut stream_rng(7, 0));
+    let g1 = mutated(&g0, &mut stream_rng(7, 1), 0.01, 1.0);
+    let b0 = segment_losses(&hybrid, &g0, &bytes, 128)[0];
+    let b1 = segment_losses(&hybrid, &g1, &bytes, 128)[0];
+    assert!(b0.is_finite() && b1.is_finite());
+    assert!(
+        (b0 - b1).abs() > 1e-9,
+        "soft_ops must respond smoothly to small logit perturbations"
+    );
+}
+
+#[test]
+fn complement_twin_blocks_static_predictors_and_rewards_one_op_learner() {
+    use bitlearn::softcpu::{complement_paired_window, segment_losses_trials, REG_ERR};
+    let layout = Layout {
+        regs: 8,
+        ram: 8,
+        prog: 1,
+        microsteps: 1,
+        hard_pc: true,
+        fetch_restart: true,
+        soft_ops: false,
+    };
+    // Biased ASCII-like bytes (0x20 = space, 1 one / 7 zeros): static predictor
+    // with positive PRED wins one half but loses on complement so twin average >= 8.0.
+    let bytes = vec![0x20u8; 256];
+    let paired = complement_paired_window(&bytes, 256);
+    let mut static_biased = genome(&layout, vec![instr(&layout, Op::Mov, REG_ONE, REG_ONE, layout.regs)]);
+    static_biased.init_regs[REG_PRED] = 1.5;
+    let static_bpb =
+        segment_losses_trials(&layout, &static_biased, &paired, 256, 256).iter().sum::<f64>()
+            / paired.len() as f64;
+    assert!(
+        static_bpb > 8.0,
+        "static biased predictor must score > 8.0 on complement twin, got {static_bpb}"
+    );
+    // 1-op online unigram learner beats 8.0 on BOTH halves of the complement twin.
+    let mut store = instr(&layout, Op::Store, 4, REG_ERR, REG_PRED);
+    store.imm = 0.1;
+    store.imm_mix = HI;
+    let learner = genome(&layout, vec![store]);
+    let learner_bpb =
+        segment_losses_trials(&layout, &learner, &paired, 256, 256).iter().sum::<f64>()
+            / paired.len() as f64;
+    assert!(
+        learner_bpb < 5.0,
+        "1-op online learner must strongly beat 8.0 on complement twin, got {learner_bpb}"
     );
 }

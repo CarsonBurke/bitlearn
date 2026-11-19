@@ -28,6 +28,7 @@ fn main() {
     let data = std::fs::read(path).expect("read data");
     let mut layout = Layout::default();
     layout.hard_pc = args.iter().any(|s| s == "--hard-pc");
+    layout.soft_ops = args.iter().any(|s| s == "--soft-ops");
     layout.fetch_restart = args.iter().any(|s| s == "--fetch-restart");
     layout.microsteps = flag(&args, "--microsteps", layout.microsteps);
     layout.prog = flag(&args, "--prog-capacity", layout.prog);
@@ -62,13 +63,14 @@ fn main() {
         del_rate: flag(&args, "--del-rate", 0.0f32),
         seed: 1,
         life_relabel: args.iter().any(|s| s == "--life-relabel"),
+        life_complement: args.iter().any(|s| s == "--life-complement"),
         resume,
         checkpoint_every,
     };
     println!(
-        "config: hard_pc={} fetch_restart={} microsteps={} segment_bytes={} segments={} trials={} sigma={} mutation_rate={} life_relabel={}",
-        layout.hard_pc, layout.fetch_restart, layout.microsteps, cfg.segment_bytes, cfg.segments_per_life, cfg.trials,
-        cfg.sigma, cfg.mutation_rate, cfg.life_relabel
+        "config: hard_pc={} soft_ops={} fetch_restart={} microsteps={} segment_bytes={} segments={} trials={} sigma={} mutation_rate={} life_relabel={} life_complement={}",
+        layout.hard_pc, layout.soft_ops, layout.fetch_restart, layout.microsteps, cfg.segment_bytes, cfg.segments_per_life, cfg.trials,
+        cfg.sigma, cfg.mutation_rate, cfg.life_relabel, cfg.life_complement
     );
     // A resumed segment restarts TB at its first generation so earlier
     // segments' samples stay visible; replayed steps replace themselves.

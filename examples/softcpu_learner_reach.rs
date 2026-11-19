@@ -242,4 +242,103 @@ fn main() {
             bpb(&layout, &constant, &bytes, life) - bpb(&layout, &full, &bytes, life),
         );
     }
+
+    // --- 4. Adaptive 8-position clock rung (3 ops: STORE, ADD +4, LOAD) ---
+    // On ram=32, adding 4.0 to R4 cycles exact 8 byte-position cells mod 32.
+    // Under --life-relabel, high-frequency bytes (space, 'e', ...) keep their
+    // byte-aligned positions with a fresh 8-bit code per life, so an 8-cell
+    // positional EMA needs no shift/append context tree.
+    let mut clock_store = instr(&layout, Op::Store, 4, REG_ERR, layout.regs);
+    clock_store.imm = 0.25;
+    clock_store.imm_mix = HI;
+    let mut clock_step = instr(&layout, Op::Add, 4, REG_ONE, 4);
+    clock_step.imm = 4.0;
+    clock_step.imm_mix = HI;
+    let clock_load = instr(&layout, Op::Load, 4, REG_ONE, REG_PRED);
+    let clock_layout = Layout {
+        regs: 12,
+        ram: 32,
+        prog: 16,
+        microsteps: 4,
+        hard_pc: true,
+        fetch_restart: false,
+        soft_ops: false,
+    };
+    let pos_clock = genome(
+        &clock_layout,
+        vec![clock_store.clone(), clock_step.clone(), clock_load.clone(), nop(&clock_layout)],
+    );
+    let mut pos_clock_nostore = pos_clock.clone();
+    pos_clock_nostore.prog[0] = nop(&clock_layout);
+    let mut pos_clock_nostep = pos_clock.clone();
+    pos_clock_nostep.prog[1] = nop(&clock_layout);
+    let mut pos_clock_noload = pos_clock.clone();
+    pos_clock_noload.prog[2] = nop(&clock_layout);
+    println!("== adaptive 8-position clock (relabeled, life 1024, microsteps 4) ==");
+    for (name, g) in [
+        ("pos_clock full (rate 0.25)", &pos_clock),
+        ("pos_clock - store", &pos_clock_nostore),
+        ("pos_clock - step", &pos_clock_nostep),
+        ("pos_clock - load", &pos_clock_noload),
+    ] {
+        let segs = segment_losses_trials(&clock_layout, g, &relabeled_1k, 256, 1024);
+        let all = segs.iter().sum::<f64>() / relabeled_1k.len() as f64;
+        // Average over seg 0 (cold start) vs segs 1..3 (post burn-in) across all 64 lives.
+        let mut s0 = 0.0;
+        let mut s_late = 0.0;
+        for life_segs in segs.chunks_exact(4) {
+            s0 += life_segs[0] / 256.0;
+            s_late += (life_segs[1] + life_segs[2] + life_segs[3]) / 768.0;
+        }
+        let n_lives = (segs.len() / 4) as f64;
+        println!(
+            "{name:28} all {:.4} | seg0 {:.4} | segs1..3 {:.4}",
+            all,
+            s0 / n_lives,
+            s_late / n_lives
+        );
+    }
+
+    // --- 5. Hard-PC + Soft-Ops (abl_a1/a2 hybrid) vs Hard-PC + Hard-Ops ---
+    println!("== hard_pc + soft_ops vs hard_pc + hard_ops (relabeled, life 1024) ==");
+    for soft_ops in [false, true] {
+        let mut l = Layout {
+            regs: 12,
+            ram: 32,
+            prog: 16,
+            microsteps: 4,
+            hard_pc: true,
+            fetch_restart: false,
+            soft_ops,
+        };
+        let f_scores: Vec<f64> = (0..128)
+            .into_par_iter()
+            .map(|i| {
+                let g = sample_genome(&l, &mut stream_rng(1, i));
+                bpb(&l, &g, &relabeled_1k[..16384], 1024)
+            })
+            .collect();
+        let (q10, med, q90) = quantiles(f_scores.clone());
+        let best_f = f_scores.iter().cloned().fold(f64::INFINITY, f64::min);
+        let non_const = f_scores.iter().filter(|&&s| (s - 8.0).abs() > 1e-3).count();
+        println!(
+            "soft_ops={soft_ops:<5} founders(128): best {best_f:.4} q10 {q10:.4} med {med:.4} q90 {q90:.4} non_const {non_const}/128"
+        );
+
+        // Softened partial-assembly check: interpolate logits at moderate temperature (scale 1.0 instead of 20.0)
+        // around the 3-op adaptive clock to see whether soft_ops creates a continuous slope.
+        l.microsteps = 4;
+        let clock_score = bpb(&l, &pos_clock, &relabeled_1k[..16384], 1024);
+        let deltas: Vec<f64> = (0..64)
+            .into_par_iter()
+            .map(|i| {
+                let child = mutated(&pos_clock, &mut stream_rng(0xC10C, i), 0.1, 1.0);
+                bpb(&l, &child, &relabeled_1k[..16384], 1024) - clock_score
+            })
+            .collect();
+        let (dq10, dmed, dq90) = quantiles(deltas);
+        println!(
+            "soft_ops={soft_ops:<5} pos_clock={clock_score:.4} dense-mut(0.1): q10 {dq10:+.4} med {dmed:+.4} q90 {dq90:+.4}"
+        );
+    }
 }

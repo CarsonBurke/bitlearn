@@ -31,9 +31,9 @@ struct SoftConfig {
     n_segments: u32,
     population: u32,
     hard_pc: u32,
-    reserved: u32,
+    soft_ops: u32,
     fetch_restart: u32,
-    reserved2: u32,
+    life_bytes: u32,
 }
 // SAFETY: repr(C), scalar fields only; size asserted against the kernel ABI.
 unsafe impl DeviceRepr for SoftConfig {}
@@ -112,7 +112,6 @@ impl Engine {
         // SAFETY (below): buffers are sized from the same strides the
         // kernel uses; each thread owns one genome's state and loss row
         // and returns immediately beyond the population.
-        let slice_floats = genome_stride + 12 + 32 + 9 + 1;
         let cfg = SoftConfig {
             instr_stride: instr_stride as u64,
             genome_stride: genome_stride as u64,
@@ -125,9 +124,9 @@ impl Engine {
             n_segments: n_segments as u32,
             population: genomes.len() as u32,
             hard_pc: u32::from(layout.hard_pc),
-            reserved: slice_floats as u32,
+            soft_ops: u32::from(layout.soft_ops),
             fetch_restart: u32::from(layout.fetch_restart),
-            reserved2: life_bytes as u32,
+            life_bytes: life_bytes as u32,
         };
         // Thread-per-genome kernel only. A warp-per-genome variant was
         // measured slower (104 vs 88 s/gen at pop 4096) and its kernel
