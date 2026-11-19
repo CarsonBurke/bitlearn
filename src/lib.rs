@@ -19,6 +19,7 @@ pub mod config;
 pub mod data;
 pub mod emergence;
 pub mod eval;
+pub mod field;
 pub mod fitness;
 pub mod genome;
 pub mod pop;
