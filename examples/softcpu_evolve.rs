@@ -26,19 +26,22 @@ fn main() {
     let use_cuda = args.iter().any(|s| s == "cuda");
     let prefix = args.get(5).cloned();
     let data = std::fs::read(path).expect("read data");
+    let has = |f: &str| args.iter().any(|s| s == f);
     let mut layout = Layout::default();
-    layout.hard_pc = args.iter().any(|s| s == "--hard-pc");
-    layout.soft_ops = args.iter().any(|s| s == "--soft-ops");
-    layout.no_accum = args.iter().any(|s| s == "--no-accum");
-    layout.fetch_restart = args.iter().any(|s| s == "--fetch-restart");
-    layout.microsteps = flag(&args, "--microsteps", layout.microsteps);
-    layout.prog = flag(&args, "--prog-capacity", layout.prog);
-    layout.ram = flag(&args, "--ram", layout.ram);
-    layout.lanes = flag(&args, "--lanes", layout.lanes);
-    layout.dynamic_steps = args.iter().any(|s| s == "--dynamic-steps");
-    layout.dynamic_emit = args.iter().any(|s| s == "--dynamic-emit");
-    layout.study_steps = flag(&args, "--study-steps", layout.study_steps);
-    layout.energy_cost = flag(&args, "--energy-cost", layout.energy_cost);
+    // Sensible defaults for our active dynamic-SIMD + study-buffer + energy-efficient
+    // paradigm (all overridable via CLI flags).
+    layout.hard_pc = !has("--no-hard-pc");
+    layout.soft_ops = has("--soft-ops");
+    layout.no_accum = has("--no-accum");
+    layout.fetch_restart = has("--fetch-restart");
+    layout.microsteps = flag(&args, "--microsteps", 12usize);
+    layout.prog = flag(&args, "--prog-capacity", 32usize);
+    layout.ram = flag(&args, "--ram", 1024usize);
+    layout.lanes = flag(&args, "--lanes", 8usize);
+    layout.dynamic_steps = !has("--no-dynamic-steps");
+    layout.dynamic_emit = !has("--no-dynamic-emit");
+    layout.study_steps = flag(&args, "--study-steps", 4096usize);
+    layout.energy_cost = flag(&args, "--energy-cost", 0.00002f64);
     // `--resume <path>`: resume from a population checkpoint if the file
     // exists, else start from founders (so one command works across
     // retried attempts). The checkpoint's embedded layout wins over flags.
@@ -57,21 +60,22 @@ fn main() {
         println!("resuming from generation {}", ck.generation);
         layout = ck.layout;
     }
-    let checkpoint_every: usize = flag(&args, "--checkpoint-every", 0usize);
+    let checkpoint_every: usize = flag(&args, "--checkpoint-every", 100usize);
+    let life_xor = has("--life-xor");
     let cfg = EvolveConfig {
         population,
         generations,
         segment_bytes: flag(&args, "--segment-bytes", 256usize),
         segments_per_life: flag(&args, "--segments", 4usize),
-        trials: flag(&args, "--trials", 1usize),
-        sigma: flag(&args, "--sigma", 0.05f32),
-        mutation_rate: flag(&args, "--mutation-rate", 1.0f32),
-        dup_rate: flag(&args, "--dup-rate", 0.0f32),
-        del_rate: flag(&args, "--del-rate", 0.0f32),
+        trials: flag(&args, "--trials", 4usize),
+        sigma: flag(&args, "--sigma", 0.10f32),
+        mutation_rate: flag(&args, "--mutation-rate", 0.05f32),
+        dup_rate: flag(&args, "--dup-rate", 0.02f32),
+        del_rate: flag(&args, "--del-rate", 0.02f32),
         seed: 1,
-        life_relabel: args.iter().any(|s| s == "--life-relabel"),
-        life_complement: args.iter().any(|s| s == "--life-complement"),
-        life_xor: args.iter().any(|s| s == "--life-xor"),
+        life_relabel: if life_xor { has("--life-relabel") } else { !has("--no-life-relabel") },
+        life_complement: !has("--no-life-complement"),
+        life_xor,
         resume,
         checkpoint_every,
     };

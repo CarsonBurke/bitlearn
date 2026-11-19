@@ -892,7 +892,10 @@ fn read_buf_bit(buf: &[u8], total_bits: usize, inv_total_bits: f32, addr: f32) -
     ((buf[idx >> 3] >> (7 - (idx & 7))) & 1) as f32
 }
 
-/// Returns `Some(emit_k)` when `Op::Yield` fired (`emit_k` in `1..=W`), else `None`.
+/// Returns `Some((emit_k, ram_addr))` when `Op::Yield` fired (`emit_k` in
+/// `1..=ram.len().max(W)`): when `emit_k <= W`, the next step emits from
+/// `regs[REG_PRED][0..emit_k]`; when `emit_k > W`, it emits `emit_k` bits
+/// directly from `ram[ram_addr..ram_addr + emit_k]` (wrapping mod `ram.len()`).
 #[inline(always)]
 fn simd_microstep<const W: usize>(
     prog: &[HardInstr],
@@ -903,7 +906,7 @@ fn simd_microstep<const W: usize>(
     buf_bits: usize,
     inv_buf_bits: f32,
     pc: &mut usize,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     let n_regs = regs.len();
     let n_ram = ram.len();
     let ins = &prog[*pc];
@@ -911,11 +914,18 @@ fn simd_microstep<const W: usize>(
         let a0 = regs[ins.a as usize][0];
         *pc = next_pc_hard(ins, a0);
         let k = if a0.is_finite() {
-            (a0.abs().round() as usize).clamp(1, W)
+            (a0.abs().round() as usize).clamp(1, n_ram.max(W))
         } else {
             1
         };
-        return Some(k);
+        let ram_addr = if k > W {
+            let b0 = regs[ins.b as usize][0] * (1.0 - ins.imm_mix) + ins.imm * ins.imm_mix;
+            let (i0, _, _, _) = ring_taps_fast(b0, n_ram, inv_ram);
+            i0
+        } else {
+            0
+        };
+        return Some((k, ram_addr));
     }
     let a = regs[ins.a as usize];
     let b_reg = regs[ins.b as usize];
@@ -1086,6 +1096,7 @@ fn segment_losses_trials_simd<const W: usize>(
     let mut buf_bits = 0usize;
     let mut inv_buf_bits = 0.0f32;
     let mut emit_width = 1usize;
+    let mut emit_addr = 0usize;
     let mut pending_study_ops = 0usize;
     let mut last_pred = f32::NAN;
     let mut last_p = 0.5f64;
@@ -1099,6 +1110,7 @@ fn segment_losses_trials_simd<const W: usize>(
             ram.copy_from_slice(&genome.init_ram);
             pc = 0;
             emit_width = 1;
+            emit_addr = 0;
             pending_study_ops = 0;
             if study_steps > 0 {
                 // Segment 0 of each life is the unscored free-form study buffer;
@@ -1111,7 +1123,7 @@ fn segment_losses_trials_simd<const W: usize>(
                 regs[REG_ONE] = [1.0; W];
                 for _ in 0..study_steps {
                     pending_study_ops += 1;
-                    if let Some(k) = simd_microstep::<W>(
+                    if let Some((k, addr)) = simd_microstep::<W>(
                         &prog,
                         &mut regs,
                         &mut ram,
@@ -1123,6 +1135,7 @@ fn segment_losses_trials_simd<const W: usize>(
                     ) {
                         if dynamic_emit {
                             emit_width = k;
+                            emit_addr = addr;
                         }
                         break;
                     }
@@ -1141,6 +1154,9 @@ fn segment_losses_trials_simd<const W: usize>(
         pending_study_ops = 0;
         if dynamic_emit && !chunk_splits_life {
             let chunk_bits = chunk.len() * 8;
+            let n_ram = ram.len();
+            let ram_pow2 = n_ram.is_power_of_two();
+            let ram_mask = n_ram.wrapping_sub(1);
             let mut bit_idx = 0usize;
             while bit_idx < chunk_bits {
                 let k = emit_width.min(chunk_bits - bit_idx);
@@ -1156,7 +1172,7 @@ fn segment_losses_trials_simd<const W: usize>(
                     loss -= if bit == 1.0 { last_log2_p } else { last_log2_1mp };
                     regs[REG_IN] = [bit; W];
                     regs[REG_ERR] = [bit - last_p as f32; W];
-                } else {
+                } else if k <= W {
                     let mut in_vec = [0.0f32; W];
                     let mut err_vec = [0.0f32; W];
                     for m in 0..k {
@@ -1166,6 +1182,30 @@ fn segment_losses_trials_simd<const W: usize>(
                         loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
                         in_vec[m] = bit;
                         err_vec[m] = bit - p as f32;
+                    }
+                    regs[REG_IN] = in_vec;
+                    regs[REG_ERR] = err_vec;
+                } else {
+                    // Unbounded RAM-backed chunk emission: read `k` logits from
+                    // `ram[emit_addr..emit_addr + k]` and expose the trailing `W`
+                    // observed bits/errors in `REG_IN`/`REG_ERR`.
+                    let mut in_vec = [0.0f32; W];
+                    let mut err_vec = [0.0f32; W];
+                    let tail_start = k - W;
+                    for m in 0..k {
+                        let bi = bit_idx + m;
+                        let bit = ((chunk[bi >> 3] >> (7 - (bi & 7))) & 1) as f32;
+                        let r_idx = if ram_pow2 {
+                            (emit_addr + m) & ram_mask
+                        } else {
+                            (emit_addr + m) % n_ram
+                        };
+                        let p = (sigmoid(ram[r_idx]) as f64).clamp(1e-6, 1.0 - 1e-6);
+                        loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
+                        if m >= tail_start {
+                            in_vec[m - tail_start] = bit;
+                            err_vec[m - tail_start] = bit - p as f32;
+                        }
                     }
                     regs[REG_IN] = in_vec;
                     regs[REG_ERR] = err_vec;
@@ -1187,8 +1227,9 @@ fn segment_losses_trials_simd<const W: usize>(
                         inv_buf_bits,
                         &mut pc,
                     );
-                    if let Some(k_next) = yielded {
+                    if let Some((k_next, addr_next)) = yielded {
                         emit_width = k_next;
+                        emit_addr = addr_next;
                         if dynamic_steps {
                             break;
                         }
@@ -1267,6 +1308,7 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
     let dynamic_steps = layout.dynamic_steps;
     let dynamic_emit = layout.dynamic_emit;
     let mut emit_width = 1usize;
+    let mut emit_addr = 0usize;
     let opp_buf: Vec<u8>;
     let study_buf: &[u8] = if layout.study_steps > 0 {
         let buf: &[u8] = match mode {
@@ -1286,7 +1328,7 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
         regs[REG_ERR] = [0.0; W];
         regs[REG_ONE] = [1.0; W];
         for _ in 0..layout.study_steps {
-            if let Some(k) = simd_microstep::<W>(
+            if let Some((k, addr)) = simd_microstep::<W>(
                 &prog,
                 &mut regs,
                 &mut ram,
@@ -1298,6 +1340,7 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
             ) {
                 if dynamic_emit {
                     emit_width = k;
+                    emit_addr = addr;
                 }
                 break;
             }
@@ -1313,15 +1356,29 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
         let slice = &bytes[start_byte..];
         let total_bits = slice.len() * 8;
         let prefix_bits = prefix_bytes.saturating_sub(start_byte) * 8;
+        let n_ram = ram.len();
+        let ram_pow2 = n_ram.is_power_of_two();
+        let ram_mask = n_ram.wrapping_sub(1);
         let mut bit_idx = 0usize;
         while bit_idx < total_bits {
             let k = emit_width.min(total_bits - bit_idx);
             let mut in_vec = [0.0f32; W];
             let mut err_vec = [0.0f32; W];
+            let tail_start = k.saturating_sub(W);
             for m in 0..k {
                 let bi = bit_idx + m;
                 let bit = ((slice[bi >> 3] >> (7 - (bi & 7))) & 1) as f32;
-                let p = (sigmoid(regs[REG_PRED][m]) as f64).clamp(1e-6, 1.0 - 1e-6);
+                let logit = if k <= W {
+                    regs[REG_PRED][m]
+                } else {
+                    let r_idx = if ram_pow2 {
+                        (emit_addr + m) & ram_mask
+                    } else {
+                        (emit_addr + m) % n_ram
+                    };
+                    ram[r_idx]
+                };
+                let p = (sigmoid(logit) as f64).clamp(1e-6, 1.0 - 1e-6);
                 if bi >= prefix_bits {
                     loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
                 }
@@ -1334,8 +1391,10 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
                 } else {
                     (bit, bit - p as f32)
                 };
-                in_vec[m] = input;
-                err_vec[m] = err;
+                if m >= tail_start {
+                    in_vec[m - tail_start] = input;
+                    err_vec[m - tail_start] = err;
+                }
             }
             if k == 1 {
                 regs[REG_IN] = [in_vec[0]; W];
@@ -1360,8 +1419,9 @@ fn suffix_loss_after_prefix_simd<const W: usize>(
                     inv_buf_bits,
                     &mut pc,
                 );
-                if let Some(k_next) = yielded {
+                if let Some((k_next, addr_next)) = yielded {
                     emit_width = k_next;
+                    emit_addr = addr_next;
                     if dynamic_steps {
                         break;
                     }
@@ -1511,14 +1571,14 @@ pub fn mutated<R: Rng + ?Sized>(parent: &Genome, rng: &mut R, sigma: f32, rate: 
 
     let len = g.prog.len();
     // Stay below Eigen's error threshold on multi-instruction assemblies:
-    // 80% single-event births, 15% two-event births, 5% heavy-tail 3..=5 bursts.
+    // 80% single-event births, 15% two-event births, 5% heavy-tail 3..=10 bursts.
     let roll_n: f32 = rng.gen();
     let n_events = if roll_n < 0.80 {
         1
     } else if roll_n < 0.95 {
         2
     } else {
-        rng.gen_range(3..=5)
+        rng.gen_range(3..=10)
     };
     let step_sigma = sigma.max(0.05);
     for _ in 0..n_events {

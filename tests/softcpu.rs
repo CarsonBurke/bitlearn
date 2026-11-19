@@ -791,3 +791,84 @@ fn dynamic_emit_chunks_8_bits_and_saves_energy() {
     ) / 48.0;
     assert!(pred_only < 0.10, "expected near-zero predictive bpb, got {pred_only:.4}");
 }
+
+#[test]
+fn unbounded_ram_yield_emits_256_bits_in_one_step() {
+    // Organism fills ram[0..256] with +6.0 in Phase 1 (using 8-lane scatter
+    // across 32 steps), then yields with a=256, b=0 to emit 256 bits (32 bytes)
+    // directly from RAM in a SINGLE step!
+    let layout = Layout {
+        regs: 8,
+        ram: 256,
+        prog: 6,
+        microsteps: 8,
+        hard_pc: true,
+        fetch_restart: false,
+        soft_ops: false,
+        no_accum: false,
+        lanes: 8,
+        dynamic_steps: true,
+        study_steps: 256,
+        dynamic_emit: true,
+        energy_cost: 0.01,
+    };
+    // 0: LANE R4 = [0..7]
+    // 1: ADD  R5 = ONE + 5.0 (= +6.0)
+    // 2: STORE ram[R4] = R5
+    // 3: ADD  R4 = R4 + 8.0 (advance 8 cells)
+    // 4: ADD  R6 = ONE + 255.0 (= 256.0 -> emit width 256!)
+    //    Wait: loop 2..3 until R4 wraps back to 0? Even simpler: let study_steps
+    //    run 32 passes of (STORE ram[R4] = +6; R4 += 8) via jump_offset = -1,
+    //    Wait: we can just use 64-step study where 2..3 runs 32 times and then
+    //    falls through when R4 == 248, OR fill init_ram? init_ram is tested
+    //    directly too — let's fill ram[0..256] via R4 += 8 loop using GT!
+    let mut set_val = instr(&layout, Op::Add, REG_ONE, REG_ONE, 5);
+    set_val.imm = 5.0;
+    set_val.imm_mix = HI;
+    let store = instr(&layout, Op::Store, 4, 5, layout.regs);
+    let mut adv = instr(&layout, Op::Add, 4, REG_ONE, 4);
+    adv.imm = 8.0;
+    adv.imm_mix = HI;
+    // Jump back to slot 2 while R4[0] < 248 (i.e. 248 - R4[0] > 0 -> jump_coef < 0).
+    adv.jump_bias = 247.5;
+    adv.jump_coef = -1.0;
+    adv.jump_offset = -1.0; // slot 3 - 1 = slot 2
+    let mut set_k = instr(&layout, Op::Add, REG_ONE, REG_ONE, 6);
+    set_k.imm = 255.0;
+    set_k.imm_mix = HI;
+    let mut yld = instr(&layout, Op::Yield, 6, 7, layout.regs);
+    yld.jump_bias = HI;
+    yld.jump_offset = 0.0; // stay parked on Yield(k=256, addr=0)
+    let g = genome(
+        &layout,
+        vec![
+            instr(&layout, Op::Lane, 0, 0, 4),
+            set_val,
+            store,
+            adv,
+            set_k,
+            yld,
+        ],
+    );
+    // Segment 0 (32 B) = study phase; Segment 1 (32 B = 256 bits) = emitted in 1 Yield!
+    let bytes = [0xFFu8; 64];
+    let losses = segment_losses(&layout, &g, &bytes, 32);
+    let seg1_bpb = losses[1] / 32.0;
+    // Predictive bpb ~0.0036; study ops ~67 * 0.01 / 32 ~0.021; query ops = 1 * 0.01 / 32 ~0.0003!
+    assert!(
+        seg1_bpb < 0.06,
+        "expected 256-bit single-step RAM Yield to score near 0 bpb, got {seg1_bpb:.4}"
+    );
+    let pred_only = bitlearn::softcpu::suffix_loss_after_prefix(
+        &layout,
+        &g,
+        &bytes,
+        32,
+        bitlearn::softcpu::PrefixMode::Informative,
+    ) / 32.0;
+    // Exact analytical bpb for logit=+6.0 across 256 bits is 8*log2(1+e^-6) = 0.02857.
+    assert!(
+        (pred_only - 0.02857).abs() < 1e-3,
+        "expected exact 0.0286 bpb from 256-bit RAM Yield, got {pred_only:.4}"
+    );
+}
