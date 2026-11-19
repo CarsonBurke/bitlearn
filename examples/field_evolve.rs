@@ -98,7 +98,8 @@ fn main() {
     let val_relab: Option<Vec<u8>> = val_slice.map(|v| relabeled_window(77, 0, v, 4096));
     let val_xor: Option<Vec<u8>> = val_slice.map(|v| xor_masked_window(77, 0, v, 4096));
     let layout = FieldLayout {
-        n_cells: flag(&args, "--cells", 32usize),
+        n_cells: flag(&args, "--cells", 256usize),
+        n_particles: flag(&args, "--particles", 4usize),
         steps_per_bit: flag(&args, "--steps", 2usize),
     };
     let life_xor = has("--life-xor");
@@ -128,8 +129,8 @@ fn main() {
         serde_json::from_str(&s).expect("parse resume genome")
     });
     println!(
-        "field_evolve (bio pop): cells={} steps={} pop={} islands={} gens={} seg={}x{} trials={} xover={} relabel={} xor={} comp={} resume={}",
-        layout.n_cells, layout.steps_per_bit, cfg.pop_size, cfg.islands, cfg.generations,
+        "field_evolve (particle bio pop): cells={} particles={} steps={} pop={} islands={} gens={} seg={}x{} trials={} xover={} relabel={} xor={} comp={} resume={}",
+        layout.n_cells, layout.n_particles, layout.steps_per_bit, cfg.pop_size, cfg.islands, cfg.generations,
         cfg.segment_bytes, cfg.segments_per_life, cfg.trials, cfg.crossover_p,
         cfg.life_relabel, cfg.life_xor, cfg.life_complement, resume_seed.is_some()
     );

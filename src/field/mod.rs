@@ -39,22 +39,23 @@ pub const N_PARAMS: usize = N_OUTPUTS * (1 + N_INPUTS); // 656
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FieldLayout {
     pub n_cells: usize,
+    pub n_particles: usize,
     pub steps_per_bit: usize,
 }
 
 impl Default for FieldLayout {
     fn default() -> Self {
         Self {
-            n_cells: 32,
+            n_cells: 256,
+            n_particles: 4,
             steps_per_bit: 2,
         }
     }
 }
 
-/// Maximum distinct cell-type rules per organism (fits comfortably in L1D cache:
-/// 8 rules × 2.6 KiB = 21 KiB). Organisms start with 1 rule and grow via neutral
-/// biological gene duplication.
-pub const MAX_RULES: usize = 8;
+/// Maximum distinct particle-type rules per organism (fits comfortably in L1D cache).
+/// Organisms start homogeneous with 1 rule and grow via neutral gene duplication.
+pub const MAX_RULES: usize = 4;
 
 /// Purely continuous genome encoding one or more shared bilinear field rules:
 /// for each rule `r` and output channel `o in 0..16`:
@@ -360,28 +361,49 @@ impl CompiledField {
         Self { rules, cell_rule }
     }
 
+    /// One parallel synchronous step of `n_particles` bilinear particles interacting
+    /// with a persistent `n_cells` ring field.
+    ///
+    /// Untouched field cells conserve their state (`ds/dt = 0`, zero decay/explosion).
+    /// Each particle `p` reads `a = field[pos_a[p]]`, `b = field[pos_b[p]]`, applies
+    /// its 16-wide pure bilinear rule `[s'_p, deposit_p]`, updates `s_p <- s'_p`,
+    /// moves `pos_a[p] += s'_p[CH_ADDR_A]`, `pos_b[p] += s'_p[CH_ADDR_B]` (wrapped
+    /// modulo `n_cells`), and deposits `deposit_p` into `field[pos_b_old[p]]`.
     #[inline(always)]
-    pub fn step(&self, field: &[[f32; D]], next: &mut [[f32; D]]) {
+    pub fn step_particles(
+        &self,
+        field: &mut [[f32; D]],
+        particles: &mut [[f32; D]],
+        pos_a: &mut [f32],
+        pos_b: &mut [f32],
+    ) {
         let n = field.len();
-        debug_assert!(n > 0 && next.len() == n);
+        let np = particles.len();
+        debug_assert!(n > 0 && np > 0 && pos_a.len() == np && pos_b.len() == np);
         let is_pow2 = n.is_power_of_two();
         let mask = n.wrapping_sub(1);
+        let n_f = n as f32;
         let single_rule = self.rules.len() == 1;
         let cr_len = self.cell_rule.len();
-        for cell in next.iter_mut() {
-            *cell = [0.0; D];
-        }
-        for i in 0..n {
-            let s = field[i];
+
+        // Snapshot deposits so all particles read the same synchronous field state.
+        let mut deposits = [([0.0f32; D], 0usize, 0usize, 0.0f32, 0.0f32); 16];
+        let mut extra_deposits: Vec<([f32; D], usize, usize, f32, f32)> = Vec::new();
+        let use_stack = np <= deposits.len();
+
+        for p in 0..np {
+            let s = particles[p];
+            let pa = pos_a[p];
+            let pb = pos_b[p];
             let (ia0, ia1, wa0, wa1) = if is_pow2 {
-                ring_taps_pow2(i as f32 + s[CH_ADDR_A], mask)
+                ring_taps_pow2(pa, mask)
             } else {
-                ring_taps_any(i as f32 + s[CH_ADDR_A], n)
+                ring_taps_any(pa, n)
             };
             let (ib0, ib1, wb0, wb1) = if is_pow2 {
-                ring_taps_pow2(i as f32 + s[CH_ADDR_B], mask)
+                ring_taps_pow2(pb, mask)
             } else {
-                ring_taps_any(i as f32 + s[CH_ADDR_B], n)
+                ring_taps_any(pb, n)
             };
             let a = read_cell(field, ia0, ia1, wa0, wa1);
             let b = read_cell(field, ib0, ib1, wb0, wb1);
@@ -396,11 +418,9 @@ impl CompiledField {
             let rw = if single_rule || cr_len == 0 {
                 &self.rules[0].w
             } else {
-                &self.rules[self.cell_rule[i % cr_len]].w
+                &self.rules[self.cell_rule[p % cr_len]].w
             };
 
-            // Straight-line branchless 4-accumulator 16-wide FMA over all 40 features:
-            // each row is 16 f32s = 1 AVX-512 zmm register (or 2 AVX2 ymm registers).
             let mut out0 = rw[0];
             let mut out1 = [0.0f32; N_OUTPUTS];
             let mut out2 = [0.0f32; N_OUTPUTS];
@@ -427,31 +447,47 @@ impl CompiledField {
                 }
             }
 
-            let mut out = [0.0f32; N_OUTPUTS];
-            for o in 0..N_OUTPUTS {
-                out[o] = (out0[o] + out1[o]) + (out2[o] + out3[o]);
-            }
-
-            let dst_i = &mut next[i];
+            let mut next_s = [0.0f32; D];
+            let mut dep = [0.0f32; D];
             for o in 0..D {
-                dst_i[o] += out[o];
-            }
-            let dst_b0 = &mut next[ib0];
-            for o in 0..D {
-                dst_b0[o] = wb0.mul_add(out[D + o], dst_b0[o]);
-            }
-            let dst_b1 = &mut next[ib1];
-            for o in 0..D {
-                dst_b1[o] = wb1.mul_add(out[D + o], dst_b1[o]);
-            }
-        }
-        for cell in next.iter_mut() {
-            for v in cell.iter_mut() {
-                *v = if v.is_finite() {
+                let v = (out0[o] + out1[o]) + (out2[o] + out3[o]);
+                next_s[o] = if v.is_finite() {
                     v.clamp(-CLAMP, CLAMP)
                 } else {
                     0.0
                 };
+                let dv = (out0[D + o] + out1[D + o]) + (out2[D + o] + out3[D + o]);
+                dep[o] = if dv.is_finite() {
+                    dv.clamp(-CLAMP, CLAMP)
+                } else {
+                    0.0
+                };
+            }
+            particles[p] = next_s;
+            pos_a[p] = (pa + next_s[CH_ADDR_A]).rem_euclid(n_f);
+            pos_b[p] = (pb + next_s[CH_ADDR_B]).rem_euclid(n_f);
+
+            if use_stack {
+                deposits[p] = (dep, ib0, ib1, wb0, wb1);
+            } else {
+                extra_deposits.push((dep, ib0, ib1, wb0, wb1));
+            }
+        }
+
+        // Apply deposits only to the addressed field cells; all other cells conserve state.
+        let slice = if use_stack {
+            &deposits[..np]
+        } else {
+            &extra_deposits[..]
+        };
+        for &(dep, ib0, ib1, wb0, wb1) in slice {
+            let dst0 = &mut field[ib0];
+            for o in 0..D {
+                dst0[o] = wb0.mul_add(dep[o], dst0[o]).clamp(-CLAMP, CLAMP);
+            }
+            let dst1 = &mut field[ib1];
+            for o in 0..D {
+                dst1[o] = wb1.mul_add(dep[o], dst1[o]).clamp(-CLAMP, CLAMP);
             }
         }
     }
@@ -465,8 +501,11 @@ pub fn segment_losses_trials(
     life_bytes: usize,
 ) -> Vec<f64> {
     let compiled = CompiledField::compile(genome);
+    let np = layout.n_particles.max(1);
     let mut field = vec![[0.0f32; D]; layout.n_cells];
-    let mut next = vec![[0.0f32; D]; layout.n_cells];
+    let mut particles = vec![[0.0f32; D]; np];
+    let mut pos_a = vec![0.0f32; np];
+    let mut pos_b = vec![0.0f32; np];
     let mut losses = Vec::with_capacity(bytes.len().div_ceil(segment_bytes));
     let mut byte_pos = 0usize;
     let chunk_splits_life = life_bytes > 0 && life_bytes % segment_bytes != 0;
@@ -474,24 +513,29 @@ pub fn segment_losses_trials(
     for chunk in bytes.chunks(segment_bytes) {
         if byte_pos == 0 || (life_bytes > 0 && byte_pos % life_bytes == 0) {
             field.fill([0.0; D]);
+            particles.fill([0.0; D]);
+            pos_a.fill(0.0);
+            pos_b.fill(0.0);
         }
         let mut loss = 0.0f64;
         for &byte in chunk {
             if chunk_splits_life && byte_pos > 0 && byte_pos % life_bytes == 0 {
                 field.fill([0.0; D]);
+                particles.fill([0.0; D]);
+                pos_a.fill(0.0);
+                pos_b.fill(0.0);
             }
             byte_pos += 1;
             for j in 0..8 {
                 let bit = ((byte >> (7 - j)) & 1) as f32;
-                let pred = field[0][CH_PRED];
+                let pred = particles[0][CH_PRED];
                 let p = (sigmoid(pred) as f64).clamp(1e-6, 1.0 - 1e-6);
                 loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
                 // Bipolar sensory bit in {-1.0, +1.0}; 0.0 is exact neutral.
-                field[0][CH_IN] = 2.0 * bit - 1.0;
-                field[0][CH_ONE] = 1.0;
+                particles[0][CH_IN] = 2.0 * bit - 1.0;
+                particles[0][CH_ONE] = 1.0;
                 for _ in 0..layout.steps_per_bit {
-                    compiled.step(&field, &mut next);
-                    std::mem::swap(&mut field, &mut next);
+                    compiled.step_particles(&mut field, &mut particles, &mut pos_a, &mut pos_b);
                 }
             }
         }
@@ -508,13 +552,16 @@ pub fn suffix_loss_after_prefix(
     mode: PrefixMode,
 ) -> f64 {
     let compiled = CompiledField::compile(genome);
+    let np = layout.n_particles.max(1);
     let mut field = vec![[0.0f32; D]; layout.n_cells];
-    let mut next = vec![[0.0f32; D]; layout.n_cells];
+    let mut particles = vec![[0.0f32; D]; np];
+    let mut pos_a = vec![0.0f32; np];
+    let mut pos_b = vec![0.0f32; np];
     let mut loss = 0.0f64;
     for (byte_i, &byte) in bytes.iter().enumerate() {
         for j in 0..8 {
             let bit = ((byte >> (7 - j)) & 1) as f32;
-            let pred = field[0][CH_PRED];
+            let pred = particles[0][CH_PRED];
             let p = (sigmoid(pred) as f64).clamp(1e-6, 1.0 - 1e-6);
             if byte_i >= prefix_bytes {
                 loss -= if bit == 1.0 { p.log2() } else { (1.0 - p).log2() };
@@ -528,11 +575,10 @@ pub fn suffix_loss_after_prefix(
             } else {
                 2.0 * bit - 1.0
             };
-            field[0][CH_IN] = input;
-            field[0][CH_ONE] = 1.0;
+            particles[0][CH_IN] = input;
+            particles[0][CH_ONE] = 1.0;
             for _ in 0..layout.steps_per_bit {
-                compiled.step(&field, &mut next);
-                std::mem::swap(&mut field, &mut next);
+                compiled.step_particles(&mut field, &mut particles, &mut pos_a, &mut pos_b);
             }
         }
     }
@@ -853,7 +899,7 @@ pub fn evolve_pop(
                 if i % 8 == 0 {
                     seed_g.clone()
                 } else {
-                    seed_g.mutate_bio(layout.n_cells, &mut rng)
+                    seed_g.mutate_bio(layout.n_particles.max(1), &mut rng)
                 }
             } else {
                 FieldGenome::random_diverse(&mut rng)
@@ -965,9 +1011,9 @@ pub fn evolve_pop(
                     }
                     pop[pa]
                         .crossover_channels(&pop[pb], &mut rng)
-                        .mutate_bio(layout.n_cells, &mut rng)
+                        .mutate_bio(layout.n_particles.max(1), &mut rng)
                 } else {
-                    pop[pa].mutate_bio(layout.n_cells, &mut rng)
+                    pop[pa].mutate_bio(layout.n_particles.max(1), &mut rng)
                 };
                 next_pop.push(child);
             }

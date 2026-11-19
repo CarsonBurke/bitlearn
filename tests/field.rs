@@ -1,13 +1,14 @@
 use bitlearn::field::{
     evolve_es, evolve_pop, segment_losses_trials, suffix_loss_after_prefix, CompiledField,
-    EsConfig, FieldGenome, FieldLayout, PopConfig, CH_ADDR_B, CH_IN, CH_PRED, D, N_INPUTS,
+    EsConfig, FieldGenome, FieldLayout, PopConfig, CH_IN, CH_PRED, D, N_INPUTS,
 };
 use bitlearn::softcpu::PrefixMode;
 
 #[test]
 fn blank_identity_field_stays_exact_8_bpb() {
     let layout = FieldLayout {
-        n_cells: 16,
+        n_cells: 64,
+        n_particles: 4,
         steps_per_bit: 2,
     };
     let g = FieldGenome::identity();
@@ -22,7 +23,8 @@ fn pure_bilinear_field_learns_online_from_blank_state() {
     // No coded gates, no coded decay, no coded layers, no precomputed BCE gradient:
     // just W_s[PRED, PRED] = 0.97, W_s[PRED, IN] = 0.25 (pure raw bipolar CH_IN).
     let layout = FieldLayout {
-        n_cells: 16,
+        n_cells: 64,
+        n_particles: 4,
         steps_per_bit: 1,
     };
     let mut g = FieldGenome::scaled_identity(0.97);
@@ -39,31 +41,43 @@ fn pure_bilinear_field_learns_online_from_blank_state() {
 }
 
 #[test]
-fn field_deposit_writes_dynamically_to_addressed_cell() {
-    // Cell 0 sets addr_b = +5.0 and deposits s[CH_PRED] into cell 5.
+fn field_deposit_writes_dynamically_to_addressed_cell_and_persists() {
+    // Particle 0 at pos_b = 5.0 deposits s[CH_PRED] into field[5], then moves away;
+    // untouched field[5] conserves its exact value indefinitely (zero decay).
     let mut g = FieldGenome::identity();
     let stride = 1 + N_INPUTS;
-    // deposit[CH_PRED] = 1.0 * s_i[CH_PRED]
     g.rules[0][(D + CH_PRED) * stride + 1 + CH_PRED] = 1.0;
     let compiled = CompiledField::compile(&g);
-    let mut field = vec![[0.0f32; D]; 16];
-    let mut next = vec![[0.0f32; D]; 16];
-    field[0][CH_ADDR_B] = 5.0;
-    field[0][CH_PRED] = 3.5;
-    compiled.step(&field, &mut next);
+    let mut field = vec![[0.0f32; D]; 256];
+    let mut particles = vec![[0.0f32; D]; 4];
+    let mut pos_a = vec![0.0f32; 4];
+    let mut pos_b = vec![0.0f32; 4];
+    pos_b[0] = 5.0;
+    particles[0][CH_PRED] = 3.5;
+    compiled.step_particles(&mut field, &mut particles, &mut pos_a, &mut pos_b);
     assert!(
-        (next[5][CH_PRED] - 3.5).abs() < 1e-5,
+        (field[5][CH_PRED] - 3.5).abs() < 1e-5,
         "expected dynamic deposit to cell 5 = 3.5, got {}",
-        next[5][CH_PRED]
+        field[5][CH_PRED]
+    );
+    // Move particle 0 away and run 1000 steps: untouched field[5] must stay exact 3.5.
+    pos_b[0] = 20.0;
+    particles[0][CH_PRED] = 0.0;
+    for _ in 0..1000 {
+        compiled.step_particles(&mut field, &mut particles, &mut pos_a, &mut pos_b);
+    }
+    assert!(
+        (field[5][CH_PRED] - 3.5).abs() < 1e-5,
+        "expected untouched cell 5 to persist at 3.5 after 1000 steps, got {}",
+        field[5][CH_PRED]
     );
 }
 
 #[test]
 fn es_evolves_bilinear_online_learner_on_complement_twins() {
-    // Complement-twinned constant-bit stream: static predictors are locked at >= 8.0 bpb.
-    // Pure black-box rank-ES should evolve a genuine online bilinear learner cleanly < 5.0 bpb!
     let layout = FieldLayout {
-        n_cells: 8,
+        n_cells: 64,
+        n_particles: 2,
         steps_per_bit: 1,
     };
     let data = [0xFFu8; 256];
@@ -96,9 +110,9 @@ fn es_evolves_bilinear_online_learner_on_complement_twins() {
 
 #[test]
 fn pop_evolves_bilinear_online_learner_on_complement_twins() {
-    // Pure biological multi-island population evolution (no ES, no gradients, no Adam).
     let layout = FieldLayout {
-        n_cells: 8,
+        n_cells: 64,
+        n_particles: 2,
         steps_per_bit: 1,
     };
     let data = [0xFFu8; 256];
@@ -136,13 +150,14 @@ fn pop_evolves_bilinear_online_learner_on_complement_twins() {
 #[test]
 fn gene_duplication_is_exact_neutral() {
     let layout = FieldLayout {
-        n_cells: 16,
+        n_cells: 64,
+        n_particles: 4,
         steps_per_bit: 2,
     };
     let mut rng = bitlearn::rng::stream_rng(42, 0);
     let g0 = FieldGenome::random_diverse(&mut rng);
     let mut g1 = g0.clone();
-    g1.duplicate_rule(layout.n_cells, &mut rng);
+    g1.duplicate_rule(layout.n_particles, &mut rng);
     assert_eq!(g1.n_rules(), 2);
     let data = b"The quick brown fox jumps over the lazy dog. 0123456789!@#$%^&*()";
     let l0 = segment_losses_trials(&layout, &g0, data, 32, 64);
