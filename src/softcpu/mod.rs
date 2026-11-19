@@ -2154,14 +2154,33 @@ pub(crate) fn evolve_with_scorer(
         // so backend parity needs no kernel change.
         let owned_window;
         let window: &[u8] = if cfg.life_relabel || cfg.life_xor || cfg.life_complement {
-            let mut base = if cfg.life_relabel {
+            let base = if cfg.life_relabel && cfg.life_xor {
+                // Diverse-regime mix on 100% real UTF-8: even trials get XOR
+                // masking (smooth c2..c8 stepping-stone ramp), odd trials get
+                // full 256B permutation relabeling (rejects XOR-only bit-phase
+                // shortcuts and selects for genuine general-purpose learners).
+                let xored = xor_masked_window(cfg.seed, gen, raw_window, life_bytes);
+                let relab = relabeled_window(cfg.seed, gen, raw_window, life_bytes);
+                let mut mixed = Vec::with_capacity(raw_window.len());
+                for (t, (xc, rc)) in xored
+                    .chunks(life_bytes.max(1))
+                    .zip(relab.chunks(life_bytes.max(1)))
+                    .enumerate()
+                {
+                    if t % 2 == 0 {
+                        mixed.extend_from_slice(xc);
+                    } else {
+                        mixed.extend_from_slice(rc);
+                    }
+                }
+                mixed
+            } else if cfg.life_relabel {
                 relabeled_window(cfg.seed, gen, raw_window, life_bytes)
+            } else if cfg.life_xor {
+                xor_masked_window(cfg.seed, gen, raw_window, life_bytes)
             } else {
                 raw_window.to_vec()
             };
-            if cfg.life_xor {
-                base = xor_masked_window(cfg.seed, gen, &base, life_bytes);
-            }
             owned_window = if cfg.life_complement {
                 complement_paired_window(&base, life_bytes)
             } else {
