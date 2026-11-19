@@ -64,8 +64,20 @@ pub enum Op {
     /// as `0.0` or `1.0` (so 1-register scans use `a` directly when `b_val=0`,
     /// while 2D `(page, offset)` addressing reaches up to `n_ram^2` bits).
     ReadBuf,
+    /// Contiguous `W`-float vector load from RAM starting at scalar address `a[0]`:
+    /// `dst[k] = ram_lerp(a[0] + k)` for `k = 0..W`.
+    VLoad,
+    /// Contiguous `W`-float vector store to RAM starting at scalar address `a[0]`:
+    /// overwrites `ram[a[0] + k]` with `b_val[k]` for `k = 0..W`.
+    VStore,
+    /// Contiguous `W`-float vector accumulate to RAM starting at scalar address `a[0]`:
+    /// adds `b_val[k]` into `ram[a[0] + k]` for `k = 0..W`.
+    VAccum,
+    /// Inner product of two vector registers broadcast to all lanes:
+    /// `dst[0..W] = sum_k a[k] * b_val[k]`.
+    Dot,
 }
-pub const N_OPS: usize = 18;
+pub const N_OPS: usize = 22;
 
 fn default_lanes() -> usize {
     1
@@ -1044,6 +1056,76 @@ fn simd_microstep<const W: usize>(
                 value[k] = read_buf_bit(buf, buf_bits, inv_buf_bits, a[k] + b_val[k] * page_stride);
             }
         }
+        18 => {
+            // Contiguous W-float vector load from RAM starting at scalar a[0].
+            let (i0, _, w0, w1) = ring_taps_fast(a[0], n_ram, inv_ram);
+            if n_ram.is_power_of_two() {
+                let mask = n_ram - 1;
+                for k in 0..W {
+                    let c0 = (i0 + k) & mask;
+                    let c1 = (c0 + 1) & mask;
+                    value[k] = w0 * ram[c0] + w1 * ram[c1];
+                }
+            } else {
+                for k in 0..W {
+                    let c0 = (i0 + k) % n_ram;
+                    let c1 = (c0 + 1) % n_ram;
+                    value[k] = w0 * ram[c0] + w1 * ram[c1];
+                }
+            }
+        }
+        19 => {
+            // Contiguous W-float vector store to RAM starting at scalar a[0].
+            let (i0, _, w0, w1) = ring_taps_fast(a[0], n_ram, inv_ram);
+            if n_ram.is_power_of_two() {
+                let mask = n_ram - 1;
+                for k in 0..W {
+                    let c0 = (i0 + k) & mask;
+                    let c1 = (c0 + 1) & mask;
+                    ram[c0] = (ram[c0] + w0 * (b_val[k] - ram[c0])).clamp(-CLAMP, CLAMP);
+                    ram[c1] = (ram[c1] + w1 * (b_val[k] - ram[c1])).clamp(-CLAMP, CLAMP);
+                    value[k] = w0 * ram[c0] + w1 * ram[c1];
+                }
+            } else {
+                for k in 0..W {
+                    let c0 = (i0 + k) % n_ram;
+                    let c1 = (c0 + 1) % n_ram;
+                    ram[c0] = (ram[c0] + w0 * (b_val[k] - ram[c0])).clamp(-CLAMP, CLAMP);
+                    ram[c1] = (ram[c1] + w1 * (b_val[k] - ram[c1])).clamp(-CLAMP, CLAMP);
+                    value[k] = w0 * ram[c0] + w1 * ram[c1];
+                }
+            }
+        }
+        20 => {
+            // Contiguous W-float vector accumulate to RAM starting at scalar a[0].
+            let (i0, _, w0, w1) = ring_taps_fast(a[0], n_ram, inv_ram);
+            if n_ram.is_power_of_two() {
+                let mask = n_ram - 1;
+                for k in 0..W {
+                    let c0 = (i0 + k) & mask;
+                    let c1 = (c0 + 1) & mask;
+                    ram[c0] = (ram[c0] + w0 * b_val[k]).clamp(-CLAMP, CLAMP);
+                    ram[c1] = (ram[c1] + w1 * b_val[k]).clamp(-CLAMP, CLAMP);
+                    value[k] = w0 * ram[c0] + w1 * ram[c1];
+                }
+            } else {
+                for k in 0..W {
+                    let c0 = (i0 + k) % n_ram;
+                    let c1 = (c0 + 1) % n_ram;
+                    ram[c0] = (ram[c0] + w0 * b_val[k]).clamp(-CLAMP, CLAMP);
+                    ram[c1] = (ram[c1] + w1 * b_val[k]).clamp(-CLAMP, CLAMP);
+                    value[k] = w0 * ram[c0] + w1 * ram[c1];
+                }
+            }
+        }
+        21 => {
+            // Inner product of vector registers `a` and `b_val`, broadcast to all lanes.
+            let mut s = 0.0f32;
+            for k in 0..W {
+                s += a[k] * b_val[k];
+            }
+            value = [s; W];
+        }
         _ => {}
     }
     let dst = ins.dst as usize;
@@ -1747,6 +1829,9 @@ pub struct PopulationCheckpoint {
     /// Per-life random 8-bit XOR mask arm (see `xor_masked_window`).
     #[serde(default)]
     pub life_xor: bool,
+    /// Number of semi-isolated evolutionary islands (`<= 1` = single panmictic pop).
+    #[serde(default)]
+    pub islands: usize,
 }
 
 pub struct EvolveConfig {
@@ -1775,6 +1860,11 @@ pub struct EvolveConfig {
     /// Blocks both static ASCII clocks and 1-bit polarity shortcuts while
     /// preserving per-bit-position marginals as a smooth acquisition ramp.
     pub life_xor: bool,
+    /// Number of semi-isolated evolutionary islands (`<= 1` = single panmictic
+    /// population). Islands share the exact same generalist objective and
+    /// exchange rare ring migrants every 25 generations so multiple distinct
+    /// algorithmic lineages can cross multi-instruction valleys in parallel.
+    pub islands: usize,
     /// Resume from this checkpoint instead of random founders.
     pub resume: Option<PopulationCheckpoint>,
     /// Invoke the checkpointer every this many generations (0 = never).
@@ -1945,7 +2035,8 @@ pub(crate) fn evolve_with_scorer(
                         && ck.data_len == data.len()
                         && ck.life_relabel == cfg.life_relabel
                         && ck.life_complement == cfg.life_complement
-                        && ck.life_xor == cfg.life_xor,
+                        && ck.life_xor == cfg.life_xor
+                        && ck.islands == cfg.islands,
                     "checkpoint config mismatch"
                 );
                 assert!(
@@ -2109,6 +2200,7 @@ pub(crate) fn evolve_with_scorer(
                 life_relabel: cfg.life_relabel,
                 life_complement: cfg.life_complement,
                 life_xor: cfg.life_xor,
+                islands: cfg.islands,
             });
         }
         if gen + 1 == cfg.generations {
@@ -2167,11 +2259,27 @@ pub(crate) fn evolve_with_scorer(
         } else {
             losses.clone()
         };
-        let weights = segment_parent_weights(&sel_losses);
-        let total: f64 = weights.iter().sum();
+        let n_islands = cfg.islands.max(1).min(cfg.population);
+        let island_bounds: Vec<(usize, usize)> = (0..n_islands)
+            .map(|isl| {
+                let lo = isl * cfg.population / n_islands;
+                let hi = (isl + 1) * cfg.population / n_islands;
+                (lo, hi)
+            })
+            .collect();
+        let island_weights: Vec<(Vec<f64>, f64)> = island_bounds
+            .iter()
+            .map(|&(lo, hi)| {
+                let w = segment_parent_weights(&sel_losses[lo..hi]);
+                let tot: f64 = w.iter().sum();
+                (w, tot)
+            })
+            .collect();
+        let migrate_gen = n_islands > 1 && gen % 25 == 24;
         // No elite clones and asexual birth: the project's selection lock
         // (crossover was measured overwhelmingly destructive on the main
-        // line). Every child is a mutated draw from the parent distribution.
+        // line). Every child is a mutated draw from its island's parent
+        // distribution (with rare ring migration every 25 generations).
         let births: Vec<(usize, Genome, Option<Genome>)> = (0..cfg.population)
             .into_par_iter()
             .map(|child| {
@@ -2179,12 +2287,19 @@ pub(crate) fn evolve_with_scorer(
                     cfg.seed ^ 0xB127_0000_0000_0001,
                     (gen as u64) * cfg.population as u64 + child as u64,
                 );
-                let mut draw = rng.gen_range(0.0..total);
-                let mut parent = 0usize;
-                while parent + 1 < weights.len() && draw >= weights[parent] {
-                    draw -= weights[parent];
-                    parent += 1;
+                let mut src_isl = (child * n_islands) / cfg.population;
+                if migrate_gen && rng.gen::<f32>() < 0.04 {
+                    src_isl = (src_isl + 1) % n_islands;
                 }
+                let (lo, _) = island_bounds[src_isl];
+                let (ref weights, total) = island_weights[src_isl];
+                let mut draw = rng.gen_range(0.0..total);
+                let mut rel_parent = 0usize;
+                while rel_parent + 1 < weights.len() && draw >= weights[rel_parent] {
+                    draw -= weights[rel_parent];
+                    rel_parent += 1;
+                }
+                let parent = lo + rel_parent;
                 let parent_genome = pop_ref(&pop, parent);
                 let sample = if child < HERITABILITY_SAMPLE {
                     Some(parent_genome.clone())
@@ -2429,7 +2544,7 @@ pub fn trace_life(layout: &Layout, genome: &Genome, bytes: &[u8]) -> LifeTrace {
 pub fn describe_program(layout: &Layout, genome: &Genome) -> Vec<String> {
     const OPS: [&str; N_OPS] = [
         "MOV", "ADD", "SUB", "MUL", "DIV", "NEG", "ABS", "MIN", "MAX", "CMP", "LOAD", "STORE",
-        "ACCUM", "SUM", "PERM", "LANE", "YIELD", "RDBUF",
+        "ACCUM", "SUM", "PERM", "LANE", "YIELD", "RDBUF", "VLOAD", "VSTORE", "VACCUM", "DOT",
     ];
     let argmax = |v: &[f32]| {
         v.iter()

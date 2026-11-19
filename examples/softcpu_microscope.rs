@@ -347,6 +347,7 @@ fn run_arm(
         life_relabel,
         life_complement: true,
         life_xor: false,
+        islands: 1,
         resume: None,
         checkpoint_every: 0,
     };

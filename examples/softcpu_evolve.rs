@@ -76,12 +76,13 @@ fn main() {
         life_relabel: if life_xor { has("--life-relabel") } else { !has("--no-life-relabel") },
         life_complement: !has("--no-life-complement"),
         life_xor,
+        islands: flag(&args, "--islands", 8usize),
         resume,
         checkpoint_every,
     };
     println!(
-        "config: hard_pc={} soft_ops={} no_accum={} fetch_restart={} lanes={} dynamic_steps={} dynamic_emit={} study_steps={} energy_cost={} ram={} microsteps={} segment_bytes={} segments={} trials={} sigma={} mutation_rate={} life_relabel={} life_complement={} life_xor={}",
-        layout.hard_pc, layout.soft_ops, layout.no_accum, layout.fetch_restart, layout.lanes, layout.dynamic_steps, layout.dynamic_emit, layout.study_steps, layout.energy_cost, layout.ram, layout.microsteps, cfg.segment_bytes, cfg.segments_per_life, cfg.trials,
+        "config: hard_pc={} soft_ops={} no_accum={} fetch_restart={} lanes={} dynamic_steps={} dynamic_emit={} study_steps={} energy_cost={} ram={} microsteps={} segment_bytes={} segments={} trials={} islands={} sigma={} mutation_rate={} life_relabel={} life_complement={} life_xor={}",
+        layout.hard_pc, layout.soft_ops, layout.no_accum, layout.fetch_restart, layout.lanes, layout.dynamic_steps, layout.dynamic_emit, layout.study_steps, layout.energy_cost, layout.ram, layout.microsteps, cfg.segment_bytes, cfg.segments_per_life, cfg.trials, cfg.islands,
         cfg.sigma, cfg.mutation_rate, cfg.life_relabel, cfg.life_complement, cfg.life_xor
     );
     // A resumed segment restarts TB at its first generation so earlier
@@ -245,9 +246,10 @@ fn main() {
 }
 
 fn format_program(g: &bitlearn::softcpu::Genome) -> String {
-    const OPS: [&str; 18] = [
+    const OPS: [&str; 22] = [
         "MIX", "ADD", "SUB", "MUL", "DIV", "NEG", "ABS", "MIN", "MAX", "GT",
         "LOAD", "STORE", "ACCUM", "SUM", "PERM", "LANE", "YIELD", "READ_BUF",
+        "VLOAD", "VSTORE", "VACCUM", "DOT",
     ];
     let argmax = |v: &[f32]| -> usize {
         v.iter()

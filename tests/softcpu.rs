@@ -212,6 +212,7 @@ fn resume_replays_uninterrupted_trajectory_exactly() {
         life_relabel: false,
         life_complement: false,
         life_xor: false,
+        islands: 1,
         resume,
         checkpoint_every: 3,
     };
@@ -299,6 +300,7 @@ fn resume_with_drifted_config_is_rejected() {
         life_relabel: false,
         life_complement: false,
         life_xor: false,
+        islands: 1,
         resume,
         checkpoint_every: 1,
     };
@@ -359,6 +361,7 @@ fn relabel_evolve_replays_through_checkpoint() {
         life_relabel: true,
         life_complement: false,
         life_xor: false,
+        islands: 1,
         resume,
         checkpoint_every: 2,
     };
@@ -871,4 +874,74 @@ fn unbounded_ram_yield_emits_256_bits_in_one_step() {
         (pred_only - 0.02857).abs() < 1e-3,
         "expected exact 0.0286 bpb from 256-bit RAM Yield, got {pred_only:.4}"
     );
+}
+
+#[test]
+fn vector_vload_vaccum_and_dot_enable_compact_online_learner() {
+    // 4-instruction 8-lane vector learner on blank RAM:
+    //   0: VACCUM ram[0..8] += ERR        (1 op updates all 8 byte-bit weights!)
+    //   1: VLOAD  PRED = ram[0..8]        (1 op loads all 8 byte-bit logits!)
+    //   2: ADD    R4 = ONE + 7.0 (= 8.0)  (emit width 8)
+    //   3: YIELD  a=R4                    (emits 8 bits at once, loops to 0)
+    // Plus verify `Op::Dot` computes exact inner product.
+    let layout = Layout {
+        regs: 8,
+        ram: 64,
+        prog: 4,
+        microsteps: 8,
+        hard_pc: true,
+        fetch_restart: false,
+        soft_ops: false,
+        no_accum: false,
+        lanes: 8,
+        dynamic_steps: true,
+        study_steps: 0,
+        dynamic_emit: true,
+        energy_cost: 0.0,
+    };
+    let vacc = instr(&layout, Op::VAccum, 5, bitlearn::softcpu::REG_ERR, layout.regs); // R5=0 -> ram[0..8]
+    let vload = instr(&layout, Op::VLoad, 5, 0, REG_PRED);
+    let mut set_k = instr(&layout, Op::Add, REG_ONE, REG_ONE, 4);
+    set_k.imm = 7.0;
+    set_k.imm_mix = HI;
+    let yld = instr(&layout, Op::Yield, 4, 0, layout.regs);
+    let g = genome(&layout, vec![vacc, vload, set_k, yld]);
+    let bytes = [0xB5u8; 64]; // 10110101 repeated
+    let inf = bitlearn::softcpu::suffix_loss_after_prefix(
+        &layout,
+        &g,
+        &bytes,
+        32,
+        bitlearn::softcpu::PrefixMode::Informative,
+    ) / 32.0;
+    let opp = bitlearn::softcpu::suffix_loss_after_prefix(
+        &layout,
+        &g,
+        &bytes,
+        32,
+        bitlearn::softcpu::PrefixMode::Opposite,
+    ) / 32.0;
+    assert!(
+        inf < 0.5 && opp > 3.0 && opp - inf > 3.0,
+        "4-op VLoad/VAccum learner failed: inf={inf:.4} opp={opp:.4}"
+    );
+    // Verify Op::Dot computes sum_k lane[k] * lane[k] = 0+1+4+9+16+25+36+49 = 140.
+    let dot_layout = Layout {
+        prog: 3,
+        microsteps: 3,
+        dynamic_steps: false,
+        dynamic_emit: false,
+        ..layout
+    };
+    let g_dot = genome(
+        &dot_layout,
+        vec![
+            instr(&dot_layout, Op::Lane, 0, 0, 4),
+            instr(&dot_layout, Op::Dot, 4, 4, REG_PRED),
+            instr(&dot_layout, Op::Mov, REG_PRED, REG_PRED, REG_PRED),
+        ],
+    );
+    // After 1st bit (logit 0), PRED becomes 140.0 -> sigmoid(140) ~ 1.0 -> near-0 loss on 0xFF.
+    let dot_loss = segment_losses(&dot_layout, &g_dot, &[0xFFu8; 8], 8)[0] / 8.0;
+    assert!(dot_loss < 0.2, "expected Op::Dot to produce large positive logit, got {dot_loss:.4}");
 }
