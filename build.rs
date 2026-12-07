@@ -63,8 +63,45 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/substrate.cu");
     println!("cargo:rerun-if-changed=kernels/softcpu.cu");
     println!("cargo:rerun-if-changed=kernels/graph_common.cuh");
+    println!("cargo:rerun-if-changed=c_src/hc_mujoco.c");
+    println!("cargo:rerun-if-changed=kernels/hc_alg_fast.hip");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=MUJOCO_DIR");
+
+    if env::var("CARGO_FEATURE_MUJOCO").is_ok() {
+        let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+        let mj_dir = env::var("MUJOCO_DIR").unwrap_or_else(|_| {
+            "/home/marvin/Documents/repositories/cleanrl/.venv/lib/python3.10/site-packages/mujoco"
+                .into()
+        });
+        let inc_dir = PathBuf::from(&mj_dir).join("include");
+        let obj = out_dir.join("hc_mujoco.o");
+        let lib = out_dir.join("libhc_mujoco.a");
+        let cc = env::var("CC").unwrap_or_else(|_| "gcc".into());
+        let status = Command::new(&cc)
+            .args(["-O3", "-march=native", "-fPIC", "-c"])
+            .arg(format!("-I{}", inc_dir.display()))
+            .arg("c_src/hc_mujoco.c")
+            .arg("-o")
+            .arg(&obj)
+            .status()
+            .expect("failed to invoke C compiler for hc_mujoco.c");
+        assert!(status.success(), "gcc failed compiling c_src/hc_mujoco.c");
+        let ar_status = Command::new("ar")
+            .args(["rcs"])
+            .arg(&lib)
+            .arg(&obj)
+            .status()
+            .expect("failed to invoke ar for libhc_mujoco.a");
+        assert!(ar_status.success(), "ar failed archiving libhc_mujoco.a");
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib=static=hc_mujoco");
+        println!("cargo:rustc-link-search=native={mj_dir}");
+        println!("cargo:rustc-link-lib=dylib:+verbatim=libmujoco.so.2.3.3");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{mj_dir}");
+    }
+
     if env::var("CARGO_FEATURE_CUDA").is_err() {
         return;
     }
