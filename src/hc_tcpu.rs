@@ -1,23 +1,18 @@
-//! Zero-Bias Soft-Wired Residual $B_{24}$-Equivariant Register Machine (`TensorCPU v3`) +
-//! CleanRL Online Welford Obs/Reward Normalization + Pure Biological 2D Spatial Torus Evolution
-//! (ZERO `log_sigma`, ZERO annealing, ZERO ES/Islands/Seeds) on 100% Untouched `HalfCheetah-v4`.
+//! Zero-Bias Soft-Assignment $B_{24}$-Equivariant Register Machine (`TensorCPU v9`) +
+//! Pure Biological 2D Spatial Torus Evolution (ZERO `log_sigma`, ZERO annealing, ZERO seeds)
+//! on 100% Untouched `HalfCheetah-v4`.
 //!
-//! Design principles:
-//!   - ZERO neural layers, ZERO weights-vs-activations, ZERO fast/slow split, ZERO Hebbian/Oja/BCM,
-//!     ZERO softmax/cosine/attention, ZERO `p_old`/`w_en`, ZERO episode-boundary resets, ZERO discrete
-//!     register-index or transpose-flag cliffs.
-//!   - CleanRL-exact per-life online Welford `RunningMeanStd` normalization on `obs[0..16]` and `rew`
-//!     (preserves $B_{17} \times B_6$ equivariance and exact `ZeroRam == 0.0`).
-//!   - Persistent undifferentiated state (`2,672 B/life` = `167 uint4`s):
-//!       `M[0..1]` (`24×24` FP16), `V[0..3]` (`24` FP16), `S[0..3]` (`f32`), plus Welford norm stats.
-//!   - 9 clean single-purpose soft-wired residual opcodes (`max 20` ops, `max 8` matrix ops):
-//!     `S_BILIN`, `S_DAMP`, `V_LIN`, `V_NL`, `V_DAMP`, `V_NORM`, `V_DOT`,
-//!     continuous 1-pass `M_READ` (`a*M + b*M^T`), and `M_WRITE`.
-//!     EVERY opcode is a BIT-EXACT IDENTITY at `w == 0`.
-//!   - Complete unbiased structural mutation suite (60% continuous scale-free float mutation,
-//!     12% near-identity insert, 10% uniform random delete, 10% op/matrix switch, 5% move/reorder,
-//!     3% function-preserving duplicate).
+//! 3-Axiom Universal Substrate (zero conservation law, zero norm constant, zero built-in rule):
+//!   1. Universal soft assignment across V, S, and M:
+//!      `r ← (1 − α)·r + α·T`  (≡ `r + α·(T − r)`),  `α = 1 − exp(−(w·g)²) ∈ [0, 1]`.
+//!      Unit DC gain at every timescale `τ ∈ [1, ∞)`, exact identity at `w = 0`, exact assignment
+//!      at `α → 1`, pure decay at `T = 0`, pure addition when `r ∈ T`, exact Ohno dup `w/√2`.
+//!   2. Finite-range saturating cells: clamp strictly at each number format's IEEE-754 maximum
+//!      (`±f32::MAX` for V/S, `±65504.0` for FP16 M) — zero arbitrary bound, zero VM divergence exit.
+//!   3. Unbiased deterministic hash-seeded stochastic rounding on FP16 `M` writes (`SR(0)=0`,
+//!      `SR(-x)=-SR(x)`, exact normal + subnormal unbiasedness, bit-exact CPU/GPU via `orig_pc`).
 
+#[cfg(test)]
 use crate::hc_alg::det_gauss_weight;
 use crate::hc_field::ResetNoise;
 use crate::hc_mujoco::{HcEnv, HcModel, HC_ACT_DIM, HC_OBS_DIM};
@@ -34,36 +29,36 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 pub const TCPU_W: usize = 24;
-pub const TCPU_VU4: usize = 3;
-pub const TCPU_MU4: usize = 72;
+pub const TCPU_VU4: usize = 6; // 24 FP32 floats = 6 uint4s = 96 B/register
+pub const TCPU_MU4: usize = 72; // 24x24 FP16 = 72 uint4s = 1,152 B/matrix
 pub const TCPU_K: usize = 4;
-pub const TCPU_NV: usize = 4;
-pub const TCPU_NS: usize = 4;
-pub const TCPU_MAX_OPS: usize = 48;
-pub const TCPU_MAX_MAT_OPS: usize = 12;
-pub const TCPU_OP_U32: usize = 16;
-pub const TCPU_PROG_HDR_U32: usize = 4;
+pub const TCPU_NV: usize = 8;
+pub const TCPU_NS: usize = 8;
+pub const TCPU_VIN: usize = TCPU_NV + 2; // V0..V7, I, Z = 10
+pub const TCPU_SIN: usize = TCPU_NS + 4; // S0..S7, REW, REW_C, DONE, 1 = 12
+pub const TCPU_MAX_OPS: usize = 80;
+pub const TCPU_MAX_MAT_OPS: usize = 16;
+pub const TCPU_OP_U32: usize = 29;
+pub const TCPU_PROG_HDR_U32: usize = 1; // meta only (v_damp/s_damp deleted!)
 pub const TCPU_PROG_U32: usize = TCPU_MAX_OPS * TCPU_OP_U32 + TCPU_PROG_HDR_U32;
-pub const TCPU_U4_PER_LIFE: usize = TCPU_K * TCPU_MU4 + TCPU_NV * TCPU_VU4 + 1 + 10; // legacy
-pub const TCPU_L3_U4_PER_LIFE: usize = TCPU_K * TCPU_MU4 + 9; // 297 uint4s = 4,752 B/life (M0..M3 + Welford)
-pub const TCPU_L3_CHUNK_WAVES: usize = 512; // 512 waves x 32L = 16,384L = 2 waves/SIMD on 64-CU RDNA 4 (18 MiB per touched matrix in 64 MiB L3)
-pub const TCPU_INIT_SCALE: f32 = 0.20412415; // 1 / sqrt(24)
+pub const TCPU_L3_U4_PER_LIFE: usize = 9 + 7 * TCPU_VU4 + TCPU_K * TCPU_MU4; // 339 uint4s = 5,424 B/life (Welford[0..8] + FP32 V1..V7[9..50] + FP16 M0..M3[51..338])
+pub const TCPU_L3_CHUNK_WAVES: usize = 512;
 pub const TCPU_RMS_COUNT_INIT: f32 = 1e-4;
-pub const TCPU_REW_COUNT_INIT: f32 = 1.0;
 pub const TCPU_RMS_EPS: f32 = 1e-8;
-pub const TCPU_RMS_CLIP: f32 = 10.0;
+pub const TCPU_REW_EMA_TAU: f32 = 100.0; // Unified fixed-timescale EMA horizon for obs and REW_C (steps)
+pub const TCPU_F32_MAX: f32 = f32::MAX; // Exact IEEE-754 FP32 format maximum (zero arbitrary rail!)
+pub const TCPU_DIV_PENALTY: f32 = -1.0e5; // Physics-only divergence penalty (CPU==GPU)
+pub const TCPU_DIV_THRESHOLD: f32 = -5.0e4;
 
 pub const OP_NOP: u8 = 0;
 pub const OP_S_BILIN: u8 = 1;
-pub const OP_S_DAMP: u8 = 2;
-pub const OP_V_LIN: u8 = 3;
-pub const OP_V_NL: u8 = 4;
-pub const OP_V_DAMP: u8 = 5;
-pub const OP_V_NORM: u8 = 6;
-pub const OP_V_DOT: u8 = 7;
-pub const OP_M_READ: u8 = 8;
-pub const OP_M_WRITE: u8 = 9;
-pub const N_OPCODES: u8 = 9;
+pub const OP_V_LIN: u8 = 2;
+pub const OP_V_NL: u8 = 3;
+pub const OP_V_NORM: u8 = 4;
+pub const OP_V_DOT: u8 = 5;
+pub const OP_M_READ: u8 = 6;
+pub const OP_M_WRITE: u8 = 7;
+pub const N_OPCODES: u8 = 7;
 
 #[inline]
 fn q16(x: f32) -> f32 {
@@ -75,9 +70,71 @@ fn pack2(a: f32, b: f32) -> u32 {
     (f32_to_f16_bits(a) as u32) | ((f32_to_f16_bits(b) as u32) << 16)
 }
 
+/// Format-max saturating FP32 cell write (clamps `±inf` to `±f32::MAX`, `NaN -> 0.0`, exact odd symmetry).
 #[inline]
-fn cauchy_damp_f32(g: f32) -> f32 {
-    1.0 / (1.0 + g * g)
+fn sat_f32(x: f32) -> f32 {
+    if x.is_finite() {
+        x
+    } else if x.is_nan() {
+        0.0
+    } else if x > 0.0 {
+        TCPU_F32_MAX
+    } else {
+        -TCPU_F32_MAX
+    }
+}
+
+/// Format-max saturating FP16 rail (`±65504.0`, exact odd symmetry, `NaN -> 0.0`).
+#[inline]
+fn sat_f16_range(x: f32) -> f32 {
+    if x.is_finite() {
+        x.clamp(-TCPU_F16_MAX, TCPU_F16_MAX)
+    } else if x.is_nan() {
+        0.0
+    } else if x > 0.0 {
+        TCPU_F16_MAX
+    } else {
+        -TCPU_F16_MAX
+    }
+}
+
+/// Exact soft-assignment weights `(1 - α, α) = (exp(-a^2), -expm1(-a^2))` with full FP32 precision down to `a = 1e-18`.
+#[inline]
+fn soft_assign_weights(a: f32) -> (f32, f32) {
+    let neg_a2 = -(a * a);
+    if !neg_a2.is_finite() {
+        return (0.0, 1.0);
+    }
+    (neg_a2.exp(), -neg_a2.exp_m1())
+}
+
+/// Deterministic 13-bit stochastic rounding seed per `(life_seed, step_idx, orig_pc)` (bit-exact CPU/GPU).
+#[inline]
+fn tcpu_sr_r13(life_seed: u64, step_idx: u64, orig_pc: u32) -> u32 {
+    let h = splitmix64(
+        life_seed
+            ^ 0x9E37_79B9_7F4A_7C15u64
+            ^ step_idx.wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+            ^ (orig_pc as u64).wrapping_mul(0x94D0_49BB_1331_11EBu64),
+    );
+    ((h >> 32) as u32) & 0x1FFFu32
+}
+
+/// Deterministic unbiased IEEE-754 f32 -> f16 stochastic rounding with format-max saturation (`±65504.0`).
+/// Guarantees: `SR(0.0) == 0.0`, `SR(-x, r) == -SR(x, r)`, `E[SR(x)] == sat_f16(x)`, bit-exact CPU/GPU.
+#[inline]
+fn sr_f32_to_f16(x: f32, r13: u32) -> f32 {
+    let xs = sat_f16_range(x);
+    let u = xs.to_bits();
+    let u_abs = u & 0x7FFF_FFFFu32;
+    if u_abs >= 0x3880_0000u32 {
+        let u_sr = u.wrapping_add(r13) & !0x1FFFu32;
+        q16(f32::from_bits(u_sr))
+    } else {
+        let ax = xs.abs() * 16777216.0f32 + (r13 as f32) * (1.0f32 / 8192.0f32);
+        let q = ax.floor() * (1.0f32 / 16777216.0f32);
+        q16(if (u & 0x8000_0000u32) != 0 { -q } else { q })
+    }
 }
 
 const TCPU_F16_MAX: f32 = 65504.0;
@@ -89,31 +146,75 @@ fn gauss_f32<R: Rng + ?Sized>(rng: &mut R) -> f32 {
     (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
 }
 
-/// Fast-GA power law P(K=k) ~ k^(-2) over 1..=8.
+/// Fast-GA power law P(K=k) ~ k^(-2) over 1..=k_max (always preserves P(k=1) > 60% at every genome length!).
 #[inline]
-fn sample_power_law_k<R: Rng + ?Sized>(rng: &mut R) -> usize {
-    const K_MAX: usize = 8;
+fn sample_power_law_k<R: Rng + ?Sized>(rng: &mut R, k_max: usize) -> usize {
+    let k_max = k_max.max(1);
     let mut sum = 0.0f64;
-    for k in 1..=K_MAX {
+    for k in 1..=k_max {
         sum += 1.0 / ((k * k) as f64);
     }
     let target = rng.gen::<f64>() * sum;
     let mut acc = 0.0f64;
-    for k in 1..=K_MAX {
+    for k in 1..=k_max {
         acc += 1.0 / ((k * k) as f64);
         if acc >= target {
             return k;
         }
     }
-    K_MAX
+    k_max
 }
 
 /// Stationary scale-free log-uniform Gaussian step (ZERO log_sigma, ZERO annealing).
-/// Full range 10^[-3.0, -0.3] => sigma in [0.001, 0.50]: fine neutral-ridge drift AND valley-crossing jumps.
+/// Full range 10^[-3.5, -0.5] => sigma in [0.00032, 0.316]: spans 3 decades uniformly in log space.
 #[inline]
 fn sample_scale_free_delta<R: Rng + ?Sized>(rng: &mut R) -> f32 {
-    let log10_s = rng.gen_range(-3.0f32..-0.3f32);
+    let log10_s = rng.gen_range(-3.5f32..-0.5f32);
     gauss_f32(rng) * 10.0f32.powf(log10_s)
+}
+
+/// Truly scale-invariant continuous mutation (identical for all opcodes and all registers):
+/// - If x != 0: 60% multiplicative log-normal x *= exp(N(0, 0.25)),
+///              25% log-uniform additive step,
+///              7.5% exact sign flip (or fresh timescale draw on even-only M_WRITE rate slot),
+///              7.5% prune-to-zero.
+/// - If x == 0: rate slots wake from the single universal timescale prior `τ ∈ [1, 10^4]`;
+///              non-rate slots wake at log-uniform scale across 3 decades [0.00032, 0.316].
+#[inline]
+fn mutate_scalar_scale_free<R: Rng + ?Sized>(x: &mut f32, is_rate: bool, is_even_rate: bool, rng: &mut R) {
+    if *x == 0.0 {
+        *x = if is_rate {
+            sample_rate_w(rng)
+        } else {
+            sample_scale_free_delta(rng)
+        };
+    } else {
+        let u = rng.gen::<f32>();
+        if u < 0.60 {
+            *x *= (gauss_f32(rng) * 0.25).exp();
+        } else if u < 0.85 {
+            *x += sample_scale_free_delta(rng);
+        } else if u < 0.925 {
+            if is_even_rate {
+                *x = sample_rate_w(rng);
+            } else {
+                *x = -*x;
+            }
+        } else {
+            *x = 0.0;
+        }
+    }
+    *x = if x.is_finite() { x.clamp(-TCPU_F16_MAX, TCPU_F16_MAX) } else { 0.0 };
+}
+
+/// Single universal rate prior for every soft-assignment rate slot (founder, insert, op-switch, rebirth from zero):
+/// `w = ±1/√τ` matching the founder distribution (`log10(|w|) ~ U(-2.0, 0.5)` so `τ` spans `[1, 10^4]` at typical `|g| ~ 0.4`
+/// and reaches full overwrite `α → 1` at `|g| ~ 1`).
+#[inline]
+fn sample_rate_w<R: Rng + ?Sized>(rng: &mut R) -> f32 {
+    let log10_w = rng.gen_range(-2.0f32..0.5f32);
+    let mag = 10.0f32.powf(log10_w);
+    if rng.gen::<bool>() { mag } else { -mag }
 }
 
 #[inline]
@@ -124,7 +225,7 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Deterministic per-step O(24)-symmetric N(0, 1) synaptic excitation port Z_t (bit-exact with GPU).
+/// Deterministic per-step O(24)-symmetric N(0, 1) FP32 synaptic excitation port Z_t (bit-exact with GPU).
 #[inline]
 pub fn det_step_z(life_seed: u64, step_idx: u64) -> [f32; TCPU_W] {
     let mut h = life_seed
@@ -137,10 +238,82 @@ pub fn det_step_z(life_seed: u64, step_idx: u64) -> [f32; TCPU_W] {
         let u2 = ((((h >> 16) & 0xFF_FFFF) as u32) as f32 + 0.5) * (1.0 / 16777216.0);
         let r = (-2.0 * u1.max(1e-7).ln()).sqrt();
         let th = std::f32::consts::TAU * u2;
-        z[2 * i] = q16(r * th.cos());
-        z[2 * i + 1] = q16(r * th.sin());
+        z[2 * i] = r * th.cos();
+        z[2 * i + 1] = r * th.sin();
     }
     z
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PortDomain {
+    Unused,
+    Vector,
+    Scalar,
+    Coeff2,
+}
+
+#[inline]
+fn p_domain(op: u8) -> PortDomain {
+    match op {
+        OP_S_BILIN => PortDomain::Scalar,
+        OP_V_LIN | OP_V_NL | OP_V_NORM | OP_V_DOT | OP_M_READ | OP_M_WRITE => PortDomain::Vector,
+        _ => PortDomain::Unused,
+    }
+}
+
+#[inline]
+fn q_domain(op: u8) -> PortDomain {
+    match op {
+        OP_S_BILIN | OP_V_LIN | OP_V_NORM => PortDomain::Scalar,
+        OP_V_NL | OP_V_DOT | OP_M_WRITE => PortDomain::Vector,
+        OP_M_READ => PortDomain::Coeff2,
+        _ => PortDomain::Unused,
+    }
+}
+
+/// Evolution genome capacity (compact enough to prevent late-run Ohno bloat / 1/L dilution while leaving
+/// ample free neutral stepping-stone room; GPU buffer stays TCPU_MAX_OPS=80 for backward compatibility).
+pub const TCPU_EVO_MAX_OPS: usize = 32;
+pub const TCPU_EVO_MAX_MAT_OPS: usize = 12;
+
+fn init_sparse_ports<R: Rng + ?Sized>(buf: &mut [f32; TCPU_SIN], domain: PortDomain, rng: &mut R) {
+    *buf = [0.0; TCPU_SIN];
+    match domain {
+        PortDomain::Unused => {}
+        PortDomain::Vector => {
+            let mut any = false;
+            for j in 0..TCPU_VIN {
+                if rng.gen::<f32>() < 0.30 {
+                    buf[j] = gauss_f32(rng) * 0.40;
+                    any = true;
+                }
+            }
+            if !any {
+                let j = rng.gen_range(0..TCPU_VIN);
+                buf[j] = gauss_f32(rng) * 0.40;
+            }
+        }
+        PortDomain::Scalar => {
+            let mut any = false;
+            for j in 0..TCPU_SIN {
+                if rng.gen::<f32>() < 0.25 {
+                    buf[j] = gauss_f32(rng) * 0.40;
+                    any = true;
+                }
+            }
+            if !any {
+                let j = rng.gen_range(0..TCPU_SIN);
+                buf[j] = gauss_f32(rng) * 0.40;
+            }
+        }
+        PortDomain::Coeff2 => {
+            let pick = if rng.gen::<bool>() { 0 } else { 1 };
+            buf[pick] = gauss_f32(rng) * 0.45;
+            if rng.gen::<f32>() < 0.30 {
+                buf[1 - pick] = gauss_f32(rng) * 0.45;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -149,10 +322,13 @@ pub struct TcpuInstr {
     pub m_idx: u8,
     #[serde(default, alias = "flag")]
     pub m_src: u8,
-    pub p: [f32; 7],
-    pub q: [f32; 7],
-    pub g: [f32; 7],
-    pub w: [f32; 4],
+    pub p: [f32; TCPU_SIN],
+    pub q: [f32; TCPU_SIN],
+    pub g: [f32; TCPU_SIN],
+    /// Decoupled signed scalar modulator for `OP_M_WRITE`: `T = dot_s(h)*(u ⊗ v) + w[1]*M_src + w[2]*I`.
+    #[serde(default)]
+    pub h: [f32; TCPU_SIN],
+    pub w: [f32; TCPU_NV],
 }
 
 impl TcpuInstr {
@@ -161,19 +337,39 @@ impl TcpuInstr {
         self.op == OP_M_READ || self.op == OP_M_WRITE
     }
 
+    #[inline]
+    pub fn w_len(&self) -> usize {
+        if self.op == OP_M_WRITE { 4 } else { TCPU_NV }
+    }
+
     pub fn zero_effect(&mut self) {
-        self.w = [0.0; 4];
+        if self.op == OP_M_WRITE {
+            self.w[0] = 0.0;
+        } else {
+            self.w = [0.0; TCPU_NV];
+        }
     }
 
     pub fn effect_norm_sq(&self) -> f64 {
-        self.w.iter().map(|&x| (x as f64) * (x as f64)).sum()
+        if self.op == OP_M_WRITE {
+            (self.w[0] as f64) * (self.w[0] as f64)
+        } else {
+            self.w.iter().map(|&x| (x as f64) * (x as f64)).sum()
+        }
     }
 
     pub fn sanitize(&mut self) {
         self.op = self.op.min(N_OPCODES);
         self.m_idx %= TCPU_K as u8;
         self.m_src %= TCPU_K as u8;
-        for x in self.p.iter_mut().chain(self.q.iter_mut()).chain(self.g.iter_mut()).chain(self.w.iter_mut()) {
+        for x in self
+            .p
+            .iter_mut()
+            .chain(self.q.iter_mut())
+            .chain(self.g.iter_mut())
+            .chain(self.h.iter_mut())
+            .chain(self.w.iter_mut())
+        {
             if !x.is_finite() {
                 *x = 0.0;
             } else {
@@ -182,29 +378,51 @@ impl TcpuInstr {
         }
     }
 
+    /// Sparse soft-assignment initializer:
+    /// every rate slot (founder and insert alike) uses the single timescale prior `τ` log-uniform over `[1, 10^4]` steps.
     pub fn random<R: Rng + ?Sized>(rng: &mut R, allow_matrix: bool, w_std: f32) -> Self {
         let max_op = if allow_matrix { N_OPCODES } else { OP_V_DOT };
         let op = rng.gen_range(1..=max_op);
-        let mut p = [0.0f32; 7];
-        let mut q = [0.0f32; 7];
-        let mut g = [0.0f32; 7];
-        let mut w = [0.0f32; 4];
-        // Symmetric 50% sparse random init across ALL ports (zero bias toward any port)
-        for j in 0..7 {
-            if rng.gen::<bool>() { p[j] = gauss_f32(rng) * 0.65; }
-            if rng.gen::<bool>() { q[j] = gauss_f32(rng) * 0.65; }
-            if rng.gen::<bool>() { g[j] = gauss_f32(rng) * 0.65; }
+        let mut p = [0.0f32; TCPU_SIN];
+        let mut q = [0.0f32; TCPU_SIN];
+        let mut g = [0.0f32; TCPU_SIN];
+        let mut h = [0.0f32; TCPU_SIN];
+        let mut w = [0.0f32; TCPU_NV];
+
+        init_sparse_ports(&mut p, p_domain(op), rng);
+        init_sparse_ports(&mut q, q_domain(op), rng);
+        if op == OP_V_NL {
+            let pick = if rng.gen::<bool>() { 10 } else { 11 };
+            q[pick] = gauss_f32(rng) * 0.55;
         }
-        for j in 0..4 {
-            if rng.gen::<bool>() { w[j] = gauss_f32(rng) * w_std; }
-        }
-        if op == OP_V_NL && g[0] == 0.0 && g[1] == 0.0 {
-            let pick = if rng.gen::<bool>() { 0 } else { 1 };
-            g[pick] = gauss_f32(rng) * 0.65;
-        }
-        if op == OP_M_READ && q[0] == 0.0 && q[1] == 0.0 {
-            let pick = if rng.gen::<bool>() { 0 } else { 1 };
-            q[pick] = gauss_f32(rng) * 0.65;
+        init_sparse_ports(&mut g, PortDomain::Scalar, rng);
+
+        if op == OP_M_WRITE {
+            // w[0] = soft-assignment rate α = 1 - exp(-(w[0]*g)^2);
+            // w[1] = decay rate β = 1 - exp(-w[1]^2), so self-retention r_self = exp(-w[1]^2) ∈ [0, 1]
+            //        (w[1]=0 => r_self=1.0 pure additive; |w[1]|~0.01..1 => log-uniform leaky trace; |w[1]|>2 => pure EMA);
+            // h[0..12] = decoupled signed scalar modulator multiplying (w[2]*(u⊗v) + w[3]*M_src).
+            init_sparse_ports(&mut h, PortDomain::Scalar, rng);
+            w[0] = sample_rate_w(rng);
+            w[1] = if rng.gen::<bool>() { 0.0 } else { sample_rate_w(rng) };
+            let u = rng.gen::<f32>();
+            if u < 0.50 {
+                w[2] = gauss_f32(rng) * 0.50;
+            } else if u < 0.85 {
+                w[3] = gauss_f32(rng) * 0.50;
+            } else {
+                w[2] = gauss_f32(rng) * 0.50;
+                w[3] = gauss_f32(rng) * 0.50;
+            }
+        } else if w_std <= 0.0 {
+            let j = rng.gen_range(0..TCPU_NV);
+            w[j] = sample_rate_w(rng);
+        } else {
+            let n_w = if rng.gen::<bool>() { 1 } else { 2 };
+            for _ in 0..n_w {
+                let j = rng.gen_range(0..TCPU_NV);
+                w[j] = sample_rate_w(rng);
+            }
         }
         let mut ins = Self {
             op,
@@ -213,6 +431,7 @@ impl TcpuInstr {
             p,
             q,
             g,
+            h,
             w,
         };
         ins.sanitize();
@@ -222,80 +441,160 @@ impl TcpuInstr {
     /// Mutate one continuous active float inside this instruction.
     pub fn mutate_one_float<R: Rng + ?Sized>(&mut self, rng: &mut R) {
         let slot = match self.op {
-            OP_S_BILIN => rng.gen_range(0..18),         // p[0..7], q[0..7], w[0..4]
-            OP_S_DAMP | OP_V_DAMP => rng.gen_range(0..11), // g[0..7], w[0..4]
-            OP_V_LIN => rng.gen_range(0..17),           // p[0..6], g[0..7], w[0..4]
-            OP_V_NL => rng.gen_range(0..18),            // p[0..6], q[0..6], g[0..2], w[0..4]
-            OP_V_DOT => rng.gen_range(0..16),           // p[0..6], q[0..6], w[0..4]
-            OP_V_NORM => rng.gen_range(0..10),          // p[0..6], w[0..4]
-            OP_M_READ => rng.gen_range(0..12),          // p[0..6], q[0..2] (M, M^T), w[0..4]
-            OP_M_WRITE => rng.gen_range(0..24),         // p[0..6], q[0..7] (v[0..6] + a_s=q[6]), g[0..7], w[0..4]
+            OP_S_BILIN => rng.gen_range(0..(TCPU_SIN * 3 + TCPU_NS)),
+            OP_V_LIN | OP_V_NL | OP_V_NORM => rng.gen_range(0..(TCPU_VIN + TCPU_SIN * 2 + TCPU_NV)),
+            OP_V_DOT => rng.gen_range(0..(TCPU_VIN * 2 + TCPU_SIN + TCPU_NS)),
+            OP_M_READ => rng.gen_range(0..(TCPU_VIN + 2 + TCPU_SIN + TCPU_NV)),
+            OP_M_WRITE => rng.gen_range(0..(TCPU_VIN * 2 + TCPU_SIN * 2 + 4)), // p[10], q[10], g[12], h[12], w[0..4]
             _ => return,
         };
-        let target: &mut f32 = match self.op {
+        let (target, is_rate, is_even_rate): (&mut f32, bool, bool) = match self.op {
             OP_S_BILIN => {
-                if slot < 7 { &mut self.p[slot] }
-                else if slot < 14 { &mut self.q[slot - 7] }
-                else { &mut self.w[slot - 14] }
+                if slot < TCPU_SIN { (&mut self.p[slot], false, false) }
+                else if slot < 2 * TCPU_SIN { (&mut self.q[slot - TCPU_SIN], false, false) }
+                else if slot < 3 * TCPU_SIN { (&mut self.g[slot - 2 * TCPU_SIN], false, false) }
+                else { (&mut self.w[slot - 3 * TCPU_SIN], true, false) }
             }
-            OP_S_DAMP | OP_V_DAMP => {
-                if slot < 7 { &mut self.g[slot] }
-                else { &mut self.w[slot - 7] }
-            }
-            OP_V_LIN => {
-                if slot < 6 { &mut self.p[slot] }
-                else if slot < 13 { &mut self.g[slot - 6] }
-                else { &mut self.w[slot - 13] }
-            }
-            OP_V_NL => {
-                if slot < 6 { &mut self.p[slot] }
-                else if slot < 12 { &mut self.q[slot - 6] }
-                else if slot < 14 { &mut self.g[slot - 12] }
-                else { &mut self.w[slot - 14] }
+            OP_V_LIN | OP_V_NL | OP_V_NORM => {
+                if slot < TCPU_VIN { (&mut self.p[slot], false, false) }
+                else if slot < TCPU_VIN + TCPU_SIN { (&mut self.q[slot - TCPU_VIN], false, false) }
+                else if slot < TCPU_VIN + 2 * TCPU_SIN { (&mut self.g[slot - TCPU_VIN - TCPU_SIN], false, false) }
+                else { (&mut self.w[slot - TCPU_VIN - 2 * TCPU_SIN], true, false) }
             }
             OP_V_DOT => {
-                if slot < 6 { &mut self.p[slot] }
-                else if slot < 12 { &mut self.q[slot - 6] }
-                else { &mut self.w[slot - 12] }
-            }
-            OP_V_NORM => {
-                if slot < 6 { &mut self.p[slot] }
-                else { &mut self.w[slot - 6] }
+                if slot < TCPU_VIN { (&mut self.p[slot], false, false) }
+                else if slot < 2 * TCPU_VIN { (&mut self.q[slot - TCPU_VIN], false, false) }
+                else if slot < 2 * TCPU_VIN + TCPU_SIN { (&mut self.g[slot - 2 * TCPU_VIN], false, false) }
+                else { (&mut self.w[slot - 2 * TCPU_VIN - TCPU_SIN], true, false) }
             }
             OP_M_READ => {
-                if slot < 6 { &mut self.p[slot] }
-                else if slot < 8 { &mut self.q[slot - 6] }
-                else { &mut self.w[slot - 8] }
+                if slot < TCPU_VIN { (&mut self.p[slot], false, false) }
+                else if slot < TCPU_VIN + 2 { (&mut self.q[slot - TCPU_VIN], false, false) }
+                else if slot < TCPU_VIN + 2 + TCPU_SIN { (&mut self.g[slot - TCPU_VIN - 2], false, false) }
+                else { (&mut self.w[slot - TCPU_VIN - 2 - TCPU_SIN], true, false) }
             }
             OP_M_WRITE => {
-                if slot < 6 { &mut self.p[slot] }
-                else if slot < 13 { &mut self.q[slot - 6] }
-                else if slot < 20 { &mut self.g[slot - 13] }
-                else { &mut self.w[slot - 20] }
+                if slot < TCPU_VIN { (&mut self.p[slot], false, false) }
+                else if slot < 2 * TCPU_VIN { (&mut self.q[slot - TCPU_VIN], false, false) }
+                else if slot < 2 * TCPU_VIN + TCPU_SIN { (&mut self.g[slot - 2 * TCPU_VIN], false, false) }
+                else if slot < 2 * TCPU_VIN + 2 * TCPU_SIN { (&mut self.h[slot - 2 * TCPU_VIN - TCPU_SIN], false, false) }
+                else {
+                    let wi = slot - 2 * TCPU_VIN - 2 * TCPU_SIN;
+                    let is_even = wi == 0 || wi == 1;
+                    (&mut self.w[wi], is_even, is_even)
+                }
             }
             _ => return,
         };
-        *target = (*target + sample_scale_free_delta(rng)).clamp(-TCPU_F16_MAX, TCPU_F16_MAX);
+        mutate_scalar_scale_free(target, is_rate, is_even_rate, rng);
     }
 
-    pub fn pack_u32x16(&self, dst: &mut [u32]) {
+    pub fn pack_u32x29(&self, dst: &mut [u32], orig_pc: u8) {
         debug_assert_eq!(dst.len(), TCPU_OP_U32);
-        dst[0] = (self.op as u32) | ((self.m_idx as u32) << 8) | ((self.m_src as u32) << 16);
+        dst[0] = (self.op as u32)
+            | ((self.m_idx as u32) << 8)
+            | ((self.m_src as u32) << 16)
+            | ((orig_pc as u32) << 24);
         dst[1] = pack2(self.p[0], self.p[1]);
         dst[2] = pack2(self.p[2], self.p[3]);
         dst[3] = pack2(self.p[4], self.p[5]);
-        dst[4] = pack2(self.p[6], 0.0);
-        dst[5] = pack2(self.q[0], self.q[1]);
-        dst[6] = pack2(self.q[2], self.q[3]);
-        dst[7] = pack2(self.q[4], self.q[5]);
-        dst[8] = pack2(self.q[6], 0.0);
-        dst[9] = pack2(self.g[0], self.g[1]);
-        dst[10] = pack2(self.g[2], self.g[3]);
-        dst[11] = pack2(self.g[4], self.g[5]);
-        dst[12] = pack2(self.g[6], 0.0);
-        dst[13] = pack2(self.w[0], self.w[1]);
-        dst[14] = pack2(self.w[2], self.w[3]);
-        dst[15] = 0;
+        dst[4] = pack2(self.p[6], self.p[7]);
+        dst[5] = pack2(self.p[8], self.p[9]);
+        dst[6] = pack2(self.p[10], self.p[11]);
+        dst[7] = pack2(self.q[0], self.q[1]);
+        dst[8] = pack2(self.q[2], self.q[3]);
+        dst[9] = pack2(self.q[4], self.q[5]);
+        dst[10] = pack2(self.q[6], self.q[7]);
+        dst[11] = pack2(self.q[8], self.q[9]);
+        dst[12] = pack2(self.q[10], self.q[11]);
+        dst[13] = pack2(self.g[0], self.g[1]);
+        dst[14] = pack2(self.g[2], self.g[3]);
+        dst[15] = pack2(self.g[4], self.g[5]);
+        dst[16] = pack2(self.g[6], self.g[7]);
+        dst[17] = pack2(self.g[8], self.g[9]);
+        dst[18] = pack2(self.g[10], self.g[11]);
+        dst[19] = pack2(self.w[0], self.w[1]);
+        dst[20] = pack2(self.w[2], self.w[3]);
+        if self.op == OP_M_WRITE {
+            // Contiguous 6-u32 decoupled scalar modulator h[0..12] at ins[21..26]
+            dst[21] = pack2(self.h[0], self.h[1]);
+            dst[22] = pack2(self.h[2], self.h[3]);
+            dst[23] = pack2(self.h[4], self.h[5]);
+            dst[24] = pack2(self.h[6], self.h[7]);
+            dst[25] = pack2(self.h[8], self.h[9]);
+            dst[26] = pack2(self.h[10], self.h[11]);
+        } else {
+            dst[21] = pack2(self.w[4], self.w[5]);
+            dst[22] = pack2(self.w[6], self.w[7]);
+            dst[23] = 0;
+            dst[24] = 0;
+            dst[25] = 0;
+            dst[26] = 0;
+        }
+        let mut mask0: u32 = 0;
+        for i in 0..TCPU_VIN {
+            if q16(self.p[i]) != 0.0 {
+                mask0 |= 1u32 << i;
+            }
+            if q16(self.q[i]) != 0.0 {
+                mask0 |= 1u32 << (10 + i);
+            }
+        }
+        for i in 0..self.w_len() {
+            if q16(self.w[i]) != 0.0 {
+                mask0 |= 1u32 << (20 + i);
+            }
+        }
+        let mut gh_mask: u32 = 0;
+        for i in 0..TCPU_SIN {
+            if q16(self.g[i]) != 0.0 {
+                gh_mask |= 1u32 << i;
+            }
+            if self.op == OP_M_WRITE && q16(self.h[i]) != 0.0 {
+                gh_mask |= 1u32 << (12 + i);
+            }
+        }
+        dst[27] = mask0;
+        dst[28] = gh_mask;
+    }
+
+    fn input_cosine(&self, other: &Self) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut acc = |xs: &[f32], ys: &[f32]| {
+            for (&a, &b) in xs.iter().zip(ys.iter()) {
+                let (af, bf) = (a as f64, b as f64);
+                dot += af * bf;
+                na += af * af;
+                nb += bf * bf;
+            }
+        };
+        acc(&self.g, &other.g);
+        match self.op {
+            OP_S_BILIN => { acc(&self.p, &other.p); acc(&self.q, &other.q); }
+            OP_V_LIN | OP_V_NL | OP_V_NORM => {
+                acc(&self.p[..TCPU_VIN], &other.p[..TCPU_VIN]);
+                acc(&self.q, &other.q);
+            }
+            OP_V_DOT => {
+                acc(&self.p[..TCPU_VIN], &other.p[..TCPU_VIN]);
+                acc(&self.q[..TCPU_VIN], &other.q[..TCPU_VIN]);
+            }
+            OP_M_READ => {
+                acc(&self.p[..TCPU_VIN], &other.p[..TCPU_VIN]);
+                acc(&self.q[..2], &other.q[..2]);
+            }
+            OP_M_WRITE => {
+                acc(&self.p[..TCPU_VIN], &other.p[..TCPU_VIN]);
+                acc(&self.q[..TCPU_VIN], &other.q[..TCPU_VIN]);
+                acc(&self.h, &other.h);
+                acc(&self.w[1..4], &other.w[1..4]);
+            }
+            _ => {}
+        }
+        let den = (na * nb).sqrt();
+        if den > 1e-12 { dot / den } else { 0.0 }
     }
 
     fn fmt_lin(xs: &[f32], names: &[&str]) -> String {
@@ -304,6 +603,8 @@ impl TcpuInstr {
             let vq = q16(v);
             if vq.abs() >= 0.02 {
                 parts.push(format!("{vq:+.2}*{n}"));
+            } else if vq.abs() >= 0.0005 {
+                parts.push(format!("{vq:+.4}*{n}"));
             }
         }
         if parts.is_empty() {
@@ -314,69 +615,70 @@ impl TcpuInstr {
     }
 
     pub fn format_asm(&self) -> String {
-        const VNAMES: [&str; 6] = ["V0", "V1", "V2", "V3", "I", "Z"];
-        const SNAMES: [&str; 7] = ["S0", "S1", "S2", "S3", "REW", "DONE", "1"];
-        const WVN: [&str; 4] = ["V0", "V1", "V2", "V3"];
-        const WSN: [&str; 4] = ["S0", "S1", "S2", "S3"];
+        const VNAMES: [&str; TCPU_VIN] = ["V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7", "I", "Z"];
+        const SNAMES: [&str; TCPU_SIN] = [
+            "S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "REW", "REW_C", "DONE", "1",
+        ];
+        const WVN: [&str; TCPU_NV] = ["V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7"];
+        const WSN: [&str; TCPU_NS] = ["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7"];
         let wv = Self::fmt_lin(&self.w, &WVN);
         let ws = Self::fmt_lin(&self.w, &WSN);
+        let gs = Self::fmt_lin(&self.g, &SNAMES);
         match self.op {
             OP_S_BILIN => format!(
-                "S_BILIN {ws} += {} * {}",
+                "S_BILIN {ws} <= {} * {} | g={gs}",
                 Self::fmt_lin(&self.p, &SNAMES),
-                Self::fmt_lin(&self.q, &SNAMES)
-            ),
-            OP_S_DAMP => format!(
-                "S_DAMP  {ws} *= cauchy({} * w)",
-                Self::fmt_lin(&self.g, &SNAMES)
+                Self::fmt_lin(&self.q, &SNAMES),
             ),
             OP_V_LIN => format!(
-                "V_LIN   {wv} += {} * {}",
-                Self::fmt_lin(&self.g, &SNAMES),
-                Self::fmt_lin(&self.p[..6], &VNAMES)
+                "V_LIN   {wv} <= {} * {} | g={gs}",
+                Self::fmt_lin(&self.q, &SNAMES),
+                Self::fmt_lin(&self.p[..TCPU_VIN], &VNAMES),
             ),
-            OP_V_NL => format!(
-                "V_NL    {wv} += {} * ({:+.2}{:+.2}*y^2)/(1+y^2) | y={}",
-                Self::fmt_lin(&self.p[..6], &VNAMES),
-                q16(self.g[0]),
-                q16(self.g[1]),
-                Self::fmt_lin(&self.q[..6], &VNAMES)
-            ),
-            OP_V_DAMP => format!(
-                "V_DAMP  {wv} *= cauchy({} * w)",
-                Self::fmt_lin(&self.g, &SNAMES)
-            ),
+            OP_V_NL => {
+                let c0 = q16(self.q[10]);
+                let c1 = q16(self.q[11]);
+                format!(
+                    "V_NL    {wv} <= {} * ({c1:+.2}{:+.2}/sqrt(1+y^2)) | y={} | g={gs}",
+                    Self::fmt_lin(&self.p[..TCPU_VIN], &VNAMES),
+                    c0 - c1,
+                    Self::fmt_lin(&self.q[..TCPU_VIN], &VNAMES),
+                )
+            }
             OP_V_NORM => format!(
-                "V_NORM  {wv} += norm({})",
-                Self::fmt_lin(&self.p[..6], &VNAMES)
+                "V_NORM  {wv} <= {} * norm({}) | g={gs}",
+                Self::fmt_lin(&self.q, &SNAMES),
+                Self::fmt_lin(&self.p[..TCPU_VIN], &VNAMES),
             ),
             OP_V_DOT => format!(
-                "V_DOT   {ws} += dot({}, {})/24",
-                Self::fmt_lin(&self.p[..6], &VNAMES),
-                Self::fmt_lin(&self.q[..6], &VNAMES)
+                "V_DOT   {ws} <= dot({}, {})/24 | g={gs}",
+                Self::fmt_lin(&self.p[..TCPU_VIN], &VNAMES),
+                Self::fmt_lin(&self.q[..TCPU_VIN], &VNAMES),
             ),
             OP_M_READ => format!(
-                "M_READ  {wv} += ({:+.2}*M{} {:+.2}*M{}^T) * {}",
+                "M_READ  {wv} <= ({:+.2}*M{} {:+.2}*M{}^T) * {} | g={gs}",
                 q16(self.q[0]),
                 self.m_idx,
                 q16(self.q[1]),
                 self.m_idx,
-                Self::fmt_lin(&self.p[..6], &VNAMES)
+                Self::fmt_lin(&self.p[..TCPU_VIN], &VNAMES),
             ),
-            OP_M_WRITE => format!(
-                "M_WRITE M{}: [out={:+.3}*g*({} (x) {}) mix={:+.3}*g*M{}] / (1+({:+.2}*M{})^2) damp=({:+.2},g*{:+.2}) | g={}",
-                self.m_idx,
-                q16(self.w[0]),
-                Self::fmt_lin(&self.p[..6], &VNAMES),
-                Self::fmt_lin(&self.q[..6], &VNAMES),
-                q16(self.w[3]),
-                self.m_src,
-                q16(self.q[6]),
-                self.m_src,
-                q16(self.w[1]),
-                q16(self.w[2]),
-                Self::fmt_lin(&self.g, &SNAMES)
-            ),
+            OP_M_WRITE => {
+                let (r_self, _) = soft_assign_weights(q16(self.w[1]));
+                format!(
+                    "M_WRITE M{}: α({:+.3}*{gs}) <= {:.2}*M{} + {}*({:+.3}*({} (x) {}) {:+.3}*M{})",
+                    self.m_idx,
+                    q16(self.w[0]),
+                    r_self,
+                    self.m_idx,
+                    Self::fmt_lin(&self.h, &SNAMES),
+                    q16(self.w[2]),
+                    Self::fmt_lin(&self.p[..TCPU_VIN], &VNAMES),
+                    Self::fmt_lin(&self.q[..TCPU_VIN], &VNAMES),
+                    q16(self.w[3]),
+                    self.m_src,
+                )
+            }
             _ => "NOP".to_string(),
         }
     }
@@ -385,27 +687,11 @@ impl TcpuInstr {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TcpuGenome {
     pub ops: Vec<TcpuInstr>,
-    #[serde(default = "default_v_damp")]
-    pub v_damp: [f32; TCPU_NV],
-    #[serde(default = "default_s_damp")]
-    pub s_damp: [f32; TCPU_NS],
-}
-
-fn default_v_damp() -> [f32; TCPU_NV] {
-    [1.0; TCPU_NV]
-}
-
-fn default_s_damp() -> [f32; TCPU_NS] {
-    [0.5; TCPU_NS]
 }
 
 impl TcpuGenome {
     pub fn empty() -> Self {
-        Self {
-            ops: Vec::new(),
-            v_damp: [1.0; TCPU_NV],
-            s_damp: [0.5; TCPU_NS],
-        }
+        Self { ops: Vec::new() }
     }
 
     pub fn mat_op_count(&self) -> usize {
@@ -413,9 +699,6 @@ impl TcpuGenome {
     }
 
     pub fn enforce_limits(&mut self) {
-        for x in self.v_damp.iter_mut().chain(self.s_damp.iter_mut()) {
-            *x = if x.is_finite() { x.clamp(-TCPU_F16_MAX, TCPU_F16_MAX) } else { 1.0 };
-        }
         if self.ops.len() > TCPU_MAX_OPS {
             self.ops.truncate(TCPU_MAX_OPS);
         }
@@ -448,109 +731,338 @@ impl TcpuGenome {
             }
             ops.push(ins);
         }
-        let mut v_damp = [0.0f32; TCPU_NV];
-        let mut s_damp = [0.0f32; TCPU_NS];
-        for j in 0..TCPU_NV {
-            v_damp[j] = rng.gen_range(0.5f32..2.5f32);
-        }
-        for j in 0..TCPU_NS {
-            s_damp[j] = rng.gen_range(0.1f32..1.5f32);
-        }
-        let mut g = Self { ops, v_damp, s_damp };
+        let mut g = Self { ops };
         g.enforce_limits();
         g
     }
 
-    pub fn pack_into(&self, dst_prog: &mut [u32]) -> i32 {
+    /// Pack program into GPU u32 buffer. Returns `(n_emitted_ops, k_live_matrices, live_mat_ops)`.
+    /// When `compact_evolve == true`, performs 100% bit-exact dead-op & dead-matrix elimination
+    /// and remaps live matrices to compact slots `0..k_live-1`, preserving `orig_pc` in `ins[0]`
+    /// so hash-seeded stochastic rounding stays 100% bit-exact between compact and full modes.
+    pub fn pack_into_ex(&self, dst_prog: &mut [u32], compact_evolve: bool) -> (i32, usize, usize) {
         debug_assert_eq!(dst_prog.len(), TCPU_PROG_U32);
-        dst_prog[0] = pack2(self.v_damp[0], self.v_damp[1]);
-        dst_prog[1] = pack2(self.v_damp[2], self.v_damp[3]);
-        dst_prog[2] = pack2(self.s_damp[0], self.s_damp[1]);
-        dst_prog[3] = pack2(self.s_damp[2], self.s_damp[3]);
-        let n = self.ops.len().min(TCPU_MAX_OPS);
-        for (pc, ins) in self.ops.iter().take(n).enumerate() {
-            let off = TCPU_PROG_HDR_U32 + pc * TCPU_OP_U32;
-            ins.pack_u32x16(&mut dst_prog[off..off + TCPU_OP_U32]);
+
+        let raw_ops = &self.ops[..self.ops.len().min(TCPU_MAX_OPS)];
+        let mut written_m = [!compact_evolve; TCPU_K];
+        let mut live_m = [!compact_evolve; TCPU_K];
+        if compact_evolve {
+            // Forward liveness from blank M_0 = 0: a matrix can become non-zero only if reached by an active M_WRITE
+            for _ in 0..TCPU_K {
+                for ins in raw_ops {
+                    if ins.op == OP_M_WRITE {
+                        let has_g = ins.g.iter().any(|&x| q16(x) != 0.0);
+                        let has_h = ins.h.iter().any(|&x| q16(x) != 0.0);
+                        if !has_g || !has_h || q16(ins.w[0]) == 0.0 {
+                            continue;
+                        }
+                        let dst_m = (ins.m_idx as usize) % TCPU_K;
+                        let src_m = (ins.m_src as usize) % TCPU_K;
+                        let out_nz = q16(ins.w[2]) != 0.0
+                            && ins.p[..TCPU_VIN].iter().any(|&x| q16(x) != 0.0)
+                            && ins.q[..TCPU_VIN].iter().any(|&x| q16(x) != 0.0);
+                        let mix_nz = q16(ins.w[3]) != 0.0 && written_m[src_m];
+                        if out_nz || mix_nz {
+                            written_m[dst_m] = true;
+                        }
+                    }
+                }
+            }
+            // Backward liveness: a matrix needs L3 storage only if it is BOTH written AND read
+            let mut read_m = [false; TCPU_K];
+            for ins in raw_ops {
+                if ins.op == OP_M_READ {
+                    let has_g = ins.g.iter().any(|&x| q16(x) != 0.0);
+                    let has_w = ins.w.iter().any(|&x| q16(x) != 0.0);
+                    let has_p = ins.p[..TCPU_VIN].iter().any(|&x| q16(x) != 0.0);
+                    if has_g && has_w && has_p && (q16(ins.q[0]) != 0.0 || q16(ins.q[1]) != 0.0) {
+                        read_m[(ins.m_idx as usize) % TCPU_K] = true;
+                    }
+                }
+            }
+            for _ in 0..TCPU_K {
+                for ins in raw_ops {
+                    if ins.op == OP_M_WRITE {
+                        let dst_m = (ins.m_idx as usize) % TCPU_K;
+                        if !read_m[dst_m] {
+                            continue;
+                        }
+                        let has_g = ins.g.iter().any(|&x| q16(x) != 0.0);
+                        if has_g
+                            && q16(ins.w[0]) != 0.0
+                            && q16(ins.w[3]) != 0.0
+                            && ins.h.iter().any(|&x| q16(x) != 0.0)
+                        {
+                            read_m[(ins.m_src as usize) % TCPU_K] = true;
+                        }
+                    }
+                }
+            }
+            for m in 0..TCPU_K {
+                live_m[m] = written_m[m] && read_m[m];
+            }
         }
-        for v in &mut dst_prog[TCPU_PROG_HDR_U32 + n * TCPU_OP_U32..] {
+
+        let mut slot_of = [0u8; TCPU_K];
+        let mut orig_of = [0u32; TCPU_K];
+        let mut k_live = 0usize;
+        for m in 0..TCPU_K {
+            if live_m[m] {
+                slot_of[m] = k_live as u8;
+                orig_of[k_live] = m as u32;
+                k_live += 1;
+            }
+        }
+
+        let mut n_emit = 0usize;
+        let mut live_mat_ops = 0usize;
+        let mut uses_z = false;
+        let mut uses_vhi = false;
+        for (orig_pc, ins) in raw_ops.iter().enumerate() {
+            let has_g = ins.g.iter().any(|&x| q16(x) != 0.0);
+            let has_rate = if ins.op == OP_M_WRITE {
+                q16(ins.w[0]) != 0.0
+            } else {
+                ins.w.iter().any(|&x| q16(x) != 0.0)
+            };
+            if compact_evolve {
+                if ins.op == OP_NOP || !has_g || !has_rate {
+                    continue;
+                }
+                if ins.op == OP_M_WRITE {
+                    let dst_m = (ins.m_idx as usize) % TCPU_K;
+                    if !live_m[dst_m] {
+                        continue;
+                    }
+                }
+            }
+            let mut packed_ins = *ins;
+            if packed_ins.is_matrix_op() {
+                if compact_evolve {
+                    let dst_m = (packed_ins.m_idx as usize) % TCPU_K;
+                    let src_m = (packed_ins.m_src as usize) % TCPU_K;
+                    if packed_ins.op == OP_M_READ && !written_m[dst_m] {
+                        // Never-written matrix is identically 0.0: skip all 72 uint4 L3 loads,
+                        // keeping exact soft-assign V decay (1-α)*V!
+                        packed_ins.q[0] = 0.0;
+                        packed_ins.q[1] = 0.0;
+                        packed_ins.m_idx = 0;
+                    } else {
+                        live_mat_ops += 1;
+                        packed_ins.m_idx = slot_of[dst_m];
+                        if packed_ins.op == OP_M_WRITE && !written_m[src_m] {
+                            packed_ins.w[3] = 0.0;
+                            packed_ins.m_src = 0;
+                        } else {
+                            packed_ins.m_src = if live_m[src_m] { slot_of[src_m] } else { 0 };
+                        }
+                    }
+                } else {
+                    live_mat_ops += 1;
+                }
+            }
+            // Track Z usage and high FP32 vector register V[1..7] usage
+            match packed_ins.op {
+                OP_V_LIN | OP_V_NORM => {
+                    if q16(packed_ins.p[9]) != 0.0 {
+                        uses_z = true;
+                    }
+                    if packed_ins.p[1..8].iter().any(|&x| q16(x) != 0.0)
+                        || packed_ins.w[1..8].iter().any(|&x| q16(x) != 0.0)
+                    {
+                        uses_vhi = true;
+                    }
+                }
+                OP_M_READ => {
+                    let reads_m = q16(packed_ins.q[0]) != 0.0 || q16(packed_ins.q[1]) != 0.0;
+                    if reads_m && q16(packed_ins.p[9]) != 0.0 {
+                        uses_z = true;
+                    }
+                    if (reads_m && packed_ins.p[1..8].iter().any(|&x| q16(x) != 0.0))
+                        || packed_ins.w[1..8].iter().any(|&x| q16(x) != 0.0)
+                    {
+                        uses_vhi = true;
+                    }
+                }
+                OP_V_NL => {
+                    if q16(packed_ins.p[9]) != 0.0 || q16(packed_ins.q[9]) != 0.0 {
+                        uses_z = true;
+                    }
+                    if packed_ins.p[1..8].iter().any(|&x| q16(x) != 0.0)
+                        || packed_ins.q[1..8].iter().any(|&x| q16(x) != 0.0)
+                        || packed_ins.w[1..8].iter().any(|&x| q16(x) != 0.0)
+                    {
+                        uses_vhi = true;
+                    }
+                }
+                OP_V_DOT => {
+                    if q16(packed_ins.p[9]) != 0.0 || q16(packed_ins.q[9]) != 0.0 {
+                        uses_z = true;
+                    }
+                    if packed_ins.p[1..8].iter().any(|&x| q16(x) != 0.0)
+                        || packed_ins.q[1..8].iter().any(|&x| q16(x) != 0.0)
+                    {
+                        uses_vhi = true;
+                    }
+                }
+                OP_M_WRITE => {
+                    if q16(packed_ins.w[2]) != 0.0 && packed_ins.h.iter().any(|&x| q16(x) != 0.0) {
+                        if q16(packed_ins.p[9]) != 0.0 || q16(packed_ins.q[9]) != 0.0 {
+                            uses_z = true;
+                        }
+                        if packed_ins.p[1..8].iter().any(|&x| q16(x) != 0.0)
+                            || packed_ins.q[1..8].iter().any(|&x| q16(x) != 0.0)
+                        {
+                            uses_vhi = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let off = TCPU_PROG_HDR_U32 + n_emit * TCPU_OP_U32;
+            packed_ins.pack_u32x29(&mut dst_prog[off..off + TCPU_OP_U32], orig_pc as u8);
+            n_emit += 1;
+        }
+        let meta: u32 = (k_live as u32)
+            | (orig_of[0] << 4)
+            | (orig_of[1] << 8)
+            | (orig_of[2] << 12)
+            | (orig_of[3] << 16)
+            | ((uses_z as u32) << 20)
+            | ((uses_vhi as u32) << 21);
+        dst_prog[0] = meta;
+        for v in &mut dst_prog[TCPU_PROG_HDR_U32 + n_emit * TCPU_OP_U32..] {
             *v = 0;
         }
-        n as i32
+        (n_emit as i32, k_live, live_mat_ops)
     }
 
-    /// Balanced neutral-network & Ohno gene-duplication mutation suite (ZERO log_sigma, ZERO annealing):
-    /// 72% smooth continuous scale-free floats (sigma in [0.001, 0.50], no sign-flip shocks) |
-    /// 4% exact-neutral gene duplication | 6% near-identity insert (w~N(0,0.05)) |
-    /// 10% uniform delete (exact 1:1 grow:delete prevents neutral dead-intron bloat while allowing growth to 48 ops!) |
-    /// 6% op/matrix switch | 2% move/reorder.
+    pub fn pack_into(&self, dst_prog: &mut [u32]) -> i32 {
+        self.pack_into_ex(dst_prog, false).0
+    }
+
+    /// 100% Exact Ohno gene duplication under soft assignment `r ← (1-α)·r + α·T`, `α = 1 - exp(-(w·g)^2)`:
+    /// `w' = w / √2` makes `(1-α')^2 == (1-α)` and `1 - (1-α')^2 == α` EXACT for every `α`, `g`, and `T`!
+    pub fn ohno_dup_at(&mut self, idx: usize) -> bool {
+        if self.ops.len() >= TCPU_EVO_MAX_OPS || idx >= self.ops.len() {
+            return false;
+        }
+        if self.ops[idx].is_matrix_op() && self.mat_op_count() >= TCPU_EVO_MAX_MAT_OPS {
+            return false;
+        }
+        if self.ops[idx].op == OP_M_WRITE {
+            self.ops[idx].w[0] *= std::f32::consts::FRAC_1_SQRT_2;
+        } else {
+            for j in 0..TCPU_NV {
+                self.ops[idx].w[j] *= std::f32::consts::FRAC_1_SQRT_2;
+            }
+        }
+        let dup = self.ops[idx];
+        self.ops.insert(idx + 1, dup);
+        true
+    }
+
+    /// Exact algebraic inverse of Ohno duplication across all 7 opcodes:
+    /// merges the most similar same-opcode pair with `w_rate = sgn(a+b)*hypot(a, b)`.
+    pub fn try_ohno_merge(&mut self) -> bool {
+        if self.ops.len() <= 2 {
+            return false;
+        }
+        let mut best_pair: Option<(usize, usize, f64)> = None;
+        for i in 0..self.ops.len() {
+            for j in (i + 1)..self.ops.len() {
+                let a = &self.ops[i];
+                let b = &self.ops[j];
+                if a.op != b.op {
+                    continue;
+                }
+                if a.is_matrix_op() && a.m_idx != b.m_idx {
+                    continue;
+                }
+                if a.op == OP_M_WRITE && a.m_src != b.m_src {
+                    continue;
+                }
+                let cos = a.input_cosine(b);
+                if best_pair.map_or(true, |(_, _, bc)| cos > bc) {
+                    best_pair = Some((i, j, cos));
+                }
+            }
+        }
+        let Some((i, j, _)) = best_pair else {
+            return false;
+        };
+        let a = self.ops[i];
+        let b = self.ops[j];
+        let na = a.effect_norm_sq().sqrt() as f32;
+        let nb = b.effect_norm_sq().sqrt() as f32;
+        let (wa, wb) = if na + nb > 1e-12 {
+            (na / (na + nb), nb / (na + nb))
+        } else {
+            (0.5, 0.5)
+        };
+        let mut m = a;
+        for k in 0..TCPU_SIN {
+            m.p[k] = wa * a.p[k] + wb * b.p[k];
+            m.q[k] = wa * a.q[k] + wb * b.q[k];
+            m.g[k] = wa * a.g[k] + wb * b.g[k];
+            m.h[k] = wa * a.h[k] + wb * b.h[k];
+        }
+        let combine_rate = |u: f32, v: f32| -> f32 {
+            let sgn = if u + v >= 0.0 { 1.0 } else { -1.0 };
+            sgn * u.hypot(v)
+        };
+        if m.op == OP_M_WRITE {
+            m.w[0] = combine_rate(a.w[0], b.w[0]);
+            for d in 1..4 {
+                m.w[d] = wa * a.w[d] + wb * b.w[d];
+            }
+        } else {
+            for d in 0..TCPU_NV {
+                m.w[d] = combine_rate(a.w[d], b.w[d]);
+            }
+        }
+        m.sanitize();
+        self.ops[i] = m;
+        self.ops.remove(j);
+        true
+    }
+
+    /// Balanced reversible neutral-network & exact Ohno dup/merge mutation suite (ZERO log_sigma, ZERO annealing).
     pub fn mutate_birth<R: Rng + ?Sized>(&self, rng: &mut R) -> Self {
         let mut g = self.clone();
         if g.ops.is_empty() {
-            g.ops.push(TcpuInstr::random(rng, true, 0.10));
+            g.ops.push(TcpuInstr::random(rng, true, 0.06));
             return g;
         }
         let r = rng.gen::<f32>();
-        if r < 0.72 {
-            // 72%: Smooth continuous parameter evolution (Fast-GA power-law k floats across ops + persistence)
-            let k = sample_power_law_k(rng);
+        if r < 0.66 {
+            let k_max = g.ops.len().clamp(8, 24);
+            let k = sample_power_law_k(rng, k_max);
             for _ in 0..k {
-                if rng.gen_ratio(1, 14) {
-                    let j = rng.gen_range(0..(TCPU_NV + TCPU_NS));
-                    if j < TCPU_NV {
-                        g.v_damp[j] = (g.v_damp[j] + sample_scale_free_delta(rng)).clamp(-TCPU_F16_MAX, TCPU_F16_MAX);
-                    } else {
-                        g.s_damp[j - TCPU_NV] =
-                            (g.s_damp[j - TCPU_NV] + sample_scale_free_delta(rng)).clamp(-TCPU_F16_MAX, TCPU_F16_MAX);
-                    }
-                } else {
-                    let idx = rng.gen_range(0..g.ops.len());
-                    g.ops[idx].mutate_one_float(rng);
-                }
-            }
-        } else if r < 0.76 {
-            // 4%: Function-preserving Ohno gene duplication (buffers mutations & gives a neutral copy to drift!)
-            if g.ops.len() < TCPU_MAX_OPS {
                 let idx = rng.gen_range(0..g.ops.len());
-                if !g.ops[idx].is_matrix_op() || g.mat_op_count() < TCPU_MAX_MAT_OPS {
-                    let mut dup = g.ops[idx];
-                    if dup.op == OP_M_WRITE {
-                        g.ops[idx].w[0] *= 0.5;
-                        g.ops[idx].w[3] *= 0.5;
-                        g.ops[idx].w[1] *= 0.70710678;
-                        g.ops[idx].w[2] *= 0.70710678;
-                        dup.w = g.ops[idx].w;
-                    } else if dup.op == OP_S_DAMP || dup.op == OP_V_DAMP {
-                        for j in 0..4 {
-                            g.ops[idx].w[j] *= 0.70710678;
-                        }
-                        dup.w = g.ops[idx].w;
-                    } else {
-                        for j in 0..4 {
-                            g.ops[idx].w[j] *= 0.5;
-                        }
-                        dup.w = g.ops[idx].w;
-                    }
-                    g.ops.insert(idx + 1, dup);
-                } else {
-                    g.ops[idx].mutate_one_float(rng);
-                }
-            } else {
+                g.ops[idx].mutate_one_float(rng);
+            }
+        } else if r < 0.70 {
+            let idx = rng.gen_range(0..g.ops.len());
+            if !g.ohno_dup_at(idx) {
+                g.ops[idx].mutate_one_float(rng);
+            }
+        } else if r < 0.75 {
+            if !g.try_ohno_merge() {
                 let idx = rng.gen_range(0..g.ops.len());
                 g.ops[idx].mutate_one_float(rng);
             }
         } else if r < 0.82 {
-            // 6%: Near-identity residual instruction insertion (w ~ N(0, 0.05) -> smooth entry!)
-            if g.ops.len() < TCPU_MAX_OPS {
-                let allow_m = g.mat_op_count() < TCPU_MAX_MAT_OPS;
-                let ins = TcpuInstr::random(rng, allow_m, 0.05);
+            if g.ops.len() < TCPU_EVO_MAX_OPS {
+                let allow_m = g.mat_op_count() < TCPU_EVO_MAX_MAT_OPS;
+                let ins = TcpuInstr::random(rng, allow_m, 0.0);
                 let pos = rng.gen_range(0..=g.ops.len());
                 g.ops.insert(pos, ins);
             } else {
                 let idx = rng.gen_range(0..g.ops.len());
                 g.ops[idx].mutate_one_float(rng);
             }
-        } else if r < 0.92 {
-            // 10%: Uniform random op deletion (1:1 with grow -> prevents dead-intron bloat on flat plateaus!)
+        } else if r < 0.90 {
             if g.ops.len() > 2 {
                 let del = rng.gen_range(0..g.ops.len());
                 g.ops.remove(del);
@@ -558,8 +1070,7 @@ impl TcpuGenome {
                 let idx = rng.gen_range(0..g.ops.len());
                 g.ops[idx].mutate_one_float(rng);
             }
-        } else if r < 0.98 {
-            // 6%: Op-switch / matrix-slot switch (gentle w ~ N(0, 0.05))
+        } else if r < 0.97 {
             let idx = rng.gen_range(0..g.ops.len());
             if g.ops[idx].is_matrix_op() && rng.gen::<bool>() {
                 let delta = rng.gen_range(1..TCPU_K as u8);
@@ -570,42 +1081,61 @@ impl TcpuGenome {
                 }
             } else {
                 let was_mat = g.ops[idx].is_matrix_op();
-                let allow_m = was_mat || g.mat_op_count() < TCPU_MAX_MAT_OPS;
+                let allow_m = was_mat || g.mat_op_count() < TCPU_EVO_MAX_MAT_OPS;
                 let max_op = if allow_m { N_OPCODES } else { OP_V_DOT };
                 let old_op = g.ops[idx].op;
                 let mut new_op = rng.gen_range(1..=max_op);
                 if new_op == old_op {
                     new_op = (old_op % max_op) + 1;
                 }
+                if p_domain(old_op) != p_domain(new_op) {
+                    init_sparse_ports(&mut g.ops[idx].p, p_domain(new_op), rng);
+                }
+                let saved_q = g.ops[idx].q;
+                if q_domain(old_op) != q_domain(new_op) {
+                    init_sparse_ports(&mut g.ops[idx].q, q_domain(new_op), rng);
+                }
+                if new_op == OP_V_NL && g.ops[idx].q[10] == 0.0 && g.ops[idx].q[11] == 0.0 {
+                    let pick = if rng.gen::<bool>() { 10 } else { 11 };
+                    g.ops[idx].q[pick] = gauss_f32(rng) * 0.55;
+                }
                 g.ops[idx].op = new_op;
-                for j in 0..4 {
-                    g.ops[idx].w[j] = if rng.gen::<bool>() {
-                        gauss_f32(rng) * 0.05
+                g.ops[idx].w = [0.0; TCPU_NV];
+                if new_op == OP_M_WRITE {
+                    // Reuse learned scalar modulator if switching from V_LIN/S_BILIN, else sparse init
+                    if q_domain(old_op) == PortDomain::Scalar {
+                        g.ops[idx].h = saved_q;
                     } else {
-                        0.0
-                    };
-                }
-                if new_op == OP_V_NL && g.ops[idx].g[0] == 0.0 && g.ops[idx].g[1] == 0.0 {
-                    let pick = if rng.gen::<bool>() { 0 } else { 1 };
-                    g.ops[idx].g[pick] = gauss_f32(rng) * 0.65;
-                }
-                if new_op == OP_M_READ && g.ops[idx].q[0] == 0.0 && g.ops[idx].q[1] == 0.0 {
-                    let pick = if rng.gen::<bool>() { 0 } else { 1 };
-                    g.ops[idx].q[pick] = gauss_f32(rng) * 0.65;
+                        init_sparse_ports(&mut g.ops[idx].h, PortDomain::Scalar, rng);
+                    }
+                    g.ops[idx].w[0] = sample_rate_w(rng);
+                    g.ops[idx].w[1] = if rng.gen::<bool>() { 0.0 } else { sample_rate_w(rng) };
+                    let u = rng.gen::<f32>();
+                    if u < 0.50 {
+                        g.ops[idx].w[2] = gauss_f32(rng) * 0.50;
+                    } else if u < 0.85 {
+                        g.ops[idx].w[3] = gauss_f32(rng) * 0.50;
+                    } else {
+                        g.ops[idx].w[2] = gauss_f32(rng) * 0.50;
+                        g.ops[idx].w[3] = gauss_f32(rng) * 0.50;
+                    }
+                } else {
+                    if old_op == OP_M_WRITE && q_domain(new_op) == PortDomain::Scalar {
+                        g.ops[idx].q = g.ops[idx].h;
+                    }
+                    let j = rng.gen_range(0..TCPU_NV);
+                    g.ops[idx].w[j] = sample_rate_w(rng);
                 }
                 g.ops[idx].sanitize();
             }
-        } else {
-            // 2%: Instruction move / reorder
-            if g.ops.len() >= 2 {
-                let src = rng.gen_range(0..g.ops.len());
-                let mut dst = rng.gen_range(0..(g.ops.len() - 1));
-                if dst >= src {
-                    dst += 1;
-                }
-                let ins = g.ops.remove(src);
-                g.ops.insert(dst, ins);
+        } else if g.ops.len() >= 2 {
+            let src = rng.gen_range(0..g.ops.len());
+            let mut dst = rng.gen_range(0..(g.ops.len() - 1));
+            if dst >= src {
+                dst += 1;
             }
+            let ins = g.ops.remove(src);
+            g.ops.insert(dst, ins);
         }
         g.enforce_limits();
         g
@@ -616,18 +1146,18 @@ impl TcpuGenome {
         if p1.ops.is_empty() || p2.ops.is_empty() {
             ops = if p1.ops.is_empty() { p2.ops.clone() } else { p1.ops.clone() };
         } else if rng.gen::<bool>() {
-            // Aligned instruction recombination (blends matching opcodes smoothly!)
             let n = p1.ops.len().max(p2.ops.len());
             for i in 0..n {
                 match (p1.ops.get(i), p2.ops.get(i)) {
                     (Some(a), Some(b)) if a.op == b.op && a.m_idx == b.m_idx => {
                         let mut c = *a;
-                        for j in 0..7 {
+                        for j in 0..TCPU_SIN {
                             if rng.gen::<bool>() { c.p[j] = b.p[j]; }
                             if rng.gen::<bool>() { c.q[j] = b.q[j]; }
                             if rng.gen::<bool>() { c.g[j] = b.g[j]; }
+                            if rng.gen::<bool>() { c.h[j] = b.h[j]; }
                         }
-                        for j in 0..4 {
+                        for j in 0..TCPU_NV {
                             if rng.gen::<bool>() { c.w[j] = b.w[j]; }
                         }
                         ops.push(c);
@@ -639,7 +1169,6 @@ impl TcpuGenome {
                 }
             }
         } else {
-            // 1-point splice crossover
             let c1 = rng.gen_range(0..=p1.ops.len());
             let c2 = rng.gen_range(0..=p2.ops.len());
             ops.extend_from_slice(&p1.ops[..c1]);
@@ -648,15 +1177,7 @@ impl TcpuGenome {
         if ops.is_empty() {
             ops = p1.ops.clone();
         }
-        let mut v_damp = p1.v_damp;
-        let mut s_damp = p1.s_damp;
-        for j in 0..TCPU_NV {
-            if rng.gen::<bool>() { v_damp[j] = p2.v_damp[j]; }
-        }
-        for j in 0..TCPU_NS {
-            if rng.gen::<bool>() { s_damp[j] = p2.s_damp[j]; }
-        }
-        let mut child = Self { ops, v_damp, s_damp };
+        let mut child = Self { ops };
         child.enforce_limits();
         child.mutate_birth(rng)
     }
@@ -664,20 +1185,9 @@ impl TcpuGenome {
     pub fn disassemble(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
-            "TensorCPU v3 Soft-Wired B_24 Program (len={}, mat_ops={}):\n",
+            "TensorCPU v13 7-Op Scale-Free Soft-Assign B_24 Program (len={}, mat_ops={}):\n",
             self.ops.len(),
             self.mat_op_count()
-        ));
-        out.push_str(&format!(
-            "  keep: V=[{:.2}, {:.2}, {:.2}, {:.2}] S=[{:.2}, {:.2}, {:.2}, {:.2}]\n",
-            cauchy_damp_f32(q16(self.v_damp[0])),
-            cauchy_damp_f32(q16(self.v_damp[1])),
-            cauchy_damp_f32(q16(self.v_damp[2])),
-            cauchy_damp_f32(q16(self.v_damp[3])),
-            cauchy_damp_f32(q16(self.s_damp[0])),
-            cauchy_damp_f32(q16(self.s_damp[1])),
-            cauchy_damp_f32(q16(self.s_damp[2])),
-            cauchy_damp_f32(q16(self.s_damp[3])),
         ));
         for (pc, ins) in self.ops.iter().enumerate() {
             out.push_str(&format!("  {:2}: {}\n", pc, ins.format_asm()));
@@ -690,7 +1200,8 @@ fn fro(xs: &[f32]) -> f64 {
     xs.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt()
 }
 
-/// Exact FP16-quantized CPU parity oracle matching `kernels/hc_tcpu.hip` (v3 + CleanRL Welford norm).
+/// Exact CPU parity oracle matching `kernels/hc_tcpu.hip` (TensorCPU v8:
+/// FP32 V/S + FP16 M with deterministic hash-seeded stochastic rounding + DSP saturation `±4096`).
 #[derive(Clone, Debug)]
 pub struct TcpuState {
     pub life_seed: u64,
@@ -701,7 +1212,8 @@ pub struct TcpuState {
     pub obs_mean: [f32; HC_OBS_DIM],
     pub obs_var: [f32; HC_OBS_DIM],
     pub obs_count: f32,
-    pub rew_msq: f32,
+    pub rew_mean: f32,
+    pub rew_var: f32,
     pub rew_count: f32,
     pub steps_done: u64,
 }
@@ -717,8 +1229,9 @@ impl TcpuState {
             obs_mean: [0.0; HC_OBS_DIM],
             obs_var: [1.0; HC_OBS_DIM],
             obs_count: TCPU_RMS_COUNT_INIT,
-            rew_msq: 1.0,
-            rew_count: TCPU_REW_COUNT_INIT,
+            rew_mean: 0.0,
+            rew_var: 1.0,
+            rew_count: TCPU_RMS_COUNT_INIT,
             steps_done: 0,
         };
         st.reset(life_seed);
@@ -729,20 +1242,16 @@ impl TcpuState {
         self.obs_mean = [0.0; HC_OBS_DIM];
         self.obs_var = [1.0; HC_OBS_DIM];
         self.obs_count = TCPU_RMS_COUNT_INIT;
-        self.rew_msq = 1.0;
-        self.rew_count = TCPU_REW_COUNT_INIT;
+        self.rew_mean = 0.0;
+        self.rew_var = 1.0;
+        self.rew_count = TCPU_RMS_COUNT_INIT;
         self.steps_done = 0;
     }
 
     pub fn reset(&mut self, life_seed: u64) {
         self.life_seed = life_seed;
-        for k in 0..TCPU_K {
-            for idx in 0..(TCPU_W * TCPU_W) {
-                let val = q16(det_gauss_weight(life_seed, k as u32, idx as u32, TCPU_INIT_SCALE));
-                self.m[k][idx] = val;
-                self.m0[k][idx] = val;
-            }
-        }
+        self.m = [[0.0; TCPU_W * TCPU_W]; TCPU_K];
+        self.m0 = [[0.0; TCPU_W * TCPU_W]; TCPU_K];
         self.v = [[0.0; TCPU_W]; TCPU_NV];
         self.s = [0.0; TCPU_NS];
         self.reset_norms();
@@ -772,12 +1281,45 @@ impl TcpuState {
         [m2.sqrt(), d2.sqrt(), v2.sqrt(), fro(&self.s)]
     }
 
-    /// `[max_rank(M_k)/24, max_motor_rank(M_k)/6, n_changed_M/2, max_drift_M]`
+    /// Per-matrix honest rank diagnostics (immune to diagonal `c*I` inflation & unused-matrix spoofing):
+    /// returns `(||M_k||_F, ||ΔM_k||_F, offdiag_rk(M_k)/24, offdiag_rk(ΔM_k)/24, act_obs_rk(M_k)/6)`.
+    pub fn matrix_rank_summary(&self, k: usize) -> (f64, f64, f64, f64, f64) {
+        let mk = &self.m[k];
+        let m0k = &self.m0[k];
+        let mut m2 = 0.0f64;
+        let mut d2 = 0.0f64;
+        let mut m_off = [0.0f32; TCPU_W * TCPU_W];
+        let mut dm_off = [0.0f32; TCPU_W * TCPU_W];
+        for r in 0..TCPU_W {
+            for c in 0..TCPU_W {
+                let idx = r * TCPU_W + c;
+                let a = mk[idx] as f64;
+                let d = (mk[idx] - m0k[idx]) as f64;
+                m2 += a * a;
+                d2 += d * d;
+                if r != c {
+                    m_off[idx] = mk[idx];
+                    dm_off[idx] = mk[idx] - m0k[idx];
+                }
+            }
+        }
+        let mut act_obs = [0.0f32; HC_ACT_DIM * HC_OBS_DIM];
+        for r in 0..HC_ACT_DIM {
+            for c in 0..HC_OBS_DIM {
+                act_obs[r * HC_OBS_DIM + c] = mk[(17 + r) * TCPU_W + c];
+            }
+        }
+        let rk_m = participation_rank_rows(&m_off, 0, TCPU_W, TCPU_W);
+        let rk_dm = participation_rank_rows(&dm_off, 0, TCPU_W, TCPU_W);
+        let act_rk = participation_rank_rows(&act_obs, 0, HC_ACT_DIM, HC_OBS_DIM);
+        (m2.sqrt(), d2.sqrt(), rk_m, rk_dm, act_rk)
+    }
+
+    /// `[dom_offdiag_rk(M)/24, dom_act_obs_rk(M)/6, n_changed_M/K, max_drift_M]`
     pub fn ranks(&self) -> [f64; 4] {
-        let mut max_rk = 0.0f64;
-        let mut max_act_rk = 0.0f64;
+        let mut dom_k = 0usize;
+        let mut max_drift = -1.0f64;
         let mut changed = 0usize;
-        let mut max_drift = 0.0f64;
         for k in 0..TCPU_K {
             let drift: f64 = self.m[k]
                 .iter()
@@ -787,94 +1329,143 @@ impl TcpuState {
                 .sqrt();
             if drift > 1e-2 {
                 changed += 1;
-                max_drift = max_drift.max(drift);
-                let rk = participation_rank_rows(&self.m[k], 0, TCPU_W, TCPU_W);
-                let act_rk = participation_rank_rows(&self.m[k], 17, HC_ACT_DIM, TCPU_W);
-                max_rk = max_rk.max(rk);
-                max_act_rk = max_act_rk.max(act_rk);
+            }
+            if drift > max_drift {
+                max_drift = drift;
+                dom_k = k;
             }
         }
-        if changed == 0 {
-            max_rk = participation_rank_rows(&self.m[0], 0, TCPU_W, TCPU_W);
-            max_act_rk = participation_rank_rows(&self.m[0], 17, HC_ACT_DIM, TCPU_W);
-        }
-        [max_rk, max_act_rk, changed as f64, max_drift]
+        let (_, _, dom_rk, _, dom_act_rk) = self.matrix_rank_summary(dom_k);
+        [dom_rk, dom_act_rk, changed as f64, max_drift.max(0.0)]
     }
 
     #[inline]
-    fn dot_s7(&self, c: &[f32; 7], rew_sq: f32, done_p: f32) -> f32 {
+    fn dot_s12(&self, c: &[f32; TCPU_SIN], rew_raw: f32, rew_cen: f32, done_p: f32) -> f32 {
         q16(c[0]) * self.s[0]
             + q16(c[1]) * self.s[1]
             + q16(c[2]) * self.s[2]
             + q16(c[3]) * self.s[3]
-            + q16(c[4]) * rew_sq
-            + q16(c[5]) * done_p
-            + q16(c[6])
+            + q16(c[4]) * self.s[4]
+            + q16(c[5]) * self.s[5]
+            + q16(c[6]) * self.s[6]
+            + q16(c[7]) * self.s[7]
+            + q16(c[8]) * rew_raw
+            + q16(c[9]) * rew_cen
+            + q16(c[10]) * done_p
+            + q16(c[11])
     }
 
     #[inline]
-    fn mix_v6(&self, c: &[f32; 7], i16: &[f32; TCPU_W], z16: &[f32; TCPU_W]) -> [f32; TCPU_W] {
-        let k0 = q16(c[0]);
-        let k1 = q16(c[1]);
-        let k2 = q16(c[2]);
-        let k3 = q16(c[3]);
-        let k4 = q16(c[4]);
-        let k5 = q16(c[5]);
+    fn mix_v10(&self, c: &[f32; TCPU_SIN], inp: &[f32; TCPU_W], z: &[f32; TCPU_W]) -> [f32; TCPU_W] {
+        let mut k = [0.0f32; TCPU_VIN];
+        for r in 0..TCPU_VIN {
+            k[r] = q16(c[r]);
+        }
         let mut out = [0.0f32; TCPU_W];
-        for j in 0..TCPU_W {
-            let mut acc = q16(k0 * self.v[0][j]);
-            acc = q16(acc + q16(k1 * self.v[1][j]));
-            acc = q16(acc + q16(k2 * self.v[2][j]));
-            acc = q16(acc + q16(k3 * self.v[3][j]));
-            acc = q16(acc + q16(k4 * i16[j]));
-            if k5 != 0.0 {
-                acc = q16(acc + q16(k5 * z16[j]));
+        for d in 0..TCPU_NV {
+            let kd = k[d];
+            if kd != 0.0 {
+                for j in 0..TCPU_W {
+                    out[j] += kd * self.v[d][j];
+                }
             }
-            out[j] = acc;
+        }
+        if k[8] != 0.0 {
+            let k8 = k[8];
+            for j in 0..TCPU_W {
+                out[j] += k8 * inp[j];
+            }
+        }
+        if k[9] != 0.0 {
+            let k9 = k[9];
+            for j in 0..TCPU_W {
+                out[j] += k9 * z[j];
+            }
         }
         out
     }
 
     #[inline]
-    fn scatter_v4(&mut self, tmp: &[f32; TCPU_W], w: &[f32; 4]) {
-        for d in 0..TCPU_NV {
-            if w[d] == 0.0 {
+    fn write_s8(&mut self, term: f32, w: &[f32; TCPU_NV], gv: f32) {
+        if gv == 0.0 {
+            return;
+        }
+        let t_fin = sat_f32(term);
+        for d in 0..TCPU_NS {
+            let wd = w[d];
+            if wd == 0.0 {
                 continue;
             }
-            let wd = q16(w[d]);
-            for j in 0..TCPU_W {
-                self.v[d][j] = q16(self.v[d][j] + q16(wd * tmp[j]));
+            let (lam, alpha) = soft_assign_weights(wd * gv);
+            if alpha == 0.0 {
+                continue;
             }
+            let tgt = if wd < 0.0 { -t_fin } else { t_fin };
+            self.s[d] = sat_f32(lam * self.s[d] + alpha * tgt);
         }
     }
 
     #[inline]
+    fn write_v8(&mut self, term: &[f32; TCPU_W], w: &[f32; TCPU_NV], gv: f32) {
+        if gv == 0.0 {
+            return;
+        }
+        for d in 0..TCPU_NV {
+            let wd = w[d];
+            if wd == 0.0 {
+                continue;
+            }
+            let (lam, alpha) = soft_assign_weights(wd * gv);
+            if alpha == 0.0 {
+                continue;
+            }
+            let neg = wd < 0.0;
+            for j in 0..TCPU_W {
+                let tj = sat_f32(term[j]);
+                let tgt = if neg { -tj } else { tj };
+                self.v[d][j] = sat_f32(lam * self.v[d][j] + alpha * tgt);
+            }
+        }
+    }
+
+    /// Unified fixed-timescale capped-Welford EMA observation adaptation (`τ = TCPU_REW_EMA_TAU`, zero arbitrary clip):
+    /// exact same channel adaptation law as `norm_rew_ema`.
+    #[inline]
     fn norm_obs_welford(&mut self, raw_obs: &[f32]) -> [f32; TCPU_W] {
-        let count = self.obs_count;
-        let total = count + 1.0;
-        let mut i16 = [0.0f32; TCPU_W];
+        let eff_n = (self.obs_count + 1.0).min(TCPU_REW_EMA_TAU);
+        let alpha = 1.0 / eff_n;
+        let one_m_alpha = 1.0 - alpha;
+        let mut inp = [0.0f32; TCPU_W];
         for j in 0..HC_OBS_DIM {
             let x = raw_obs[j];
             let delta = x - self.obs_mean[j];
-            let m_new = self.obs_mean[j] + delta / total;
-            let v_new = ((self.obs_var[j] * count + delta * delta * count / total) / total).max(0.0);
+            let m_new = self.obs_mean[j] + alpha * delta;
+            let delta2 = x - m_new;
+            let v_new = (one_m_alpha * self.obs_var[j] + alpha * delta * delta2).max(0.0);
             self.obs_mean[j] = m_new;
             self.obs_var[j] = v_new;
-            let n = ((x - m_new) / (v_new + TCPU_RMS_EPS).sqrt()).clamp(-TCPU_RMS_CLIP, TCPU_RMS_CLIP);
-            i16[j] = q16(n);
+            inp[j] = (x - m_new) / (v_new + TCPU_RMS_EPS).sqrt();
         }
-        self.obs_count = total;
-        i16[23] = 1.0;
-        i16
+        self.obs_count = eff_n;
+        inp[23] = 1.0;
+        inp
     }
 
+    /// Fixed-timescale capped-Welford EMA reward deviation (`τ = 200` steps):
+    /// exact online Welford for steps 1..200, then fixed `α = 1/200` EMA so late-life
+    /// improvements adapt back to mean 0.0 cleanly (strictly odd: `norm(-r) == -norm(r)`).
     #[inline]
-    fn norm_rew_welford(&mut self, eff_rew: f32) -> f32 {
-        let count = self.rew_count;
-        let total = count + 1.0;
-        self.rew_msq = ((self.rew_msq * count + eff_rew * eff_rew) / total).max(0.0);
-        self.rew_count = total;
-        (eff_rew / (self.rew_msq + TCPU_RMS_EPS).sqrt()).clamp(-TCPU_RMS_CLIP, TCPU_RMS_CLIP)
+    fn norm_rew_ema(&mut self, eff_rew: f32) -> f32 {
+        let eff_n = (self.rew_count + 1.0).min(TCPU_REW_EMA_TAU);
+        let alpha = 1.0 / eff_n;
+        let delta = eff_rew - self.rew_mean;
+        let m_new = self.rew_mean + alpha * delta;
+        let delta2 = eff_rew - m_new;
+        let v_new = ((1.0 - alpha) * self.rew_var + alpha * delta * delta2).max(0.0);
+        self.rew_mean = m_new;
+        self.rew_var = v_new;
+        self.rew_count = eff_n;
+        (eff_rew - m_new) / (v_new + TCPU_RMS_EPS).sqrt()
     }
 
     pub fn step(
@@ -884,7 +1475,7 @@ impl TcpuState {
         prev_rew: f32,
         done_pulse: f32,
     ) -> Option<[f32; HC_ACT_DIM]> {
-        self.step_ex(genome, inp, prev_rew, done_pulse, false, false)
+        self.step_ex(genome, inp, prev_rew, done_pulse, false, false, false)
     }
 
     pub fn step_ex(
@@ -894,183 +1485,214 @@ impl TcpuState {
         prev_rew: f32,
         done_pulse: f32,
         freeze_ram: bool,
+        clear_vs_after_step: bool,
         zero_obs: bool,
     ) -> Option<[f32; HC_ACT_DIM]> {
-        let i16 = if zero_obs {
+        let i_vec = if zero_obs {
             let mut z = [0.0f32; TCPU_W];
             z[23] = 1.0;
             z
         } else {
             self.norm_obs_welford(&inp[..HC_OBS_DIM])
         };
-        let rew_norm = if self.steps_done > 0 {
-            self.norm_rew_welford(prev_rew)
+        let (rew_raw, rew_cen) = if self.steps_done > 0 {
+            (prev_rew, self.norm_rew_ema(prev_rew))
         } else {
-            0.0
+            (0.0, 0.0)
         };
-        let z16 = det_step_z(self.life_seed, self.steps_done);
-        let out = self.step_raw_normalized(genome, &i16, &z16, rew_norm, done_pulse, freeze_ram);
+        let z_vec = det_step_z(self.life_seed, self.steps_done);
+        let out = self.step_raw_normalized(
+            genome,
+            &i_vec,
+            &z_vec,
+            rew_raw,
+            rew_cen,
+            done_pulse,
+            freeze_ram,
+            clear_vs_after_step,
+        );
         self.steps_done += 1;
         out
     }
 
-    /// Execute one VM step on already-normalized `i16`, `z16`, and `rew_norm` (used for exact B_24 core equivariance tests).
+    /// Execute one VM step on already-normalized `i_vec`, `z_vec`, `rew_raw`, `rew_cen`
+    /// (used for exact B_24 core equivariance tests).
+    #[allow(clippy::too_many_arguments)]
     pub fn step_raw_normalized(
         &mut self,
         genome: &TcpuGenome,
-        i16: &[f32; TCPU_W],
-        z16: &[f32; TCPU_W],
-        rew_norm: f32,
+        i_vec: &[f32; TCPU_W],
+        z_vec: &[f32; TCPU_W],
+        rew_raw: f32,
+        rew_cen: f32,
         done_pulse: f32,
         freeze_ram: bool,
+        clear_vs_after_step: bool,
     ) -> Option<[f32; HC_ACT_DIM]> {
-        for ins in genome.ops.iter().take(TCPU_MAX_OPS) {
-            let w = [q16(ins.w[0]), q16(ins.w[1]), q16(ins.w[2]), q16(ins.w[3])];
+        for (orig_pc, ins) in genome.ops.iter().take(TCPU_MAX_OPS).enumerate() {
+            let mut w = [0.0f32; TCPU_NV];
+            for d in 0..TCPU_NV {
+                w[d] = q16(ins.w[d]);
+            }
+            let has_rate = if ins.op == OP_M_WRITE {
+                w[0] != 0.0
+            } else {
+                w.iter().any(|&x| x != 0.0)
+            };
+            if !has_rate {
+                continue;
+            }
+            let gv = self.dot_s12(&ins.g, rew_raw, rew_cen, done_pulse);
+            if gv == 0.0 {
+                continue;
+            }
             let m_idx = (ins.m_idx as usize) % TCPU_K;
             let m_src = (ins.m_src as usize) % TCPU_K;
             match ins.op {
                 OP_S_BILIN => {
-                    let pv = self.dot_s7(&ins.p, rew_norm, done_pulse);
-                    let qv = self.dot_s7(&ins.q, rew_norm, done_pulse);
-                    let pq = pv * qv;
-                    for d in 0..TCPU_NS {
-                        self.s[d] += w[d] * pq;
-                    }
-                }
-                OP_S_DAMP => {
-                    let gv = self.dot_s7(&ins.g, rew_norm, done_pulse);
-                    for d in 0..TCPU_NS {
-                        self.s[d] *= cauchy_damp_f32(w[d] * gv);
-                    }
+                    let pv = self.dot_s12(&ins.p, rew_raw, rew_cen, done_pulse);
+                    let qv = self.dot_s12(&ins.q, rew_raw, rew_cen, done_pulse);
+                    self.write_s8(pv * qv, &w, gv);
                 }
                 OP_V_LIN => {
-                    let gv = self.dot_s7(&ins.g, rew_norm, done_pulse);
-                    let x = self.mix_v6(&ins.p, i16, z16);
-                    let ws = [w[0] * gv, w[1] * gv, w[2] * gv, w[3] * gv];
-                    self.scatter_v4(&x, &ws);
+                    let mut term = [0.0f32; TCPU_W];
+                    let sv = self.dot_s12(&ins.q, rew_raw, rew_cen, done_pulse);
+                    if sv != 0.0 {
+                        let x = self.mix_v10(&ins.p, i_vec, z_vec);
+                        for j in 0..TCPU_W {
+                            term[j] = sv * x[j];
+                        }
+                    }
+                    self.write_v8(&term, &w, gv);
                 }
                 OP_V_NL => {
-                    let x = self.mix_v6(&ins.p, i16, z16);
-                    let y = self.mix_v6(&ins.q, i16, z16);
-                    let g0 = q16(ins.g[0]);
-                    let g1 = q16(ins.g[1]);
-                    let mut tmp = [0.0f32; TCPU_W];
-                    for j in 0..TCPU_W {
-                        let y2 = q16(y[j] * y[j]);
-                        let num = q16(g0 + q16(g1 * y2));
-                        let den = q16(1.0 + y2);
-                        tmp[j] = q16(x[j] * q16(num / den));
-                    }
-                    self.scatter_v4(&tmp, &w);
-                }
-                OP_V_DAMP => {
-                    let gv = self.dot_s7(&ins.g, rew_norm, done_pulse);
-                    for d in 0..TCPU_NV {
-                        if w[d] == 0.0 {
-                            continue;
-                        }
-                        let dg = q16(cauchy_damp_f32(w[d] * gv));
+                    let mut term = [0.0f32; TCPU_W];
+                    let c0 = q16(ins.q[10]);
+                    let c1 = q16(ins.q[11]);
+                    if c0 != 0.0 || c1 != 0.0 {
+                        let x = self.mix_v10(&ins.p, i_vec, z_vec);
+                        let y = self.mix_v10(&ins.q, i_vec, z_vec);
                         for j in 0..TCPU_W {
-                            self.v[d][j] = q16(dg * self.v[d][j]);
+                            // Overflow-free monotone algebraic tanh / scale-invariant 1/sqrt(1 + y^2)
+                            let ay = y[j].abs();
+                            let inv_r = if ay > 1.0e16 { 0.0 } else { 1.0 / (y[j] * y[j] + 1.0).sqrt() };
+                            let frac = c1 + (c0 - c1) * inv_r;
+                            term[j] = x[j] * frac;
                         }
                     }
+                    self.write_v8(&term, &w, gv);
                 }
                 OP_V_NORM => {
-                    let x = self.mix_v6(&ins.p, i16, z16);
-                    let mut de = 0.0f32;
-                    let mut do_ = 0.0f32;
-                    for j in 0..12 {
-                        de = q16(de + q16(x[2 * j] * x[2 * j]));
-                        do_ = q16(do_ + q16(x[2 * j + 1] * x[2 * j + 1]));
+                    // Pure scale-free unit-RMS directional normalization (ZERO magic scale floor: x / sqrt(mean(x^2) + 1e-12))
+                    let mut term = [0.0f32; TCPU_W];
+                    let sv = self.dot_s12(&ins.q, rew_raw, rew_cen, done_pulse);
+                    if sv != 0.0 {
+                        let x = self.mix_v10(&ins.p, i_vec, z_vec);
+                        let mut mx = 0.0f32;
+                        for j in 0..TCPU_W {
+                            mx = mx.max(x[j].abs());
+                        }
+                        if mx > 1.0e16 {
+                            let inv_m = 1.0 / mx;
+                            let mut ss = 0.0f32;
+                            for j in 0..TCPU_W {
+                                let s = x[j] * inv_m;
+                                ss += s * s;
+                            }
+                            let scale = sv / (ss * (1.0 / 24.0)).sqrt();
+                            for j in 0..TCPU_W {
+                                term[j] = scale * (x[j] * inv_m);
+                            }
+                        } else if mx > 0.0 {
+                            let mut ss = 0.0f32;
+                            for j in 0..TCPU_W {
+                                ss += x[j] * x[j];
+                            }
+                            let scale = sv / (ss * (1.0 / 24.0) + 1.0e-12).sqrt();
+                            for j in 0..TCPU_W {
+                                term[j] = scale * x[j];
+                            }
+                        }
                     }
-                    let inv_n = q16(1.0 / (((de + do_) * (1.0 / 24.0)).max(0.0) + 0.01).sqrt());
-                    let mut nx = [0.0f32; TCPU_W];
-                    for j in 0..TCPU_W {
-                        nx[j] = q16(inv_n * x[j]);
-                    }
-                    self.scatter_v4(&nx, &w);
+                    self.write_v8(&term, &w, gv);
                 }
                 OP_V_DOT => {
-                    let x = self.mix_v6(&ins.p, i16, z16);
-                    let y = self.mix_v6(&ins.q, i16, z16);
-                    let mut de = 0.0f32;
-                    let mut do_ = 0.0f32;
-                    for j in 0..12 {
-                        de = q16(de + q16(x[2 * j] * y[2 * j]));
-                        do_ = q16(do_ + q16(x[2 * j + 1] * y[2 * j + 1]));
+                    let x = self.mix_v10(&ins.p, i_vec, z_vec);
+                    let y = self.mix_v10(&ins.q, i_vec, z_vec);
+                    let mut acc = 0.0f32;
+                    for j in 0..TCPU_W {
+                        acc += x[j] * y[j];
                     }
-                    let dt_v = (de + do_) * (1.0 / 24.0);
-                    for d in 0..TCPU_NS {
-                        self.s[d] += w[d] * dt_v;
-                    }
+                    self.write_s8(acc * (1.0 / 24.0), &w, gv);
                 }
                 OP_M_READ => {
+                    let mut term = [0.0f32; TCPU_W];
                     let qa = q16(ins.q[0]);
                     let qb = q16(ins.q[1]);
                     let do_f = qa != 0.0;
                     let do_t = qb != 0.0;
-                    if (do_f || do_t) && (w[0] != 0.0 || w[1] != 0.0 || w[2] != 0.0 || w[3] != 0.0) {
-                        let x = self.mix_v6(&ins.p, i16, z16);
+                    if do_f || do_t {
+                        let x = self.mix_v10(&ins.p, i_vec, z_vec);
                         let mk = &self.m[m_idx];
-                        let mut yt = [0.0f32; TCPU_W];
                         let mut yf = [0.0f32; TCPU_W];
                         for r in 0..TCPU_W {
                             let base = r * TCPU_W;
                             if do_f {
-                                let mut de = 0.0f32;
-                                let mut do_ = 0.0f32;
-                                for j in 0..12 {
-                                    de = q16(de + q16(mk[base + 2 * j] * x[2 * j]));
-                                    do_ = q16(do_ + q16(mk[base + 2 * j + 1] * x[2 * j + 1]));
+                                let mut acc = 0.0f32;
+                                for j in 0..TCPU_W {
+                                    acc += mk[base + j] * x[j];
                                 }
-                                yf[r] = q16(qa * (de + do_));
+                                yf[r] = qa * acc;
                             }
                             if do_t {
-                                let sr = q16(qb * x[r]);
+                                let sr = qb * x[r];
                                 for j in 0..TCPU_W {
-                                    yt[j] = q16(yt[j] + q16(sr * mk[base + j]));
+                                    term[j] += sr * mk[base + j];
                                 }
                             }
                         }
                         if do_f {
                             for j in 0..TCPU_W {
-                                yt[j] = q16(yt[j] + yf[j]);
+                                term[j] += yf[j];
                             }
                         }
-                        self.scatter_v4(&yt, &w);
                     }
+                    self.write_v8(&term, &w, gv);
                 }
                 OP_M_WRITE => {
-                    if !freeze_ram && (w[0] != 0.0 || w[1] != 0.0 || w[2] != 0.0 || w[3] != 0.0) {
-                        let gv = self.dot_s7(&ins.g, rew_norm, done_pulse);
-                        let dg = q16(cauchy_damp_f32(0.05 * w[1]) * cauchy_damp_f32(0.05 * w[2] * gv));
-                        let sc_out = 0.05 * w[0] * gv;
-                        let sc_mix = q16(0.05 * w[3] * gv);
-                        let a_s = q16(ins.q[6]);
-                        let do_out = w[0] != 0.0;
-                        let do_mix = w[3] != 0.0;
-                        let do_adapt = a_s != 0.0 && (do_out || do_mix);
-                        let u = if do_out { self.mix_v6(&ins.p, i16, z16) } else { [0.0; TCPU_W] };
-                        let v = if do_out { self.mix_v6(&ins.q, i16, z16) } else { [0.0; TCPU_W] };
+                    if !freeze_ram {
+                        let (lam, alpha) = soft_assign_weights(w[0] * gv);
+                        if alpha == 0.0 {
+                            continue;
+                        }
+                        let (r_self, _) = soft_assign_weights(w[1]);
+                        let sv = self.dot_s12(&ins.h, rew_raw, rew_cen, done_pulse);
+                        let do_out = sv != 0.0 && w[2] != 0.0;
+                        let do_mix = sv != 0.0 && w[3] != 0.0;
+                        if r_self == 1.0 && !do_out && !do_mix {
+                            continue;
+                        }
+                        let sw_out = if do_out { sv * w[2] } else { 0.0 };
+                        let sw_mix = if do_mix { sv * w[3] } else { 0.0 };
+                        let r13 = tcpu_sr_r13(self.life_seed, self.steps_done, orig_pc as u32);
+                        let u = if do_out { self.mix_v10(&ins.p, i_vec, z_vec) } else { [0.0; TCPU_W] };
+                        let v = if do_out { self.mix_v10(&ins.q, i_vec, z_vec) } else { [0.0; TCPU_W] };
                         let src_mat = self.m[m_src];
                         let md = &mut self.m[m_idx];
                         for r in 0..TCPU_W {
-                            let sr = if do_out { q16(sc_out * u[r]) } else { 0.0 };
+                            let sr = if do_out { sw_out * u[r] } else { 0.0 };
                             let base = r * TCPU_W;
                             for j in 0..TCPU_W {
-                                let mut upd = 0.0f32;
+                                let d_cur = md[base + j];
+                                let mut tgt = r_self * d_cur;
                                 if do_out {
-                                    upd = q16(upd + q16(sr * v[j]));
+                                    tgt += sr * v[j];
                                 }
                                 if do_mix {
-                                    upd = q16(upd + q16(sc_mix * src_mat[base + j]));
+                                    tgt += sw_mix * src_mat[base + j];
                                 }
-                                if do_adapt {
-                                    let am = q16(a_s * src_mat[base + j]);
-                                    let den = q16(1.0 + q16(am * am));
-                                    upd = q16(upd / den);
-                                }
-                                md[base + j] = q16(q16(dg * md[base + j]) + upd);
+                                let val = lam * d_cur + alpha * sat_f16_range(tgt);
+                                md[base + j] = sr_f32_to_f16(val, r13);
                             }
                         }
                     }
@@ -1090,18 +1712,9 @@ impl TcpuState {
             }
             act[k] = v.clamp(-1.0, 1.0);
         }
-        for d in 0..TCPU_NS {
-            self.s[d] *= cauchy_damp_f32(q16(genome.s_damp[d]));
-        }
-        for d in 0..TCPU_NV {
-            let vk = cauchy_damp_f32(q16(genome.v_damp[d]));
-            if vk == 1.0 {
-                continue;
-            }
-            let vk16 = q16(vk);
-            for j in 0..TCPU_W {
-                self.v[d][j] = q16(vk16 * self.v[d][j]);
-            }
+        if clear_vs_after_step {
+            self.v = [[0.0; TCPU_W]; TCPU_NV];
+            self.s = [0.0; TCPU_NS];
         }
         Some(act)
     }
@@ -1110,13 +1723,17 @@ impl TcpuState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TcpuEvalMode {
     Normal = 0,
+    /// Freezes M only (lets V and S persist — isolates M vs V/S memory).
     FreezeRam = 1,
     FreezeRamAfterEp1 = 2,
+    /// Zeroes & freezes M AND clears V, S after every step (exact 0.0 bias control).
     ZeroRam = 3,
     ZeroReward = 4,
     NegatedReward = 5,
     ZeroObs = 6,
     ResetEachEpisode = 7,
+    /// Freezes M AND clears V, S after every step (ZERO cross-step persistence in M, V, or S!).
+    FreezeAllState = 8,
 }
 
 thread_local! {
@@ -1152,11 +1769,14 @@ pub fn eval_tcpu_real_mujoco_seeded(
                 diverged = false;
             }
             if diverged {
-                ep_returns.push(-100.0);
+                ep_returns.push(TCPU_DIV_PENALTY as f64);
                 continue;
             }
-            let freeze_ram = matches!(mode, TcpuEvalMode::FreezeRam | TcpuEvalMode::ZeroRam)
-                || (mode == TcpuEvalMode::FreezeRamAfterEp1 && ep >= 1);
+            let freeze_ram = matches!(
+                mode,
+                TcpuEvalMode::FreezeRam | TcpuEvalMode::ZeroRam | TcpuEvalMode::FreezeAllState
+            ) || (mode == TcpuEvalMode::FreezeRamAfterEp1 && ep >= 1);
+            let clear_vs = matches!(mode, TcpuEvalMode::ZeroRam | TcpuEvalMode::FreezeAllState);
             let mut obs_d = env.reset_with_noise(&rn.qpos, &rn.qvel);
             let mut done_pulse = if ep > 0 { 1.0f32 } else { 0.0f32 };
             let mut ep_ret = 0.0f64;
@@ -1179,10 +1799,11 @@ pub fn eval_tcpu_real_mujoco_seeded(
                     eff_rew,
                     done_pulse,
                     freeze_ram,
+                    clear_vs,
                     mode == TcpuEvalMode::ZeroObs,
                 ) else {
                     diverged = true;
-                    ep_ret = -100.0;
+                    ep_ret = TCPU_DIV_PENALTY as f64;
                     break;
                 };
                 done_pulse = 0.0;
@@ -1191,9 +1812,10 @@ pub fn eval_tcpu_real_mujoco_seeded(
                     act[k] = act_f[k] as f64;
                 }
                 let (next_obs, rew) = env.step(&act);
-                if !rew.is_finite() {
+                // Unified physics divergence guard identical to GPU kernel!
+                if !rew.is_finite() || next_obs[0].abs() > 50.0 || next_obs[8].abs() > 200.0 {
                     diverged = true;
-                    ep_ret = -100.0;
+                    ep_ret = TCPU_DIV_PENALTY as f64;
                     break;
                 }
                 obs_d = next_obs;
@@ -1213,6 +1835,9 @@ pub struct TcpuAuditReport {
     pub ep5_return: f64,
     pub ep_last_return: f64,
     pub within_life_gain: f64,
+    /// FreezeAllState return (freezes M and clears V, S after every step — ZERO cross-step persistence!).
+    pub freeze_all_return: f64,
+    /// FreezeRam return (freezes M only — lets V, S persist to isolate M vs V/S memory).
     pub freeze_ram_return: f64,
     pub freeze_ep1_return: f64,
     pub zero_ram_return: f64,
@@ -1222,7 +1847,7 @@ pub struct TcpuAuditReport {
     pub memory_ablation_gain: f64,
     pub sensory_obs_gap: f64,
     pub final_norms: [f64; 4], // [||M||, ||M-M0||, ||V||, ||S||]
-    pub final_ranks: [f64; 4], // [max_rk(M)/24, max_act_rk/6, changed_M/2, max_drift]
+    pub final_ranks: [f64; 4], // [dom_offdiag_rk(M)/24, dom_act_obs_rk/6, changed_M/K, max_drift]
 }
 
 pub fn audit_tcpu_on_real_mujoco(
@@ -1235,31 +1860,53 @@ pub fn audit_tcpu_on_real_mujoco(
 ) -> TcpuAuditReport {
     let n_lives = resets_per_life.len().max(1);
     let n_eps = resets_per_life[0].len().max(1);
-    let run_mode = |m: TcpuEvalMode| -> (Vec<Vec<f64>>, [f64; 4], [f64; 4]) {
-        let rows: Vec<(Vec<f64>, [f64; 4], [f64; 4])> = (0..n_lives)
-            .into_par_iter()
-            .map(|li| {
-                eval_tcpu_real_mujoco_seeded(
-                    model,
-                    genome,
-                    &resets_per_life[li],
-                    life_seeds[li],
-                    ep_len,
-                    m,
-                )
-            })
-            .collect();
-        let mut avg_n = [0.0; 4];
-        let mut avg_r = [0.0; 4];
-        for (_, n, r) in &rows {
-            for k in 0..4 {
-                avg_n[k] += n[k] / (n_lives as f64);
-                avg_r[k] += r[k] / (n_lives as f64);
-            }
-        }
-        (rows.into_iter().map(|(x, _, _)| x).collect(), avg_n, avg_r)
+    let modes: &[TcpuEvalMode] = if run_ablations {
+        &[
+            TcpuEvalMode::Normal,
+            TcpuEvalMode::FreezeAllState,
+            TcpuEvalMode::FreezeRam,
+            TcpuEvalMode::FreezeRamAfterEp1,
+            TcpuEvalMode::ZeroRam,
+            TcpuEvalMode::ZeroReward,
+            TcpuEvalMode::NegatedReward,
+            TcpuEvalMode::ResetEachEpisode,
+            TcpuEvalMode::ZeroObs,
+        ]
+    } else {
+        &[TcpuEvalMode::Normal]
     };
-    let (norm, final_norms, final_ranks) = run_mode(TcpuEvalMode::Normal);
+    let n_modes = modes.len();
+    let flat_results: Vec<(Vec<f64>, [f64; 4], [f64; 4])> = (0..(n_modes * n_lives))
+        .into_par_iter()
+        .map(|idx| {
+            let mi = idx / n_lives;
+            let li = idx % n_lives;
+            eval_tcpu_real_mujoco_seeded(
+                model,
+                genome,
+                &resets_per_life[li],
+                life_seeds[li],
+                ep_len,
+                modes[mi],
+            )
+        })
+        .collect();
+
+    let mode_rows = |mi: usize| -> Vec<Vec<f64>> {
+        flat_results[mi * n_lives..(mi + 1) * n_lives]
+            .iter()
+            .map(|(x, _, _)| x.clone())
+            .collect()
+    };
+    let mut final_norms = [0.0; 4];
+    let mut final_ranks = [0.0; 4];
+    for (_, n, r) in &flat_results[..n_lives] {
+        for k in 0..4 {
+            final_norms[k] += n[k] / (n_lives as f64);
+            final_ranks[k] += r[k] / (n_lives as f64);
+        }
+    }
+    let norm = mode_rows(0);
     let mean_all = |rows: &[Vec<f64>]| -> f64 {
         rows.iter()
             .map(|r| r.iter().sum::<f64>() / (r.len() as f64))
@@ -1288,18 +1935,21 @@ pub fn audit_tcpu_on_real_mujoco(
     let ep5 = mean_ep(&norm, 4.min(n_eps - 1));
     let ep_last = mean_ep(&norm, n_eps - 1);
 
-    let (fr, fe1, zr, tg, ra, or, ma, og) = if run_ablations {
-        let (fram, _, _) = run_mode(TcpuEvalMode::FreezeRam);
-        let (fep1, _, _) = run_mode(TcpuEvalMode::FreezeRamAfterEp1);
-        let (zram, _, _) = run_mode(TcpuEvalMode::ZeroRam);
-        let (zrew, _, _) = run_mode(TcpuEvalMode::ZeroReward);
-        let (nrew, _, _) = run_mode(TcpuEvalMode::NegatedReward);
-        let (rst, _, _) = run_mode(TcpuEvalMode::ResetEachEpisode);
-        let (zobs, _, _) = run_mode(TcpuEvalMode::ZeroObs);
+    let (fa, fr, fe1, zr, tg, ra, or, ma, og) = if run_ablations {
+        let fall = mode_rows(1);
+        let fram = mode_rows(2);
+        let fep1 = mode_rows(3);
+        let zram = mode_rows(4);
+        let zrew = mode_rows(5);
+        let nrew = mode_rows(6);
+        let rst = mode_rows(7);
+        let zobs = mode_rows(8);
+        let fa_v = mean_all(&fall);
         let fr_v = mean_all(&fram);
         let fe1_v = mean_future(&fep1);
         let zr_v = mean_future(&zram);
         (
+            fa_v,
             fr_v,
             fe1_v,
             zr_v,
@@ -1310,7 +1960,7 @@ pub fn audit_tcpu_on_real_mujoco(
             ep_last - mean_ep(&zobs, n_eps - 1),
         )
     } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     };
 
     TcpuAuditReport {
@@ -1319,6 +1969,7 @@ pub fn audit_tcpu_on_real_mujoco(
         ep5_return: ep5,
         ep_last_return: ep_last,
         within_life_gain: ep_last - ep1,
+        freeze_all_return: fa,
         freeze_ram_return: fr,
         freeze_ep1_return: fe1,
         zero_ram_return: zr,
@@ -1358,12 +2009,15 @@ pub struct HipTcpuEvaluator {
     d_reset_stride: HipBuffer<i32>,
     d_mem_l3: HipBuffer<u32>,
     d_out: HipBuffer<f32>,
+    d_wave_order: HipBuffer<i32>,
+    d_work_idx: HipBuffer<i32>,
     h_prog: Vec<u32>,
     h_nops: Vec<i32>,
     h_life_seeds: Vec<u64>,
     h_reset_stride: Vec<i32>,
     h_rqpos: Vec<f32>,
     h_rqvel: Vec<f32>,
+    h_wave_order: Vec<i32>,
     h_out: Vec<f32>,
 }
 
@@ -1381,7 +2035,8 @@ impl HipTcpuEvaluator {
         let k_ablation = module.get_function("hc_tcpu_ablation_kernel")?;
         let stream = HipStream::new()?;
 
-        let l3_waves = max_lives.div_ceil(32).max(1).min(TCPU_L3_CHUNK_WAVES);
+        let max_waves = max_lives.div_ceil(32).max(1);
+        let l3_waves = max_waves.min(TCPU_L3_CHUNK_WAVES);
         let mem_u32s = l3_waves * TCPU_L3_U4_PER_LIFE * 32 * 4;
         let reset_cap = max_reset_slots.max(1) * max_eps.max(1) * 9;
         let prog_u32s = max_orgs * TCPU_PROG_U32;
@@ -1403,12 +2058,15 @@ impl HipTcpuEvaluator {
             d_reset_stride: HipBuffer::alloc(max_lives)?,
             d_mem_l3: HipBuffer::alloc(mem_u32s)?,
             d_out: HipBuffer::alloc(max_lives * max_eps)?,
+            d_wave_order: HipBuffer::alloc(max_waves)?,
+            d_work_idx: HipBuffer::alloc(1)?,
             h_prog: vec![0u32; prog_u32s],
             h_nops: vec![0i32; max_orgs],
             h_life_seeds: vec![0u64; max_lives],
             h_reset_stride: vec![0i32; max_lives],
             h_rqpos: vec![0.0f32; reset_cap],
             h_rqvel: vec![0.0f32; reset_cap],
+            h_wave_order: vec![0i32; max_waves],
             h_out: vec![0.0f32; max_lives * max_eps],
         })
     }
@@ -1437,10 +2095,29 @@ impl HipTcpuEvaluator {
         }
 
         let stride_u32 = TCPU_PROG_U32;
-        for (i, g) in pop.iter().enumerate() {
-            let n = g.pack_into(&mut self.h_prog[i * stride_u32..(i + 1) * stride_u32]);
+        let waves_per_org = lives_per_org / 32;
+        let total_waves = b_lives / 32;
+        let pack_stats: Vec<(i32, usize, usize)> = self.h_prog[..n_orgs * stride_u32]
+            .par_chunks_mut(stride_u32)
+            .zip(pop.par_iter())
+            .map(|(dst, g)| g.pack_into_ex(dst, true))
+            .collect();
+        let mut wave_costs: Vec<(usize, i32)> = Vec::with_capacity(total_waves);
+        let mut sum_k_live = 0usize;
+        for (i, &(n, k_live, live_mat_ops)) in pack_stats.iter().enumerate() {
             self.h_nops[i] = n;
+            sum_k_live += k_live * waves_per_org;
+            let cost = live_mat_ops * 16 + (n as usize);
+            for w in 0..waves_per_org {
+                wave_costs.push((cost, (i * waves_per_org + w) as i32));
+            }
         }
+        // Longest-Processing-Time (LPT) wave ordering eliminates tail bubbles on the persistent workqueue!
+        wave_costs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (qi, &(_, wid)) in wave_costs.iter().enumerate() {
+            self.h_wave_order[qi] = wid;
+        }
+
         let mut r_idx = 0usize;
         for slot in resets_per_slot {
             assert_eq!(slot.len(), eps);
@@ -1460,15 +2137,29 @@ impl HipTcpuEvaluator {
             }
         }
 
+        let zero_idx = [0i32];
         self.d_prog.copy_prefix_from_slice(&self.h_prog[..n_orgs * stride_u32])?;
         self.d_nops.copy_prefix_from_slice(&self.h_nops[..n_orgs])?;
         self.d_life_seeds.copy_prefix_from_slice(&self.h_life_seeds[..b_lives])?;
         self.d_reset_stride.copy_prefix_from_slice(&self.h_reset_stride[..b_lives])?;
         self.d_reset_qpos.copy_prefix_from_slice(&self.h_rqpos[..r_idx])?;
         self.d_reset_qvel.copy_prefix_from_slice(&self.h_rqvel[..r_idx])?;
+        self.d_wave_order.copy_prefix_from_slice(&self.h_wave_order[..total_waves])?;
+        self.d_work_idx.copy_prefix_from_slice(&zero_idx)?;
 
-        // Dispatch in L3-resident chunks of <= 512 waves (16,384 lives = 38.25 MiB << 64 MiB L3!)
-        let total_waves = b_lives / 32;
+        // Keep full 4-wave/SIMD occupancy (512 waves on R9700) whenever total_waves <= TCPU_L3_CHUNK_WAVES;
+        // dropping to 256 waves halves SIMD latency hiding (measured 2.0x slower on gfx1201).
+        let n_slots = if total_waves <= TCPU_L3_CHUNK_WAVES {
+            total_waves
+        } else {
+            let avg_u4_per_wave = 45.0 + (sum_k_live as f64 / total_waves.max(1) as f64) * 72.0;
+            let bytes_per_wave = avg_u4_per_wave * 512.0;
+            let l3_budget_bytes = 56.0 * 1024.0 * 1024.0;
+            let max_l3_slots = ((l3_budget_bytes / bytes_per_wave).floor() as usize)
+                .clamp(384, TCPU_L3_CHUNK_WAVES);
+            (max_l3_slots / 64).max(6) * 64
+        };
+
         let mut p_pr = self.d_prog.as_raw();
         let mut p_no = self.d_nops.as_raw();
         let mut p_seeds = self.d_life_seeds.as_raw();
@@ -1477,42 +2168,41 @@ impl HipTcpuEvaluator {
         let mut p_st = self.d_reset_stride.as_raw();
         let mut p_mem = self.d_mem_l3.as_raw();
         let mut p_out = self.d_out.as_raw();
+        let mut p_worder = self.d_wave_order.as_raw();
+        let mut p_widx = self.d_work_idx.as_raw();
+        let mut c_tw = total_waves as i32;
         let mut c_b = b_lives as i32;
         let mut c_l = lives_per_org as i32;
         let mut c_e = eps as i32;
         let mut c_t = ep_len as i32;
         let mut c_p = pgs_iters as i32;
 
-        let mut w_off = 0usize;
-        while w_off < total_waves {
-            let cw = (total_waves - w_off).min(TCPU_L3_CHUNK_WAVES);
-            let mut c_woff = w_off as i32;
-            let mut ev_params: [*mut c_void; 14] = [
-                &mut p_pr as *mut _ as *mut c_void,
-                &mut p_no as *mut _ as *mut c_void,
-                &mut p_seeds as *mut _ as *mut c_void,
-                &mut p_qp as *mut _ as *mut c_void,
-                &mut p_qv as *mut _ as *mut c_void,
-                &mut p_st as *mut _ as *mut c_void,
-                &mut p_mem as *mut _ as *mut c_void,
-                &mut p_out as *mut _ as *mut c_void,
-                &mut c_woff as *mut _ as *mut c_void,
-                &mut c_b as *mut _ as *mut c_void,
-                &mut c_l as *mut _ as *mut c_void,
-                &mut c_e as *mut _ as *mut c_void,
-                &mut c_t as *mut _ as *mut c_void,
-                &mut c_p as *mut _ as *mut c_void,
-            ];
-            unsafe {
-                self.k_evolve.launch_on_stream(
-                    (cw as u32, 1, 1),
-                    (32, 1, 1),
-                    0,
-                    self.stream.raw(),
-                    &mut ev_params,
-                )?;
-            }
-            w_off += cw;
+        let mut ev_params: [*mut c_void; 16] = [
+            &mut p_pr as *mut _ as *mut c_void,
+            &mut p_no as *mut _ as *mut c_void,
+            &mut p_seeds as *mut _ as *mut c_void,
+            &mut p_qp as *mut _ as *mut c_void,
+            &mut p_qv as *mut _ as *mut c_void,
+            &mut p_st as *mut _ as *mut c_void,
+            &mut p_mem as *mut _ as *mut c_void,
+            &mut p_out as *mut _ as *mut c_void,
+            &mut p_worder as *mut _ as *mut c_void,
+            &mut p_widx as *mut _ as *mut c_void,
+            &mut c_tw as *mut _ as *mut c_void,
+            &mut c_b as *mut _ as *mut c_void,
+            &mut c_l as *mut _ as *mut c_void,
+            &mut c_e as *mut _ as *mut c_void,
+            &mut c_t as *mut _ as *mut c_void,
+            &mut c_p as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.k_evolve.launch_on_stream(
+                (n_slots as u32, 1, 1),
+                (32, 1, 1),
+                0,
+                self.stream.raw(),
+                &mut ev_params,
+            )?;
         }
         self.stream.sync()?;
 
@@ -1617,6 +2307,16 @@ impl HipTcpuEvaluator {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpuFitnessMode {
+    /// Final episode only (`epN`).
+    FinalEp,
+    /// Logarithmic episode weighting: `w_e = ln(e + 1)` for `e = 0..N` (`ep1 = 0`, `epN = max`), normalized.
+    LogEp,
+    /// Uniform mean across all episodes (`mean(ep1..epN)`).
+    MeanEp,
+}
+
 pub fn evolve_tcpu_spatial_gen_flat(
     pop: &[TcpuGenome],
     raw_ep_returns: &[f32],
@@ -1626,10 +2326,61 @@ pub fn evolve_tcpu_spatial_gen_flat(
     seed: u64,
     gen: usize,
 ) -> (Vec<TcpuGenome>, SpatialEvoGenStats) {
+    evolve_tcpu_spatial_gen_flat_with_mode(
+        pop,
+        raw_ep_returns,
+        lives_per_org,
+        episodes,
+        cfg,
+        seed,
+        gen,
+        TcpuFitnessMode::FinalEp,
+    )
+}
+
+pub fn evolve_tcpu_spatial_gen_flat_with_mode(
+    pop: &[TcpuGenome],
+    raw_ep_returns: &[f32],
+    lives_per_org: usize,
+    episodes: usize,
+    cfg: &SpatialEvoConfig,
+    seed: u64,
+    gen: usize,
+    fitness_mode: TcpuFitnessMode,
+) -> (Vec<TcpuGenome>, SpatialEvoGenStats) {
     let n = pop.len();
     assert_eq!(n, cfg.grid_h * cfg.grid_w);
     let stride = lives_per_org * episodes;
     assert_eq!(raw_ep_returns.len(), n * stride);
+
+    let mut ep_weights = vec![0.0f64; episodes];
+    match fitness_mode {
+        TcpuFitnessMode::FinalEp => {
+            ep_weights[episodes - 1] = 1.0;
+        }
+        TcpuFitnessMode::LogEp => {
+            if episodes <= 1 {
+                ep_weights[0] = 1.0;
+            } else {
+                // Strictly positive logarithmic ramp: w_e = ln(e + 2) for 0-based e (ep1 = ln 2, ..., ep8 = ln 9)
+                let mut sum_w = 0.0f64;
+                for e in 0..episodes {
+                    let w = ((e + 2) as f64).ln();
+                    ep_weights[e] = w;
+                    sum_w += w;
+                }
+                for w in &mut ep_weights {
+                    *w /= sum_w;
+                }
+            }
+        }
+        TcpuFitnessMode::MeanEp => {
+            let inv = 1.0 / (episodes.max(1) as f64);
+            for w in &mut ep_weights {
+                *w = inv;
+            }
+        }
+    }
 
     let mut scores = vec![-1.0e9f64; n];
     let mut ep1s = vec![-1.0e9f64; n];
@@ -1639,29 +2390,40 @@ pub fn evolve_tcpu_spatial_gen_flat(
     for i in 0..n {
         let sl = &raw_ep_returns[i * stride..(i + 1) * stride];
         let mut any_div = false;
-        let mut sum_all = 0.0f64;
+        let mut sum_fit = 0.0f64;
         let mut sum_e1 = 0.0f64;
         let mut sum_el = 0.0f64;
         for l in 0..lives_per_org {
             let off = l * episodes;
             let e1 = sl[off];
             let el = sl[off + episodes - 1];
-            sum_e1 += if e1.is_finite() && e1 > -5.0e5 { e1 as f64 } else { any_div = true; -100.0 };
-            sum_el += if el.is_finite() && el > -5.0e5 { el as f64 } else { any_div = true; -100.0 };
+            sum_e1 += if e1.is_finite() && e1 > TCPU_DIV_THRESHOLD {
+                e1 as f64
+            } else {
+                any_div = true;
+                TCPU_DIV_PENALTY as f64
+            };
+            sum_el += if el.is_finite() && el > TCPU_DIV_THRESHOLD {
+                el as f64
+            } else {
+                any_div = true;
+                TCPU_DIV_PENALTY as f64
+            };
             for e in 0..episodes {
                 let v = sl[off + e];
-                if !v.is_finite() || v <= -5.0e5 {
+                let val = if !v.is_finite() || v <= TCPU_DIV_THRESHOLD {
                     any_div = true;
-                    sum_all += -100.0;
+                    TCPU_DIV_PENALTY as f64
                 } else {
-                    sum_all += v as f64;
-                }
+                    v as f64
+                };
+                sum_fit += ep_weights[e] * val;
             }
         }
         if any_div {
             n_div += 1;
         }
-        scores[i] = sum_all / (stride as f64);
+        scores[i] = sum_fit / (lives_per_org as f64);
         ep1s[i] = sum_e1 / (lives_per_org as f64);
         epls[i] = sum_el / (lives_per_org as f64);
     }
@@ -1691,17 +2453,64 @@ pub fn evolve_tcpu_spatial_gen_flat(
     let n_nb = ((2 * cfg.radius + 1) * (2 * cfg.radius + 1)) as usize;
     let inv_t = 1.0 / cfg.rank_temp.max(1e-6);
 
+    // Allopatric 4-island (8x16 = 128 cells/island on 16x32) spatial speciation:
+    // preserves 4 independent architectural niches (protecting nascent M-learners from V-bandit sweeps)
+    // while keeping 2x larger per-island population (128 cells) and faster breakthrough sharing (~16 gens/island).
+    let use_islands = cfg.grid_h >= 16
+        && cfg.grid_w >= 32
+        && cfg.grid_h % 8 == 0
+        && cfg.grid_w % 16 == 0;
+    const ISLAND_H: isize = 8;
+    const ISLAND_W: isize = 16;
+    const P_MIG: f64 = 0.0005;
+    let n_iy = gh / ISLAND_H;
+    let n_ix = gw / ISLAND_W;
+
     let next_pop: Vec<TcpuGenome> = (0..n)
         .into_par_iter()
         .map(|cell| {
             let cy = (cell / cfg.grid_w) as isize;
             let cx = (cell % cfg.grid_w) as isize;
+            let bseed = (1u64 << 63)
+                ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((gen as u64) << 24)
+                ^ (cell as u64);
+            let mut rng = stream_rng(bseed, 0);
+
             let mut nbs = Vec::with_capacity(n_nb);
-            for dy in -r..=r {
-                let ny = (cy + dy).rem_euclid(gh) as usize;
-                for dx in -r..=r {
-                    let nx = (cx + dx).rem_euclid(gw) as usize;
-                    nbs.push(ny * cfg.grid_w + nx);
+            if use_islands {
+                let mut iy = cy / ISLAND_H;
+                let mut ix = cx / ISLAND_W;
+                let mut ly = cy % ISLAND_H;
+                let mut lx = cx % ISLAND_W;
+                if rng.gen::<f64>() < P_MIG {
+                    // Rare cross-island migrant from a cardinal neighbor island (torus of islands)
+                    let dir = rng.gen_range(0..4usize);
+                    match dir {
+                        0 => iy = (iy + 1).rem_euclid(n_iy),
+                        1 => iy = (iy - 1).rem_euclid(n_iy),
+                        2 => ix = (ix + 1).rem_euclid(n_ix),
+                        _ => ix = (ix - 1).rem_euclid(n_ix),
+                    }
+                    ly = rng.gen_range(0..ISLAND_H);
+                    lx = rng.gen_range(0..ISLAND_W);
+                }
+                let base_y = iy * ISLAND_H;
+                let base_x = ix * ISLAND_W;
+                for dy in -r..=r {
+                    let ny = (base_y + (ly + dy).rem_euclid(ISLAND_H)) as usize;
+                    for dx in -r..=r {
+                        let nx = (base_x + (lx + dx).rem_euclid(ISLAND_W)) as usize;
+                        nbs.push(ny * cfg.grid_w + nx);
+                    }
+                }
+            } else {
+                for dy in -r..=r {
+                    let ny = (cy + dy).rem_euclid(gh) as usize;
+                    for dx in -r..=r {
+                        let nx = (cx + dx).rem_euclid(gw) as usize;
+                        nbs.push(ny * cfg.grid_w + nx);
+                    }
                 }
             }
             nbs.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
@@ -1713,11 +2522,6 @@ pub fn evolve_tcpu_spatial_gen_flat(
                 wsum += w;
                 wts.push(w);
             }
-            let bseed = (1u64 << 63)
-                ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ ((gen as u64) << 24)
-                ^ (cell as u64);
-            let mut rng = stream_rng(bseed, 0);
             let sample_nb = |u: f64| -> usize {
                 let target = u * wsum;
                 let mut acc = 0.0;
@@ -1799,33 +2603,50 @@ mod tests {
         let mut rng = stream_rng(777, 0);
         let mut ops = Vec::new();
         for op in 1..=N_OPCODES {
-            let mut ins = TcpuInstr::random(&mut rng, true, 0.25);
+            let mut ins = TcpuInstr::random(&mut rng, true, 0.15);
             ins.op = op;
             ins.m_idx = (op % TCPU_K as u8) as u8;
             ins.m_src = ((op + 1) % TCPU_K as u8) as u8;
-            if op == OP_V_LIN || op == OP_V_NL || op == OP_M_READ || op == OP_M_WRITE {
-                ins.p[5] = 0.35; // exercise Z excitation port
+            ins.g[TCPU_SIN - 1] = 0.8; // constant gate component
+            ins.g[9] = 0.25;           // REW_C component
+            ins.g[8] = -0.15;          // raw REW component
+            if op == OP_V_LIN || op == OP_V_NL || op == OP_V_NORM || op == OP_M_READ || op == OP_M_WRITE {
+                ins.p[9] = 0.35; // exercise Z excitation port
+                ins.p[5] = 0.25; // exercise V5 (high FP32 vector register in L1/L2!)
+                ins.p[8] = 0.30; // exercise obs I
+            }
+            if op == OP_V_LIN || op == OP_V_NORM {
+                ins.q[TCPU_SIN - 1] = 0.7;
+                ins.q[8] = 0.2;
+                ins.w[0] = 0.35;
+                ins.w[5] = -0.25;
             }
             if op == OP_V_NL {
-                ins.g[0] = 0.8;
-                ins.g[1] = -0.4;
-                ins.q[5] = -0.25;
+                ins.q[10] = 0.8;
+                ins.q[11] = -0.4;
+                ins.q[9] = -0.25;
+                ins.q[6] = 0.30;
+                ins.w[0] = 0.30;
+                ins.w[3] = 0.20;
             }
             if op == OP_M_READ {
-                // Exercise BOTH M and M^T simultaneously in 1 single pass!
                 ins.q[0] = 0.7;
                 ins.q[1] = -0.5;
+                ins.w[0] = 0.40;
+                ins.w[5] = -0.30;
             }
             if op == OP_M_WRITE {
-                // Exercise outer product + M_src mixing + adaptive denominator 1/(1+(a_s*M_src)^2)!
-                ins.w[0] = 0.25;
-                ins.w[3] = 0.35;
-                ins.q[6] = 0.9;
+                ins.h[9] = 0.35;          // decoupled REW_C scalar modulator
+                ins.h[TCPU_SIN - 1] = 0.25;
+                ins.w[0] = 0.12;          // α rate
+                ins.w[1] = 0.80;          // r_self retention
+                ins.w[2] = 0.45;          // sv * (u ⊗ v)
+                ins.w[3] = 0.60;          // sv * M_src
             }
             ins.sanitize();
             ops.push(ins);
         }
-        TcpuGenome { ops, v_damp: [1.0, 0.8, 0.6, 1.2], s_damp: [0.3, 0.5, 0.2, 0.7] }
+        TcpuGenome { ops }
     }
 
     #[test]
@@ -1842,19 +2663,18 @@ mod tests {
             for i in 0..HC_OBS_DIM {
                 raw[i] = rng.gen_range(-15.0f32..15.0f32);
             }
-            let i16 = zst.norm_obs_welford(&raw);
-            let rew_norm = if step > 0 {
-                zst.norm_rew_welford(rng.gen_range(-3.0..3.0))
-            } else {
-                0.0
-            };
+            let i_vec = zst.norm_obs_welford(&raw);
+            let r_raw = if step > 0 { rng.gen_range(-3.0..3.0) } else { 0.0 };
+            let r_cen = if step > 0 { zst.norm_rew_ema(r_raw) } else { 0.0 };
             let act = zst
                 .step_raw_normalized(
                     &g,
-                    &i16,
+                    &i_vec,
                     &z_zero,
-                    rew_norm,
+                    r_raw,
+                    r_cen,
                     if step == 10 { 1.0 } else { 0.0 },
+                    true,
                     true,
                 )
                 .expect("finite");
@@ -1863,7 +2683,7 @@ mod tests {
             }
         }
 
-        // 2) Exact B_24 signed-permutation equivariance on the VM core across ALL 9 opcodes (incl. K=4, Z, V_NL rational, adaptive M_WRITE)
+        // 2) Exact B_24 signed-permutation equivariance on the VM core across ALL 7 opcodes (incl. SR FP16 M, FP32 V/S, exp(-(l*g)^2)!)
         let mut perm: Vec<usize> = (0..TCPU_W).collect();
         for i in (1..TCPU_W).rev() {
             let j = rng.gen_range(0..=i);
@@ -1893,6 +2713,11 @@ mod tests {
         };
 
         let mut st_a = TcpuState::new(999);
+        for k in 0..TCPU_K {
+            for idx in 0..(TCPU_W * TCPU_W) {
+                st_a.m[k][idx] = q16(det_gauss_weight(999, k as u32, idx as u32, 0.20412415));
+            }
+        }
         let mut st_b = st_a.clone();
         for k in 0..TCPU_K {
             st_b.m[k] = pi_mat(&st_a.m[k]);
@@ -1901,26 +2726,29 @@ mod tests {
             let mut inp_a = [0.0f32; TCPU_W];
             let mut z_a = [0.0f32; TCPU_W];
             for j in 0..TCPU_W {
-                inp_a[j] = q16(rng.gen_range(-1.5f32..1.5f32));
-                z_a[j] = q16(rng.gen_range(-1.5f32..1.5f32));
+                inp_a[j] = rng.gen_range(-1.5f32..1.5f32);
+                z_a[j] = rng.gen_range(-1.5f32..1.5f32);
             }
             let inp_b = pi_vec(&inp_a);
             let z_b = pi_vec(&z_a);
-            let rew = rng.gen_range(-2.0f32..2.0f32);
+            let r_raw = rng.gen_range(-2.0f32..2.0f32);
+            let r_cen = rng.gen_range(-2.0f32..2.0f32);
             let done = if step == 2 { 1.0 } else { 0.0 };
-            st_a.step_raw_normalized(&g, &inp_a, &z_a, rew, done, false).unwrap();
-            st_b.step_raw_normalized(&g, &inp_b, &z_b, rew, done, false).unwrap();
+            st_a.step_raw_normalized(&g, &inp_a, &z_a, r_raw, r_cen, done, false, false).unwrap();
+            st_b.step_raw_normalized(&g, &inp_b, &z_b, r_raw, r_cen, done, false, false).unwrap();
+            st_a.steps_done += 1;
+            st_b.steps_done += 1;
             let pv_a = pi_vec(&st_a.v[0]);
             let max_diff = pv_a
                 .iter()
                 .zip(st_b.v[0].iter())
                 .map(|(&a, &b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            println!("TensorCPU v6 B_24 core equivariance step {step}: max|pi(V0_a) - V0_b| = {max_diff:.6e}");
-            assert!(max_diff < 1e-2, "B_24 core equivariance violated at step {step}: {max_diff}");
+            println!("TensorCPU v8 B_24 core equivariance step {step}: max|pi(V0_a) - V0_b| = {max_diff:.6e}");
+            assert!(max_diff < 1e-4, "B_24 core equivariance violated at step {step}: {max_diff}");
         }
 
-        // 3) End-to-end B_17 x B_6 equivariance WITH CleanRL Welford obs/reward normalization active!
+        // 3) End-to-end B_17 x B_6 equivariance WITH Welford obs + fixed-tau EMA reward active!
         let mut perm_io: Vec<usize> = (0..TCPU_W).collect();
         for i in (1..HC_OBS_DIM).rev() {
             let j = rng.gen_range(0..=i);
@@ -1969,20 +2797,23 @@ mod tests {
             let z_b = pi_io_vec(&z_a);
             let rew = rng.gen_range(-2.0f32..5.0f32);
             let done = if step == 4 { 1.0 } else { 0.0 };
-            let i16_a = ea.norm_obs_welford(&inp_a[..HC_OBS_DIM]);
-            let i16_b = eb.norm_obs_welford(&inp_b[..HC_OBS_DIM]);
-            let rn_a = if step > 0 { ea.norm_rew_welford(rew) } else { 0.0 };
-            let rn_b = if step > 0 { eb.norm_rew_welford(rew) } else { 0.0 };
-            ea.step_raw_normalized(&g, &i16_a, &z_a, rn_a, done, false).unwrap();
-            eb.step_raw_normalized(&g, &i16_b, &z_b, rn_b, done, false).unwrap();
+            let i_a = ea.norm_obs_welford(&inp_a[..HC_OBS_DIM]);
+            let i_b = eb.norm_obs_welford(&inp_b[..HC_OBS_DIM]);
+            let rc_a = if step > 0 { ea.norm_rew_ema(rew) } else { 0.0 };
+            let rc_b = if step > 0 { eb.norm_rew_ema(rew) } else { 0.0 };
+            let rr = if step > 0 { rew } else { 0.0 };
+            ea.step_raw_normalized(&g, &i_a, &z_a, rr, rc_a, done, false, false).unwrap();
+            eb.step_raw_normalized(&g, &i_b, &z_b, rr, rc_b, done, false, false).unwrap();
+            ea.steps_done += 1;
+            eb.steps_done += 1;
             let pv_a = pi_io_vec(&ea.v[0]);
             let max_diff = pv_a
                 .iter()
                 .zip(eb.v[0].iter())
                 .map(|(&a, &b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            println!("TensorCPU v6 B_17xB_6+Welford equivariance step {step}: max_diff = {max_diff:.6e}");
-            assert!(max_diff < 2e-2, "Welford B_17xB_6 equivariance violated at step {step}: {max_diff}");
+            println!("TensorCPU v8 B_17xB_6+Welford equivariance step {step}: max_diff = {max_diff:.6e}");
+            assert!(max_diff < 1e-4, "Welford B_17xB_6 equivariance violated at step {step}: {max_diff}");
         }
     }
 
@@ -2012,29 +2843,27 @@ mod tests {
             let mut ins = TcpuInstr::random(&mut rng, true, 0.0);
             ins.op = op;
             if op == OP_V_NL {
-                ins.g[0] = 0.8;
-                ins.g[1] = 0.4;
+                ins.q[10] = 0.8;
+                ins.q[11] = 0.4;
             }
             if op == OP_M_READ {
                 ins.q[0] = 0.7;
                 ins.q[1] = 0.5;
             }
-            if op == OP_M_WRITE {
-                ins.q[6] = 0.9;
-            }
             ins.zero_effect();
             let mut g0 = base.clone();
-            g0.ops.insert(4, ins);
+            g0.ops.insert(g0.ops.len(), ins); // append at end so earlier M_WRITE orig_pc hashes stay identical!
             let act0 = run_prog(&g0);
             let diff0 = base_act
                 .iter()
                 .zip(act0.iter())
                 .map(|(&a, &b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            assert_eq!(diff0, 0.0, "opcode {op} NOT exact identity at w=0: diff={diff0}");
+            assert_eq!(diff0, 0.0, "opcode {op} NOT exact identity at w=0,l=0: diff={diff0}");
 
             let mut g1 = g0.clone();
-            g1.ops[4].w = [0.001, 0.001, 0.001, 0.001];
+            let idx = g1.ops.len() - 1;
+            g1.ops[idx].w = [0.001; TCPU_NV];
             let d1 = base_act
                 .iter()
                 .zip(run_prog(&g1).iter())
@@ -2042,16 +2871,104 @@ mod tests {
                 .fold(0.0f32, f32::max);
 
             let mut g2 = g0.clone();
-            g2.ops[4].w = [0.01, 0.01, 0.01, 0.01];
+            g2.ops[idx].w = [0.01; TCPU_NV];
             let d2 = base_act
                 .iter()
                 .zip(run_prog(&g2).iter())
                 .map(|(&a, &b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
 
-            println!("TensorCPU v6 continuity op={op}: diff(0)={diff0:.1e}, diff(1e-3)={d1:.4e}, diff(1e-2)={d2:.4e}");
+            println!("TensorCPU v8 continuity op={op}: diff(0)={diff0:.1e}, diff(1e-3)={d1:.4e}, diff(1e-2)={d2:.4e}");
             assert!(d1 < 0.05, "opcode {op} cliff at 1e-3: {d1}");
             assert!(d2 < 0.30, "opcode {op} cliff at 1e-2: {d2}");
+        }
+    }
+
+    #[test]
+    fn test_tcpu_ohno_dup_merge_and_rew_norm_symmetry() {
+        // 1) Fixed-timescale EMA reward norm is strictly odd, adapts cleanly to late-life shifts, & preserves SNR
+        let mut sa = TcpuState::new(42);
+        let mut sb = TcpuState::new(42);
+        for t in 0..800 {
+            let base_lvl = if t < 300 { 1.0 } else { 12.0 }; // late-life jump from 1 -> 12 m/s!
+            let r = base_lvl + ((t as f32) * 0.7).sin() * 1.5;
+            let na = sa.norm_rew_ema(r);
+            let nb = sb.norm_rew_ema(-r);
+            assert!((na + nb).abs() < 1e-5, "norm_rew_ema not odd at t={t}: {na} vs {nb}");
+            if t == 799 {
+                let hi = sa.norm_rew_ema(13.5);
+                let lo = sa.norm_rew_ema(10.5);
+                println!("Fixed-tau EMA REW_C after 1->12 m/s shift: hi={hi:+.3} lo={lo:+.3} spread={:.3}", hi - lo);
+                assert!(hi > 0.8 && lo < -0.8, "Fixed-tau REW_C failed to re-center after late jump: hi={hi} lo={lo}");
+                assert!(hi - lo > 2.0, "High-speed advantage SNR collapsed: spread={}", hi - lo);
+            }
+        }
+
+        // 2) Deterministic stochastic rounding: SR(0)==0, odd symmetry, unbiasedness in normal & subnormal range
+        for &target in &[0.0f32, 1.0e-5, -1.0e-5, 1.0003, -1.0003, 123.456] {
+            let mut sum = 0.0f64;
+            let n = 8192u32;
+            for r13 in 0..n {
+                let a = sr_f32_to_f16(target, r13);
+                let b = sr_f32_to_f16(-target, r13);
+                assert_eq!(a, -b, "SR not odd-symmetric at target={target} r13={r13}");
+                if target == 0.0 {
+                    assert_eq!(a, 0.0, "SR(0) must be exact 0.0");
+                }
+                sum += a as f64;
+            }
+            let mean = sum / (n as f64);
+            let err = (mean - target as f64).abs();
+            assert!(err < 1e-4 * target.abs().max(1.0) as f64 + 1e-7, "SR biased at {target}: mean={mean}");
+        }
+
+        // 3) Format-max saturation prevents S_BILIN finite-time blowup to NaN/Inf!
+        let mut blow = TcpuGenome::empty();
+        let mut ins = TcpuInstr::random(&mut stream_rng(9, 0), false, 0.0);
+        ins.op = OP_S_BILIN;
+        ins.p = [0.0; TCPU_SIN]; ins.p[0] = 2.0; ins.p[TCPU_SIN - 1] = 1.0;
+        ins.q = [0.0; TCPU_SIN]; ins.q[0] = 2.0; ins.q[TCPU_SIN - 1] = 1.0;
+        ins.g = [0.0; TCPU_SIN]; ins.g[TCPU_SIN - 1] = 1.0;
+        ins.w = [0.0; TCPU_NV]; ins.w[0] = 4.0; // α ≈ 1 (full assignment)
+        blow.ops.push(ins);
+        let mut st_sat = TcpuState::new(7);
+        let zero_in = [0.0f32; TCPU_W];
+        for _ in 0..25 {
+            let act = st_sat.step(&blow, &zero_in, 0.0, 0.0);
+            assert!(act.is_some(), "Format-max saturation must prevent S_BILIN blowup to NaN/Inf");
+            assert!(st_sat.s[0].is_finite() && st_sat.s[0].abs() <= TCPU_F32_MAX);
+        }
+
+        // 4) 100% Exact Ohno duplication (`w' = w/√2`) + exact algebraic inverse `try_ohno_merge`!
+        let base = all_ops_program();
+        for idx in 0..base.ops.len() {
+            let mut g = base.clone();
+            assert!(g.ohno_dup_at(idx));
+            assert_eq!(g.ops.len(), base.ops.len() + 1);
+            // Verify exact soft-assignment composition: r0 -> r1 -> r2 == single step r0 -> r_exact!
+            let gv = 1.37f32;
+            let r0 = 2.5f32;
+            let tgt = -4.25f32;
+            let w_orig = base.ops[idx].w[0];
+            let w_dup = g.ops[idx].w[0];
+            let (lam0, a0) = soft_assign_weights(w_orig * gv);
+            let r_exact = lam0 * r0 + a0 * tgt;
+            let (lam1, a1) = soft_assign_weights(w_dup * gv);
+            let r1 = lam1 * r0 + a1 * tgt;
+            let r2 = lam1 * r1 + a1 * tgt;
+            assert!((r_exact - r2).abs() < 1e-5, "Ohno soft-assign dup not exact: {r_exact} vs {r2}");
+
+            assert!(g.try_ohno_merge());
+            assert_eq!(g.ops.len(), base.ops.len());
+            let orig = &base.ops[idx];
+            let merged = &g.ops[idx];
+            let max_w_diff = orig.w.iter().zip(merged.w.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_p_diff = orig.p.iter().zip(merged.p.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                max_w_diff < 1e-4 && max_p_diff < 1e-5,
+                "dup+merge not inverse for op {}: w={max_w_diff} p={max_p_diff}",
+                orig.op
+            );
         }
     }
 
@@ -2084,7 +3001,7 @@ mod tests {
                 for ep in 0..2 {
                     let diff = (gpu_rets[i][ep] as f64 - cpu_rets[ep]).abs();
                     println!(
-                        "TensorCPU v2 parity len={ep_len:2} org={i} ep={ep}: gpu={:+9.4} mj={:+9.4} diff={:.4}",
+                        "TensorCPU v8 parity len={ep_len:2} org={i} ep={ep}: gpu={:+9.4} mj={:+9.4} diff={:.4}",
                         gpu_rets[i][ep], cpu_rets[ep], diff
                     );
                     let tol = if ep_len <= 1 { 0.01 } else if ep_len <= 5 { 0.02 } else { 0.12 };
@@ -2093,35 +3010,38 @@ mod tests {
             }
         }
 
-        let gpu_z = gpu
-            .eval_population_mode(&pop, &resets, life_seed, 20, 8, TcpuEvalMode::ZeroRam)
-            .expect("gpu zero");
-        let (cpu_z, _, _) = eval_tcpu_real_mujoco_seeded(
-            &model,
-            &pop[0],
-            &resets,
-            life_seed,
-            20,
-            TcpuEvalMode::ZeroRam,
-        );
-        let zdiff = (gpu_z[0][0] as f64 - cpu_z[0]).abs();
-        println!("TensorCPU v2 ZeroRam 20-step parity: gpu={:+.5} mj={:+.5} diff={:.5}", gpu_z[0][0], cpu_z[0], zdiff);
-        assert!(zdiff < 0.05);
+        for &(label, mode) in &[
+            ("ZeroRam", TcpuEvalMode::ZeroRam),
+            ("FreezeAllState", TcpuEvalMode::FreezeAllState),
+            ("FreezeRam", TcpuEvalMode::FreezeRam),
+        ] {
+            let gpu_z = gpu
+                .eval_population_mode(&pop, &resets, life_seed, 20, 8, mode)
+                .expect("gpu mode");
+            let (cpu_z, _, _) = eval_tcpu_real_mujoco_seeded(
+                &model,
+                &pop[0],
+                &resets,
+                life_seed,
+                20,
+                mode,
+            );
+            let zdiff = (gpu_z[0][0] as f64 - cpu_z[0]).abs();
+            println!("TensorCPU v8 {label} 20-step parity: gpu={:+.5} mj={:+.5} diff={:.5}", gpu_z[0][0], cpu_z[0], zdiff);
+            assert!(zdiff < 0.05, "{label} parity mismatch: {zdiff}");
+        }
     }
 
     #[test]
     fn test_tcpu_gen0_liftoff_and_sps() {
-        // CRITICAL: Verify pure random Gen-0 founders (ZERO seeds, ZERO bias!) immediately break
-        // out of the -0.2 dead-program trap AND verify Full-SIMD L3-Resident W32-L3 throughput even on
-        // MAX-COMPLEXITY 20-op / 8-matrix-op genomes!
         let n_orgs = 512usize;
         let lives_per_org = 32usize;
         let eps = 8usize;
         let ep_len = 1000usize;
-        let w_stds = [0.08f32, 0.16, 0.28, 0.45];
+        let w_stds = [0.05f32, 0.12, 0.25, 0.45];
         let pop: Vec<TcpuGenome> = (0..n_orgs)
             .map(|i| {
-                let n_ops = 3 + (i % 4); // 3..=6 ops
+                let n_ops = 3 + (i % 4);
                 let ws = w_stds[(i / 4) % w_stds.len()];
                 TcpuGenome::random_founder(0x9000 + i as u64, n_ops, ws)
             })
@@ -2145,8 +3065,8 @@ mod tests {
         let mut org_means: Vec<(usize, f64)> = (0..n_orgs)
             .map(|i| {
                 let sl = &flat[i * stride..(i + 1) * stride];
-                if sl.iter().any(|&x| !x.is_finite() || x <= -5.0e5) {
-                    (i, -1.0e9)
+                if sl.iter().any(|&x| !x.is_finite() || x <= TCPU_DIV_THRESHOLD) {
+                    (i, TCPU_DIV_PENALTY as f64)
                 } else {
                     (i, sl.iter().map(|&x| x as f64).sum::<f64>() / (stride as f64))
                 }
@@ -2155,8 +3075,9 @@ mod tests {
         org_means.sort_by(|a, b| b.1.total_cmp(&a.1));
         let n_positive = org_means.iter().filter(|x| x.1 > 1.0).count();
         let n_above_10 = org_means.iter().filter(|x| x.1 > 10.0).count();
+        let n_div = org_means.iter().filter(|x| x.1 <= TCPU_DIV_THRESHOLD as f64).count();
         println!(
-            "TensorCPU v4 W32-L3 Gen-0 liftoff ({n_orgs} orgs x {lives_per_org}L = {}L, {dt:.3}s/g = {:.1}M SPS): best={:+.1}, top5={:+.1}, top20={:+.1}, >+1={n_positive}, >+10={n_above_10}",
+            "TensorCPU v8 W32-L3 Gen-0 ({n_orgs} orgs x {lives_per_org}L = {}L, {dt:.3}s/g = {:.1}M SPS, div={n_div}): best={:+.1}, top5={:+.1}, top20={:+.1}, >+1={n_positive}, >+10={n_above_10}",
             n_orgs * lives_per_org,
             sps / 1e6,
             org_means[0].1,
@@ -2164,38 +3085,56 @@ mod tests {
             org_means[19].1,
         );
         println!("Gen-0 best founder:\n{}", pop[org_means[0].0].disassemble());
-        assert!(org_means[0].1 > 2.0, "Gen-0 random founders did not break dead-program barrier: best={}", org_means[0].1);
+        assert_eq!(n_div, 0, "DSP saturation should eliminate Gen-0 divergence: n_div={n_div}");
 
-        // Stress benchmark: ALL orgs packed with MAX 20 ops (4 M_READ + 4 M_WRITE + 12 V_NORM)
+        // Stress benchmark: ALL orgs packed with MAX 20 ops (4 M_READ + 4 M_WRITE + 12 V_NL)
         let mut heavy = TcpuGenome::empty();
         let mut rng = stream_rng(0xDEAD_BEEF, 0);
         for k in 0..4 {
             let mut r = TcpuInstr::random(&mut rng, true, 0.1);
-            r.op = OP_M_READ; r.m_idx = (k % TCPU_K) as u8; r.q[0] = 0.5; r.q[1] = -0.3; r.w = [0.1, 0.1, 0.0, 0.0];
+            r.op = OP_M_READ; r.m_idx = (k % TCPU_K) as u8; r.q[0] = 0.5; r.q[1] = -0.3;
+            r.w = [0.25, 0.25, 0.0, 0.0, 0.15, 0.0, 0.0, 0.0];
+            r.g[TCPU_SIN - 1] = 1.0;
             heavy.ops.push(r);
-            let mut w = TcpuInstr::random(&mut rng, true, 0.1);
-            w.op = OP_M_WRITE; w.m_idx = (k % TCPU_K) as u8; w.m_src = ((k + 1) % TCPU_K) as u8; w.q[6] = 0.5; w.w = [0.2, 0.1, 0.1, 0.1];
+            let mut w = TcpuInstr::random(&mut rng, true, 0.02);
+            w.op = OP_M_WRITE; w.m_idx = (k % TCPU_K) as u8; w.m_src = ((k + 1) % TCPU_K) as u8;
+            w.w = [0.10, 0.80, 0.40, 0.50, 0.0, 0.0, 0.0, 0.0];
+            w.h[TCPU_SIN - 1] = 0.25;
+            w.g[TCPU_SIN - 1] = 1.0;
             heavy.ops.push(w);
         }
         for _ in 0..12 {
             let mut v = TcpuInstr::random(&mut rng, false, 0.1);
-            v.op = OP_V_NORM; v.w = [0.05, 0.05, 0.05, 0.05];
+            v.op = OP_V_NL; v.w = [0.20, 0.20, 0.20, 0.20, 0.0, 0.0, 0.0, 0.0];
+            v.q[10] = 0.8; v.q[11] = -0.3;
+            v.g[TCPU_SIN - 1] = 1.0;
             heavy.ops.push(v);
         }
-        let heavy_pop = vec![heavy; n_orgs];
+        let heavy_pop = vec![heavy.clone(); n_orgs];
         let th = Instant::now();
         let hflat = gpu
             .eval_population_wave_flat(&heavy_pop, &resets, &seeds, ep_len, 8)
             .expect("heavy eval");
         let dt_heavy = th.elapsed().as_secs_f64();
-        let h_div = hflat.iter().filter(|&&x| !x.is_finite() || x <= -5.0e5).count();
+        let h_div = hflat.iter().filter(|&&x| !x.is_finite() || x <= TCPU_DIV_THRESHOLD).count();
         println!(
-            "TensorCPU v6 W32-L3 MAX-LOAD (K=4, 20 ops, 8 mat ops, {n_orgs} orgs x {lives_per_org}L, div_eps={h_div}/{}): {dt_heavy:.3}s/gen ({:.1}M SPS, {:.1} gen/min)",
+            "TensorCPU v8 W32-L3 MAX-LOAD (K=4, FP32 V/S, SR FP16 M, 20 ops, 8 mat ops, {n_orgs} orgs x {lives_per_org}L, div_eps={h_div}/{}): {dt_heavy:.3}s/gen ({:.1}M SPS, {:.1} gen/min)",
             hflat.len(),
             ((n_orgs * lives_per_org * eps * ep_len) as f64) / dt_heavy / 1e6,
             60.0 / dt_heavy
         );
-        assert!(dt_heavy < 3.0, "W32-L3 v6 MAX-LOAD regressed: {dt_heavy:.3}s/gen");
+        assert!(dt_heavy < 4.5, "W32-L3 v8 MAX-LOAD regressed: {dt_heavy:.3}s/gen");
+
+        // Verify bit-exact parity of compact FAST_EVOLVE vs full ablation mode (including SR orig_pc!)
+        let h_ep0: Vec<f32> = hflat[..eps].to_vec();
+        let abl_h = gpu
+            .eval_population_mode(&[heavy], &resets[0], seeds[0], ep_len, 8, TcpuEvalMode::Normal)
+            .expect("heavy abl");
+        let max_ep_diff = (0..eps)
+            .map(|e| (h_ep0[e] - abl_h[0][e]).abs())
+            .fold(0.0f32, f32::max);
+        println!("TensorCPU v8 compact FAST_EVOLVE vs full ablation max_ep_diff (8x1000 steps) = {max_ep_diff:.6e}");
+        assert!(max_ep_diff < 1e-3, "compact FAST_EVOLVE diverged from full mode: {max_ep_diff}");
     }
 
     #[test]

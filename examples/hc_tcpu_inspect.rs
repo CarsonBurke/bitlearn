@@ -68,6 +68,7 @@ fn main() {
     println!("=== SURGICAL CAUSAL AUDIT: {path} ({episodes} eps x {lives} unseen M_0) ===");
     let modes = [
         ("Normal          ", TcpuEvalMode::Normal),
+        ("FreezeAllState  ", TcpuEvalMode::FreezeAllState),
         ("FreezeRam       ", TcpuEvalMode::FreezeRam),
         ("FreezeRamAfter1 ", TcpuEvalMode::FreezeRamAfterEp1),
         ("ZeroRam         ", TcpuEvalMode::ZeroRam),
@@ -226,18 +227,14 @@ fn main() {
             abs_corr_sum / (n_pairs as f64)
         );
         println!(
-            "  Matrices: max_rank={:.2}/24  max_motor_rank={:.2}/6  changed_M={:.0}/{TCPU_K}  ||M||={:.2}  ΔM={:.2}  ||V||={:.2}  ||S||={:.2}",
+            "  Matrices (dominant-drift, off-diag): dom_rk={:.2}/24  act_obs_rk={:.2}/6  changed_M={:.0}/{TCPU_K}  ||M||={:.2}  ΔM={:.2}  ||V||={:.2}  ||S||={:.2}",
             ranks[0], ranks[1], ranks[2], norms[0], norms[1], norms[2], norms[3]
         );
         for k in 0..TCPU_K {
-            let m_norm: f64 = st.m[k].iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
-            let d_norm: f64 = st.m[k]
-                .iter()
-                .zip(st.m0[k].iter())
-                .map(|(&a, &b)| ((a - b) as f64).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            println!("    M{k}: ||M{k}||_F={m_norm:.2}  ||M{k}-M{k}_0||_F={d_norm:.2}");
+            let (m_norm, d_norm, rk_m, rk_dm, act_rk) = st.matrix_rank_summary(k);
+            println!(
+                "    M{k}: ||M{k}||_F={m_norm:7.2}  ||ΔM{k}||_F={d_norm:7.2}  offdiag_rk(M)={rk_m:5.2}/24  offdiag_rk(ΔM)={rk_dm:5.2}/24  act_obs_rk={act_rk:4.2}/6"
+            );
         }
         println!("  First 10 steps of ep {episodes} act[0..5]:");
         for step in 0..10.min(acts_last.len()) {
