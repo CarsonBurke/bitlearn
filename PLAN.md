@@ -81,6 +81,1021 @@ for more evolutionary depth rather than automatic culling or unbounded scaling.
    substitute for the discovery process. Compression progress and optimizer
    novelty remain separate claims.
 
+## Soft universal computer (current emergent core)
+
+`src/softcpu/` is the current core and supersedes substrate work below as
+the active direction. One system: a population of programs on a
+differentiable (soft) universal computer — registers, RAM, generic ALU
+ops, computed/indirect addressing, soft control flow, I/O ports — living
+next-bit-prediction lives on a raw byte stream, selected
+**per segment** (`segment_parent_weights`: every segment ranks the
+population and spends an equal share of the reproductive budget, so a
+specialist scalar fitness would erase survives; pinned by test). No
+layers, gradients, optimizer, estimator, curriculum, or seed organism is
+supplied; neural networks and optimizers are things a program here can
+*be*, not components. Computed addressing + loops make symmetric
+computation (one instruction block indexed over RAM = weight sharing)
+expressible without imposing symmetry; the machine's physics is
+permutation-symmetric in registers/cells and genomes break it.
+Constructive witnesses (`tests/softcpu.rs`, diagnostics only) pin
+counting/integration, jump loops, one-instruction-any-cell addressing,
+and lag-1 prediction. The CUDA kernel (`kernels/softcpu.cu`,
+`src/softcpu/cuda.rs`) runs one warp per genome with the decoded program
+and full machine state resident in shared memory for the whole life;
+it implements the identical machine, nothing more. Parity
+(`tests/softcpu_cuda.rs`, mlq job 15373): crisp constructed programs
+agree with the CPU reference to 1e-6 over 1024-byte lives; random soft
+programs agree tightly on 2-byte lives and diverge up to 2.2% on
+256-byte lives, traced to predictions crossing zero at the clamped
+log-loss cliff (f32 chaos, not semantics). Throughput: **1.41 s/gen at
+pop 8192** (4×256 B segments), about 100× the CPU reference per genome
+(2.2 s/gen at pop 128). First scaled run (600 gens, pop 8192, σ=0.05 on
+every parameter; artifacts `runs/softcpu_v2_s600_*` in the worktree):
+mean bpb 8.64 → 7.49 around gen 67, then **degraded to 9.83 by gen 599**
+while best stayed ~7.7–7.9 — mutational load at the shipped σ outruns
+selection at this scale. The saved final best reads life bpb 7.857 with
+byte-shuffled 7.863 and informative-vs-neutral/opposite prefix suffix
+gaps of +0.009/+0.000 — no conditioning and no in-life acquisition yet.
+The measured next knob is mutation dose (σ and/or per-birth sparsity),
+not new mechanism.
+
+**Ablation ladder (cumulative, mlq job 15447, pop 8192; TensorBoard in
+the main repo `runs/abl_a*/tb`, live via a per-generation observer):**
+inspection of the soft-PC champion showed a fully diffused PC (top
+weight 0.07 ≈ uniform), so the ladder was hard-PC → sparse mutation →
+microsteps → life length. **A1 hard-PC alone: diagnosed best 7.857 →
+6.443 bpb** and 0.72 s/gen (inactive slots skip work). Its trace
+(`runs/abl_a1/report.md` in the main repo) shows PC mass exactly 1/16
+per slot — a fallthrough round-robin whose phase against bit position
+*is* the byte clock (mean prediction by position 0.13/0.74/0.87/0.38…
+vs actual 0.04/0.78/0.94/0.28…; prediction sd 0.25 vs the soft-PC
+champion's 0.06). Discrete fetch made the first rung reachable; it is
+still a clock (prefix gaps ~0). A2 sparse mutation (rate 0.01, σ 0.3)
+reached 6.667 at equal generations — slower search, no stability win
+visible at 300 gens. A3 (16 microsteps, 100 gens) 7.850 and A4 (4 KiB
+lives, 30 gens) 7.905 are generation-starved, not comparable endpoints.
+Hard-PC also exposed an addressing-kernel underflow (far addresses →
+0/0); the kernel is now nearest-cell stabilized in both backends
+(identical distribution), with hard-mode parity pinned by a crisp
+jumping-program test. Next in sequence: variable program length
+(duplication/deletion) on the hard-PC machine, longer A1-class runs.
+
+**V2 (implemented and run, mlq job 15539):** variable program length
+(capacity 256, founders 16) with *relative* soft jump offsets
+(position-independent under duplication), tandem dup/del operators,
+sparse mutation calibrated by `examples/softcpu_dose.rs` (σ 0.1 @ rate
+0.05 chosen; rate 1.0 was the destructive outlier), finite-support
+addressing, and a thread-per-genome CUDA kernel with a register-resident
+hard-fetch fast path (warp-per-genome measured slower, 104 vs 88 s/gen,
+kept for parity only). Run config: pop 2048, 200 gens, 16 microsteps,
+16×1 KiB-segment lives, 5.38 s/gen. **Result: diagnosed best 7.835 —
+worse than A1's 6.443 — with no clock** (flat prediction by bit
+position) and no growth (mean program length 16.0 → 15.97, max 16.09).
+Leading hypothesis, from the trace: 16 microsteps against a 16-slot
+founder program phase-locks fallthrough to the same slot every bit,
+removing the free position clock A1 exploited (4 microsteps, phase
+period 4 bits); sparser mutation, smaller population, and fewer
+generations confound the comparison. The clean next experiment is the
+A1 configuration with only the v2 heredity added (4 microsteps,
+pop 8192), isolating variable length; artifacts and live TensorBoard in
+the main repo `runs/softcpu_v2/`.
+
+**V3 arms (mlq 15606/15607, all pop 8192, hard PC, 4 microsteps):**
+reproduce-A1 on v2 semantics 6.564 (relative jumps/windowed addressing
+near-neutral vs A1's 6.443); +growth 6.688 with length refused (~16.0);
+fetch-restart+growth 7.940 (champion *shrank* to 4 slots). Long arms
+(3000 gens): **L1 rate-1: 5.500**, **L2 sparse: 5.484**, L3 restart:
+7.552. L2 trails until ~gen 2000 then catches up. **Red-team +
+decisive checkpoint experiment** (`examples/softcpu_checkpoint_eval.rs`,
+TensorBoard text/scalars in main-repo `runs/checkpoint_eval/tb`):
+on genuinely unexposed windows (offsets ≥20 MB; the old diagnosis
+window at 1 MB was inside the training cursor) the champions are
+**tied** (L1 6.025 vs L2 6.028) — the 0.016 diagnosed edge was
+snapshot/window noise. Block-shuffle controls: L2's shuffle gap
+(0.82) mostly survives 1024-byte blocks and is mostly destroyed at
+8-byte blocks (residual 0.117) — local (<8 B) cross-byte dependence,
+growing over checkpoints (0.02→0.82), where L1 has ~none. But L2's
+champion is catastrophically fragile (median mutant child +10 bpb at
+dense dose; L1's +0.011), so "sparse preserves assemblies" is at best
+half the story: sparse also lets brittle configurations persist.
+Corrections adopted: independent **trials** per candidate (state reset
+per life; CPU/CUDA parity incl. trials) to isolate selection SNR from
+life length; heritability logging (Spearman parent–offspring rank
+correlation + same-window parent rescore expressed fraction, in
+TensorBoard); microstep arm uses 6 (byte-aligned phase) not 8.
+V4 arms (evidence-trials×4, microsteps-6; L2 recipe, 3000 gens) are
+queued as mlq job 15660 at the time of writing.
+
+**V4 outcome (cut short at user direction; matched-generation reads,
+one seed).** The first submissions were killed by a 15 m mlq limit that
+replaced the submitted limit while queued (evidence gen 920, micro6
+gen 2440). Population checkpoint/resume was implemented in response
+(`PopulationCheckpoint`, exact-replay pinned in `tests/softcpu.rs`
+incl. cursor wrap, JSON round-trip, dup/del, chained resume, and
+config-drift rejection; red-team fixes: TB restart step, embedded
+config validation, fsynced writes, and an `expressed_frac` denominator
+bug off by exactly `trials`). Resubmitted arms (mlq 15704/15705,
+parity gate 15703 passed) were **cancelled at gen 2400/3000 (evidence)
+and before start (micro6 rerun)** because the run had gone on too
+long; the micro6 numbers below are from the original killed attempt's
+checkpoints. Unexposed-window checkpoint evaluation (8×8 KiB @20 MB+,
+`runs/checkpoint_eval_ev2`, `runs/checkpoint_eval_m6partial`,
+`runs/checkpoint_eval_matched2000`):
+
+| checkpoint | real bpb | shuffle gap |
+|---|---|---|
+| evidence×4 g1000 | 6.547 | +0.031 |
+| evidence×4 g2000 | 6.143 | +0.020 |
+| evidence×4 g2250 | 6.194 | +0.031 |
+| L2 g1000 | 6.753 | +0.144 |
+| L2 g2000 | 6.134 | +0.166 |
+| L2 final | 6.028 | +0.821 |
+| micro6 g1000 | 6.123 | +0.938 |
+| micro6 g2000 | 5.880 | +0.035 |
+| L1 g2000 | 6.072 | +0.009 |
+
+Reads: **evidence×4 is a negative** — tied with L2 at gen 2000 on real
+bpb with almost no cross-byte dependence (gap 0.02 vs L2's 0.17), so
+selection-window SNR was not the binding constraint at this horizon.
+Evidence-arm heritability (tail-200 means): rank corr 0.406, expressed
+1.000 (4-window scoring resolves every sampled birth), median
+offspring delta +0.0099 bpb. **Microsteps-6 is the live direction**:
+ahead of L2 at both matched checkpoints and below L2's final by
+gen 2000 (5.880 vs 6.028), though its gen-2000 per-gen champion is
+locally clock-like on prefix controls (all diagnose gaps 0.0000; the
+strong dependence sits at gen 1000). No organism yet shows useful
+in-life acquisition (informative−neutral prefix gap 0.0000 for both
+champions). Next, if resumed: micro6 duration extension via the new
+population checkpoints — now cheap to stop/restart — and multi-seed
+confirmation before any heredity claim. Transcripts:
+`runs/v4_transcripts/tb` (`ev2_g2250`, `m6_g2000`).
+
+**V5/V6 follow-ups (same stationary world, still no acquisition).**
+V5 resumed the micro6 lineage to gen ~2250 (`runs/v5_m6_*`); V6 tested
+fetch-restart + duplication at pop 1024 (`runs/v6_online_*`, best
+diagnosed 6.1011, prefix gaps +0.0098/+0.1441 — still a static
+predictor). Root cause, stated once: on stationary text, fitness
+rewards *being* a good predictor, not *learning*; a fitted clock is
+always the shorter path, so more generations of the same world only
+polish it.
+
+**V7: per-life byte relabeling (implemented and run; acquisition
+still not found).** Each
+independent life in `softcpu::evolve` is relabeled by a fresh byte
+permutation (`--life-relabel`; `relabeled_window`/`life_permutation`,
+host-side so CPU/CUDA parity needs no kernel change; the permutation
+is a deterministic function of (seed, generation, trial), embedded in
+population checkpoints and asserted on resume). Relabeling preserves
+sequence structure up to isomorphism while destroying byte identity:
+fitted predictors cannot transfer across lives, only state acquired
+within the life pays. This is the boolean arm's disclosed environment
+prior (`substrate::byte_permutation`) applied to the soft computer —
+no architecture, estimator, or seed is supplied. Decisive probe
+(`examples/softcpu_relabel_probe.rs`, 8 windows @20 MB+, current
+semantics): the v6 fitted champion reads 6.398 plain vs **12.176
+relabeled** at its native 1 KiB life (worse than the 8.000 constant —
+fitted predictions anti-transfer), while a constructed 5-bit context
+learner (witness only) reads 7.714 plain vs **7.647 relabeled** —
+the ranking flips by ~4.5 bpb. Caveat recorded: the v4/v5 champion
+files no longer reproduce their logged bpb under current decode
+semantics (46.1 plain in the same probe), so stale checkpoints are
+not used as controls; v6 (newer) reproduces. Recipe A/Bs against V5
+(microsteps 6, pop 8192, σ 0.1 @ rate 0.05) with relabel as the only
+change. Success is the prefix gap leaving 0.0000 (informative ≺
+neutral suffix), not headline bpb; plain-text bpb remains the
+transfer readout.
+
+Outcome (job 18094, 3000 gens, 0.29 s/gen; parity gate job 18093
+5/5 after fixing two CUDA drift bugs — a dead warp-kernel load and
+a missing RAM-scratch launch argument in `src/softcpu/cuda.rs`):
+the environment flip worked mechanically — the final champion is
+permutation-invariant (probe plain 7.883 vs relabeled 7.929 at
+1 KiB lives, vs the stationary champion's 6.398 → 12.176 collapse),
+so the fitted clock is gone. But it is a near-constant predictor:
+final diagnose 7.8119 bpb, shuffle gap +0.009, prefix gap
+**+0.0094** (gen-250 transiently +0.0532, gen-1000 back to
++0.0001), and on unexposed windows it still trails the constructed
+context learner (7.929 vs 7.647 relabeled). Training best never
+converged (7.5–7.9 lottery, final 7.7318; mean 8.49). Read: removing
+the static attractor installed a constant attractor; the 4-instruction
+context learner's ~0.28 bpb foothold was not assembled at this dose
+in 3000 generations. Next lever is reachability of the learner
+assembly (heritability/dose around constructed-learner neighbourhoods
+as diagnostics, program-length/microstep alignment), not more
+generations of the same run.
+
+**V8 outcome (job 18109, dense dose A/B, 3000 gens, 0.28 s/gen):**
+negative. The final champion reads diagnose 7.7237 bpb with
+shuffle gap +0.010 and prefix gap **+0.0000**; on unexposed windows
+it is *worse* relabeled than plain (8.6142 vs 7.8040 at 1 KiB
+lives), so it did not even retain v7's permutation invariance,
+and it trails the constructed learner (7.6472 relabeled) by
+~0.97 bpb. Dense dose improved only the population mean (final
+8.1701 vs v7's 8.4932) without assembling the learner. Together
+with the reachability diagnosis — no partial assembly pays,
+founders pinned at 8.0000, life length flat — the binding
+constraint is the simultaneous-assembly valley itself: four
+coordinated discrete choices (store/shift/append/load with shut
+jump gates) must coincide before any of them is rewarded, and
+neither sparse rerouting nor dense drift crossed it in 3000
+generations at pop 8192. Do not rerun this recipe family hoping
+for more time; the next change must alter the assembly problem
+(neutral scaffolding that carries silent components, or a
+selection signal that credits suffix adaptation separately),
+and it needs its own justification before another run.
+
+**Learner-reachability diagnosis (`examples/softcpu_learner_reach.rs`,
+relabeled unexposed windows, current semantics).** Partial assemblies
+pay *nothing*: constant 8.0000, unigram 8.3627, and every single-op
+ablation of the constructed context learner (store/shift/append/load
+removed) reads 8.0000–8.3419, while the full learner reads 7.6472
+(rate 0.5) and 7.4279 (rate 0.1). Founders sit on the constant plateau
+(median exactly 8.0000, best of 128 founders 7.9998). The learner
+advantage does *not* grow with life length (gap vs constant: 0.3528
+at 1 KiB, 0.3067 at 8 KiB), so longer lives are not the lever. Dose
+neighbourhoods (128 children): the shipping sparse dose
+(σ 0.1 @ rate 0.05) breaks the assembly — median Δ +0.1998, q90
++5.1245, expressed 0.539 (sparse `mutated` ignores the rate value;
+only σ and the discrete event count matter). Dense small steps
+(σ 0.05 @ rate 1.0) preserve it — median Δ −0.0038, q90 +0.0538,
+expressed 1.000 — because the constructed learner's ±20 logit
+margins are far beyond dense reach, while evolved margins are
+~0.5–2 and drift across argmax boundaries gradually. Weight
+sensitivity (+1.0 per scalar): routing logits are inert at crisp
+margins; load-bearing scalars are store `imm` (+0.89) and
+`jump_coef` of the shift/append slots (+11.1/+7.2 — gates must stay
+shut for fallthrough order). Follow-up A/B (V8): v7 recipe with
+dense dose σ 0.05 @ rate 1.0 as the only change.
+
+## Boolean feedback substrate
+
+This is the current `substrate` model, **`boolean-feedback-v1`**. It replaces
+particle fields with an evolvable digital program and writable bit memory.
+The governing objective above is unchanged: evolution must invent useful
+learning computation, not tune a supplied learner. This cutover launches
+**no evolution experiment** and makes no evolved-learning claim.
+
+### Representation and disclosed priors
+
+`Layout { gates, state_bits, prediction_bits }` fixes a run's resource budget.
+Defaults are 256 gates, 128 writable memory bits and 16 prediction bits.
+There must be at least one gate and memory bit; prediction precision `B` is
+**1 through 31**. Addressing must fit `u32`. The inherited `Genome` contains:
+
+- Exactly `gates` three-input truth-table gates, each with three source-wire
+  indices and an eight-bit table.
+- Exactly `state_bits` binary birth-memory values and next-state source routes.
+- `B` prediction source routes, LSB first, and the initial prediction code.
+
+Wire numbering is old memory first, then `2*B+6` feedback ports, then gates.
+Gate `i` can read only wires strictly before itself: old memory, ports or
+earlier gates. For input bits `a,b,c`, the gate output is table bit
+`a | (b << 1) | (c << 2)`. Repeated source wires and arbitrary truth tables
+are allowed. Memory writes and prediction routes may read any wire.
+
+The harness supplies digital bits, NAND-capable truth tables, directed
+connections, topological execution, synchronous writable memory, the prediction
+encoding, causal feedback ports, finite resource budgets, fresh-life resets,
+random founders, mutation and outer selection. These are substantive
+**digital-program priors**, not an architecture-free physical substrate.
+It supplies no neural layers, optimizer, gradients, context estimator, fitted
+readout, task-solving seed or built-in rule that turns residual into learning.
+
+Random founders use valid corpus-blind source selection, random truth tables,
+binary initial memory, output/memory routing and initial prediction. The
+constructed diagnostic circuits below never enter founder initialization.
+Each birth applies `--mutation-events` events (default 8): uniformly choose
+connection rerouting, a truth-table-bit flip, birth-memory-bit flip,
+memory-route rerouting, output rerouting or initial-prediction-bit flip.
+Eligible positions and sources are uniform; a reroute may select its existing
+source. Acquired terminal memory is not inherited.
+
+### Exact causal timing and port encoding
+
+A state is writable bits plus an unsigned code `q`, decoded as
+`p = (q + 0.5) / 2^B`. Midpoint encoding gives finite support without an
+extra clipping rule. An initial code is inherited directly, before any reveal.
+Raw-byte processing is MSB first. Every bit performs precisely:
+
+1. Score the current prediction against the score target.
+2. Reveal the **input**, with feedback derived from the very same prediction.
+3. Evaluate the entire gate DAG using old memory plus those ports.
+4. Gather all next-memory bits and next prediction; commit simultaneously.
+
+No gate can observe partially written memory. Gate depth is program-dependent
+combinational work, not a user-chosen number of microticks. Every score call is
+a fresh life from `Genome::initial`; captured terminal state is **after the
+final reveal**, even when only a suffix contributes to loss.
+
+Port offsets are relative to `state_bits`; ranges below are half-open:
+
+| Offset | Meaning |
+|---|---|
+| 0 | ZERO |
+| 1 | ONE |
+| 2 | VALID |
+| 3 | Revealed INPUT / OUTCOME |
+| `4..4+B` | Current prediction code, LSB first |
+| `4+B..2*B+6` | Signed residual numerator, B+2 bits, LSB first |
+
+For valid feedback the residual numerator is exactly
+`r = input * 2^(B+1) - (2*q+1)`, in B+2-bit two's complement.
+Thus `r / 2^(B+1) = input - p`; at B=31 the residual needs **33 bits**,
+even though the prediction itself fits `u32`. Encoding is exact, not a
+floating-point residual approximation. With invalid/neutral feedback every
+port is zero except ONE: no input, validity, prediction or error information
+is exposed. Retained memory can still carry earlier information.
+
+The score target never enters ports. Replacing targets with independently
+chosen bytes changes loss but not the trajectory. Causal comparisons may
+replace input while retaining fixed targets; residual must then use the
+replacement input and each condition's own current prediction, not the target
+or another condition's prediction.
+
+### Constructive expressivity, not evolutionary discovery
+
+Table `0x77` is NAND of the first two sources, independent of the third.
+NAND compositions construct NOT, AND, OR and XOR; every finite Boolean
+function can be represented by a finite circuit (for example a disjunction of
+minterms). Consequently, as gate count and depth scale, the representation
+can realize arbitrary finite maps from encoded memory/feedback to encoded
+next memory/prediction. Multiple output bits are just multiple routes;
+writable memory provides finite-state transitions. This statement is about
+the **family**, not every fixed-size layout, practical circuit size, or a
+probable evolutionary path to those circuits.
+
+For a continuous function on a compact domain, uniform continuity allows
+sufficiently fine finite input quantization, followed by a finite lookup map
+and output quantization. A scalable Boolean circuit family can implement that
+map. Input encoding resolution, memory, gate count, depth and output precision
+may all need to grow; naive lookup constructions can be exponentially large.
+The shipped probability decoder has only 1..31 bits and a midpoint grid with
+spacing `2^-B`: a **fixed configuration and fixed maximum precision cannot
+promise arbitrary accuracy**, endpoints exactly zero/one, or arbitrary real
+computation. The online scalar prediction ports do not magically provide
+arbitrary multivariate inputs; those must be encoded into available memory
+and revealed-bit history with adequate latency and resources.
+
+`proof_report` checks explicit NAND/NOT/AND/OR/XOR truth tables, retained and
+simultaneously updated memory, exact signed feedback at precision boundaries,
+and a **constructed four-gate error-driven counter**. The counter increments
+or decrements a two-bit stored prediction in the residual-sign direction,
+saturates at endpoints, retains acquired state when VALID is zero, and moves
+only one step after a contrary reveal. Its improved matched-query prediction
+and persistence demonstrate a representable acquisition procedure, **not**
+that evolution invented it. A runtime residual is supplied feedback; the
+counter's gates and update algorithm are supplied only inside this diagnostic.
+
+Core fixtures also construct all 65,536 four-input Boolean functions using
+Shannon decomposition into three gates. CUDA diagnostics independently execute
+the logic witnesses and the counter through `Engine::transition`, exporting
+their actual before/after states. No construction is used as a founder,
+mutation template, default predictor, optimization rule or production fallback.
+
+### CUDA execution, accounting and evidence
+
+Production inference is CUDA-only; CPU reference execution is the correctness
+oracle and finite-construction checker. Gate dependency levels preserve the
+topological semantics while allowing independent gates to execute together.
+Every gate remains part of the computational budget, even when a route ignores
+its result. `gate_evaluations = bytes * 8 * layout.gates` per genome.
+Feedback construction, memory/output routing, transfers, graph scheduling,
+reproduction and persistence are additional work. Gate evaluations are not
+FLOPs, lattice site updates or a complete cost model.
+
+The default population 128, eight 256-byte training lives and a 2048-byte
+calibration life imply **1,073,741,824 gate evaluations per generation**.
+This arithmetic does not establish wall throughput, evolutionary accessibility
+or equivalence to any retired model with the same numeric work counter.
+No old lattice benchmark is carried forward as a Boolean benchmark.
+
+**Implementation verification (exclusive mlq job 6833, max-parallel-runs 1):**
+`cargo test --release` passed 322 tests with 52 intentionally ignored; explicitly
+running the substrate CUDA/CLI fixtures passed another 10. Shared/global device
+states and prediction codes matched the CPU oracle exactly, including 31-bit
+predictions/33-bit residuals, arbitrary truth tables, deep DAGs, simultaneous
+memory commits, target isolation, cache invalidation and deterministic replay.
+Real CUDA diagnostics execute both logic constructions and the persistent
+error-driven counter. Browser validation exercised playback, final-gate
+inspection, prefix/suffix conditions and exact 33-bit feedback at desktop and
+narrow widths, with no page errors or external requests.
+
+`examples/substrate_bench.rs` measured **55.39 ms median** over five complete
+training-evaluation workloads on the RTX 5090 (53.55–56.90 ms): 128 random
+programs, 256 gates, 128 memory bits, 16 prediction bits, eight fresh 256-byte
+lives, **536,870,912 gate evaluations**. Timing includes schedule construction,
+program uploads, fused lives and loss downloads; excludes random founder
+generation, CUDA initialization, development evaluation, births and persistence.
+Each repetition uses a different unselected population. This is throughput for
+that random-program workload, not a generation-time or learning benchmark;
+program-dependent depth also affects runtime. Evidence, 16/31-bit HTML viewers
+and screenshots live in `runs/boolean_feedback_verification/`.
+
+Every candidate receives equal complete training windows (`--trials`) before
+reproduction. Rank selection is tie-averaged linear rank plus 5% uniform
+exploration, without elites. Development evaluates the entire explicitly
+supplied file and selects the export champion; it is calibration, not an
+untouched test set. Without development the export is the current training
+cohort winner; historical minima across rotating cohorts are incomparable.
+Sources, checkpoint replay and ancestry remain isolated and auditable.
+
+Predictive bpb is total Bernoulli log loss divided by scored **bytes**; a fair
+coin is 8 bpb. It excludes inherited-description coding cost and compute rent.
+Keep text-corpus bpb, synthetic diagnostic bpb and historical native-VM
+accounting separate. Do not merge them into one performance/learning axis.
+
+### Measured reachability and the relabeled-life environment
+
+`examples/boolean_reach.rs` (CPU reference scorer, production mutation
+event via `substrate::apply_mutation_event`) measures the first evolved
+champion and the local geometry around it. Run `boolean-feedback-v1`
+(pop 128, 8×256 B trials, dose 8, 3042 gens) exported dev bpb 6.4208 on a
+2048 B development file. On a disjoint 32 KiB confirm window the champion
+reads **6.4560** — it generalizes as a predictor — but byte-shuffled text
+reads 6.4513, byte-*permuted* 4 KiB lives read **12.3660**, and suffix loss
+after an opposite (complemented-input) prefix differs from an informative
+prefix by **exactly 0.0000** over 8 windows (neutral +0.0091). The champion
+never reads its input: it is the byte-position clock family again
+(analytic per-position constant 5.9830, single constant 7.9459, fitted
+order-0 byte tree 4.9928 on the same confirm window), rediscovered in a
+third substrate. Local geometry is not the VM's flat desert — dose-1
+neighbours of the champion are 56.6% expressed, 28.5% improving, median
+Δ 0 — but the shipped **dose 8 is destructive around fit genomes**
+(median Δ **+1.5135**, 100% expressed), while helping around random
+founders. A greedy (1+32) climb on one fixed 2 KiB window reaches 7.3127
+in-window and **10.0893** on the disjoint confirm window: at shipped
+evidence sizes, confident (16-bit) predictions make window-chasing
+anti-generalizing, which rotating paired windows only partly tame.
+
+The environment arm that follows from this is **`--life-relabel`**
+(`substrate::byte_permutation` / `relabel_bytes`, wired in
+`runner::life_bytes`): every life's byte alphabet is permuted by a fresh
+uniform permutation, identical for all candidates in a trial,
+deterministic in (seed, train cursor) for training and (seed, chunk
+index) for development so resumes replay and champion comparisons stay
+paired. Frozen `substrate-eval` never relabels — it is the plain-text
+transfer readout (identity is just another permutation). Relabeling
+preserves all byte-sequence statistics up to isomorphism, so it is an
+environment prior disclosed as such: it destroys every *fitted* static
+solution while leaving the learnable structure intact. Analytic signal
+(same confirm windows, harness arithmetic): static per-position reads
+**13.20–13.32** under relabeling at 256 B–4 KiB lives, online per-position
+KT 7.68–7.76, and an online order-0 byte-tree KT reset per life
+**5.41 @256 B / 4.86 @4 KiB** — the attainable prize is large at shipped
+life lengths. Pre-registered caveats (independent red-team, checked):
+(i) the full byte tree needs 255 node estimators and does not fit the
+default 128 writable state bits — the reachable rung at the shipped
+layout is an *adaptive clock* near 7.7, and finishing there is the clock
+plateau one level up, not general acquisition; state capacity, not window
+length, is the binding constraint. (ii) Coin (8.0) is a deep safe optimum
+under relabeling; coin-lock is a likely failure mode and is
+indistinguishable from substrate incapacity without the controls in the
+probe. (iii) Dose and environment are confounded at shipped defaults: a
+partial tracker worth +0.03–0.1 bpb cannot survive dose-8 births with
+median cost 1.51. (iv) Champion quality in relabel arms must be reported
+on fresh-seed permutations over ≥64 KiB, never the fixed 2 KiB development
+lives used for selection. Experiment order: **(1)** dose 1 vs 8 A/B on the
+plain arm; **(2)** a constructed positional-tracker genome (diagnostic
+only, like the 4-gate counter) scored under relabeling plus its mutant
+neighbourhood — if the constructed tracker is not heritable at dose 1, no
+environment finds it; **(3)** the relabel arm factorially with dose, with
+an unscored acquisition prefix (`ScoreRequest::score_start_bit` exists;
+the runner currently scores from bit 0) as the next environment variable
+if coin-lock appears. No relabel evolution result exists yet; the wiring
+is verified by unit/CLI tests only.
+
+### Frozen causal diagnostics and standalone trace
+
+`substrate-diagnose` accepts an integrity-checked champion or independently
+samples a random founder. `--data` supplies raw diagnostic bytes; without it,
+the report clearly labels a deterministic synthetic pattern. For each fresh
+window, three copies of the same frozen genome and inherited state receive:
+
+- Informative prefix: actual revealed input and self-consistent feedback.
+- Neutral prefix: only ONE, all other ports zero.
+- Opposite prefix: complemented input and self-consistent feedback.
+
+All then receive identical suffix inputs, targets and transition counts.
+Only suffix losses are compared. Complete terminal states and paired deltas
+expose useful history dependence, but sensitivity or a positive delta alone
+does not establish acquisition, generalization or a discovered update algorithm.
+Trace capture covers every transition through `--trace-bits` of the first
+window (default 512, matching the default 64-byte window); metric rows cover
+all requested windows (default 8). Smaller windows need smaller trace limits.
+
+**Trace schema 5** contains complete layout, genome, gate sources/truth tables,
+birth state, per-condition before/after memory and prediction codes, input,
+validity, exact feedback, loss and gate inspection values. CUDA produces
+all main trajectories and the separate construction trajectories. Host
+combinational inspection reconstructs gate values from recorded old memory
+and ports and checks routed results against CUDA; it is not a CPU production
+inference fallback. The standalone HTML displays a gate dependency graph,
+selectable inputs/truth tables, writable memory/routing, feedback bits and a
+prediction/outcome/error/state-change timeline. It performs no transitions,
+loads no external resources and blocks network requests with a content policy.
+Existing output files are never overwritten.
+
+```bash
+mlq submit --name substrate-boolean-diagnostic --max-parallel-runs 1 \
+  --time-limit 5m --cwd "$PWD" -- \
+  target/release/bitlearn substrate-diagnose \
+  --gates 256 --state-bits 128 --prediction-bits 16 --seed 1 \
+  --window-bytes 64 --windows 8 --trace-bits 512 \
+  --report /tmp/boolean-trace.json --html /tmp/boolean-viewer.html
+
+mlq submit --name substrate-champion-diagnostic --max-parallel-runs 1 \
+  --time-limit 5m --cwd "$PWD" -- \
+  target/release/bitlearn substrate-diagnose \
+  --checkpoint runs/substrate/best.json --data /absolute/path/probe.utf8 \
+  --window-bytes 64 --windows 8 --trace-bits 512 \
+  --report /tmp/champion-trace.json --html /tmp/champion-viewer.html
+```
+
+These diagnostics do not reproduce or mutate. Evolution/resume/evaluation
+examples are in README; all GPU work, including verification, uses exclusive
+`mlq --max-parallel-runs 1`. No benchmark, test pass or actual browser
+verification is asserted here before integration validation.
+
+Boolean checkpoints use **schema 4**, incompatible with particle/checkpoint
+schemas. They retain genomes, layout, ancestry, source identities, immutable
+configuration, implementation/PTX digest and journal commit offset/digest.
+`latest.json` is authoritative and `best.json` is derived. Resume requires the
+original implementation and isolated source copies. TensorBoard projects the
+committed journal; gate work and birth-bit variance replace retired site-work
+and occupancy metrics. Old checkpoints require old binaries, not aliases.
+
+### Retired lattice results
+
+The soft-sphere model (`soft-sphere-lattice-gas-v5`, checkpoint schema 3,
+trace schema 4), packed dimensional extension, scalar fields and BBM models
+are **retired**. Their physical laws, probabilities, timing, mutations and work
+units are not the Boolean program contract. Historical exports remain usable
+with their own embedded viewers; historical checkpoints require their frozen
+binaries. No lattice dimensions, particle channels, spatial-copy options or
+microtick aliases remain in the current API.
+
+For archival provenance only: gas jobs 6554–6557, 6560 and 6571 recorded
+physical correctness, 70–89 ms generation-equivalent scoring and repeatable
+geometry-sensitive mutation effects, not discovered learning. Packed jobs
+6779/6780 extended the old model and measured layout/transport optimizations,
+not Boolean-program performance. Their artifacts remain under
+`runs/substrate_gas_probe/` and `runs/substrate_packed_verification/`.
+The cancelled quartic run is not restarted. The sections below retain older
+research history, not current design requirements or transferable bpb claims.
+
+## Historical scalar field: design and implementation plan
+
+**Retired historical record:** references to the “latest” design in this section
+describe that experiment's time, not the current Boolean feedback model.
+
+The latest design objective is **simple, uniform, chemistry-like interactions**,
+not a catalogue of computational structures. No encoded gates, wires, routing
+cases, cell types, threshold decoders or fitted prediction circuit. The BBM
+universality construction below is historical evidence, not a requirement that
+justifies keeping its hand-selected collision table.
+
+### Abstract choice
+
+The useful objective is retained, locally editable information and nonlinear
+interaction per unit of evolutionary compute. Universality, conservation and
+activity alone do not establish this. Averaging contracts distinctions;
+restoration amplifies disturbances. A nontrivial polynomial map also cannot be
+exactly the identity on an open neighborhood of local states, so insisting on
+both globally polynomial dynamics and robust open-set inactivity is not a
+neutral design constraint.
+
+The first candidate used one complex scalar, onsite intensity-dependent
+rotation and unitary neighbor exchange. A bounded GPU probe rejected it:
+an isolated amplitude-4 pulse retained 93.96% of its norm within radius one
+after 1024 ticks, but random Gaussian founders were chaotic, and mutation
+effect signs transferred between independent text halves only 53.1% of the
+time versus a 50.4% permutation null. A constructed capability did not make
+useful, heritable material accessible to random founders.
+
+Three simpler relaxing laws were compared on the same random fields and
+64 fresh 256-byte training windows. A damped quartic double-well wave collapsed
+to spatially uniform states. Competing short-range forces retained structure
+with or without momentum. Removing momentum left **one real scalar per site**
+and improved mutation-effect sign agreement to 95.3% versus a 49.7% null.
+This selected the scalar law, not a computational architecture.
+
+### Selected discrete physics
+
+Let `Δ` be the nearest-neighbor periodic lattice Laplacian. Every site carries
+one finite signed `f32` value `q`; no cells have different types or roles.
+For dimension `d`, set `h = 1/(16d²)`. One synchronous step is:
+
+1. `q ← R(q,h)` at every site, where `R(q,h)=q/√(1+hq²)`.
+2. `lap ← Δq`.
+3. `q ← R(q + h(−Δlap − 2lap),h)`.
+
+`R` is the exact half-flow of cubic relaxation `q̇=−q³`. Large magnitudes use
+the algebraically identical reciprocal expression to avoid overflow, not a
+clamp, normalization or different interaction. The competing spatial forces
+come from the bounded-below energy
+`U = Σ[½(q+Δq)² + ¼q⁴ − ½q²]`.
+The implementation is a **first-order discrete law**, not an exact PDE solver,
+a second-order Strang scheme, or a guarantee of monotone energy at every step.
+Its stiffest linear Euler multiplier is positive, `1/(2d)`, avoiding an
+alternating checkerboard instability; stiff modes remain more damped than
+in the continuous flow. Vacuum is fixed and the rule is odd under sign reversal.
+Neither energy nor mass is conserved. Geometry, cubic relaxation, force
+coefficients and numerical time scale are explicit physical priors.
+
+Default `2d²` steps per bit give a reference duration `1/8` (32 steps in 4D).
+There are no hand-selected collision tables, gates, wires, memory cells,
+threshold decoders or task-specific update rules. No global optimum,
+computational universality, or evolved learning is claimed.
+
+### Boundary and inheritance
+
+For the unweighted mean `m` at the fixed observation patch,
+`p(bit=1)=ε+(1−2ε)·(1+m/√(1+m²))/2`, with `ε=1/65536`.
+Prediction precedes input overwrite with `−1` or `+1`; neutral writes zero.
+The symbols have equal squared amplitude, but neutral input changes forcing
+power. Rotated-prefix controls preserve the source symbols and are stronger
+than neutralization for attributing useful history dependence.
+
+Founders are independent standard-normal scalars. Local mutations are 25%
+standard-normal resets and 75% additive Gaussian perturbations; spatial copies
+remain external inheritance operations. Nothing is fitted or seeded with an
+algorithm. The state distribution and decoder changed alongside the law, so
+old text results are not a law-only matched intervention.
+
+### Execution and acceptance
+
+1. Completed bounded GPU physical probes: jobs 6466 and 6479, each exclusive
+   (`max-parallel-runs=1`, five-minute limit). Raw artifacts and probe sources
+   are in `runs/substrate_field_probe` and `runs/substrate_relaxation_probe`.
+   The selected scalar retained spatial variance 0.5823 after 1024 ticks.
+   Its random-founder mean was 8.7448 bpb: stable material is not prediction.
+   Sampled energy fell; no general discrete descent theorem follows.
+2. Integrate a supported candidate into CPU correctness oracle and CUDA shared/
+   global paths, then migrate checkpoint schema, diagnostics, viewer and work
+   accounting. Remove the old model law rather than retain parallel semantics.
+3. Run bounded evolution with live main TensorBoard logging. Attribute any gain
+   against initial, shuffled and mean-field controls and altered experience.
+4. Verify exact operation-order parity where feasible, numerical invariants,
+   actual CLI/recovery behavior and the visible viewer. Report failures and
+   scientific limits; do not call waves, stable patterns or lower bpb learning.
+
+No global optimum or computational-universality claim is made for this field.
+The choice minimizes explicitly supplied computational structure while exposing
+testable physical ingredients; whether evolution can use them is experimental.
+
+## Historical Boolean and soft BBM substrate (v1–v3)
+
+**Retired historical record:** this earlier particle/graded-field experiment
+shares neither the current Boolean-program API nor its performance accounting.
+
+The independent `substrate` experiment removes supplied graph nodes, edge
+weights, instruction decoders and learning rules. Its inherited object is an
+initial scalar field. The boundary task and outer selection remain supplied.
+This changes the hypothesis under study, not the accounting or interpretation
+of historical native/collective runs.
+
+### Fixed physics and universality argument
+
+Let a 2×2 block have corner bits `[00,10,01,11]`, numbered least-significant bit
+first. Its Boolean update is
+`B = [0,8,4,3,2,5,9,7,1,6,10,11,12,13,14,15]`:
+single particles move to the opposite corner, diagonally opposed pairs switch
+diagonal, and all other blocks remain unchanged. This is precisely the BBM in
+[Durand-Lose, “Back to the Universality of the Billiard Ball Model”,
+§3 and Theorem 9](https://www.univ-orleans.fr/lifo/Members/Jerome.Durand-Lose/Recherche/Publications/2001_MVL-BBM.pdf).
+The cited construction embeds two-counter automata, not merely one Boolean gate.
+
+For soft blocks, v3 used the unique multiaffine extension `P` of `B`, with
+update **`F(x) = P(x)`** and physics identity
+`conservative-multiaffine-bbm-all-planes-v3`. There is no restoration or `restore()`
+API. This is fixed polynomial physics on the real unit cube. CPU and CUDA use
+the same ordered, unfused `f32` operations; no post-update normalization or
+clipping changes the law.
+
+Because every Boolean collision preserves particle count, multiaffine
+interpolation gives `Σ Pᵢ(x) = Σ xᵢ` exactly in real arithmetic. Corner symmetry
+also gives `P(q,q,q,q) = (q,q,q,q)` for every `q ∈ [0,1]`: the uniform mode is
+neutral, not amplified. Autonomous partition updates therefore preserve total
+mass; input overwrites do not. Finite-precision execution has rounding drift,
+not an exact floating-point conservation guarantee.
+
+The periodic lattice has even axis lengths and 2, 3 or 4 dimensions. Each
+lexicographically ordered coordinate pair receives an even/even and then
+odd/odd partition; all other coordinates index independent slices. A full
+cycle therefore has 2, 6 or 12 partition phases.
+
+To embed a Boolean xy BBM computation, copy its configuration identically along
+every extra coordinate. A block involving one extra axis then contains
+`[a,b,a,b]` or `[a,a,b,b]`. For Boolean `a,b`, it is empty, full, or an adjacent
+pair, hence fixed. Blocks involving two extra axes are likewise fixed. The xy
+phases perform the original BBM transition identically in every layer. Induction
+gives exactly one 2D BBM cycle per higher-dimensional cycle. General fields that
+are not replicated still interact along every axis. This proof does not require
+a permanently disabled axis or a program-specific schedule.
+
+Universality is the standard **unbounded-space** statement. A finite torus on
+a finite-precision GPU has finite capacity; sufficiently large finite regions
+can reproduce finite computations before wraparound matters. Replicated Boolean
+layers are invariant; arbitrary replicated **soft** layers need not be.
+
+### Stability, costs and unresolved accessibility
+
+The removed double restoration `h(h(x))`, where `h(x) = 3x² − 2x³`, had
+derivative `9/4` at `x = 1/2`. Because `P` fixes uniform inputs, this amplified
+the neutral uniform mode by `9/4` per phase instead of preserving it. Restoration
+drove graded values toward Boolean endpoints and destroyed otherwise available
+analog storage. For example, `P(a,1,1,1) = (a,1,1,1)` for any graded `a`, whereas
+the old law replaced it with `h(h(a))`. A mixed Boolean/graded lattice fixture
+can retain independent analog values across complete all-plane cycles. It is a
+conditional capability construction, never an evolutionary seed or proof of
+discoverability.
+
+The tradeoff is important: bare `P` does not provide analog-error contraction
+around Boolean computation, and generic random soft fields homogenize rather
+than preserving arbitrary spatial information. Conservation preserves a global
+quantity, not automatically useful local memories. The h2 plateau is consistent
+with restoration converting rich analog dynamics into approximately Boolean
+gas-like activity whose forecast fluctuations add noise. The measured Boolean
+readout moments below support this interpretation, but neither prove statistical
+independence nor identify every microscopic cause of the plateau.
+
+### Paired conservative-law evidence (training only)
+
+Queued GPU job **6440**, recorded in
+`runs/substrate_conservation_probe/results.json`, compared the old h2 law with
+`P(x)` on the same 64 corpus-blind founders and their single-site uniform-reset
+mutants (4D, side 8, seed 1, explicit **two phases per bit**). It used the first
+16,384 training bytes as 64 fresh 256-byte lives, not development or an untouched
+test. The candidate CUDA trajectory matched an independent scalar oracle exactly
+after 19 phases.
+
+| Paired measurement | Historical `P(h(h(x)))` | Conservative `P(x)` |
+|---|---:|---:|
+| Founder mean bpb ± SE, 64 founders | 8.33122 ± 0.02245 | 7.97488 ± 0.00115 |
+| Mean autonomous mass drift, 96 phases | −661.048 | −0.00002850 |
+| Mean autonomous spatial variance, 96 phases | 0.221047 | `1.4782e-8` |
+| Mean autonomous spatial variance, 768 phases | 0.221136 | `3.9346e-16` |
+| Mean terminal per-site parent/mutant L1, 768 phases | 0.445835 | 0.00008215 |
+| Mutant-minus-parent bpb, first 32 lives, mean ± SE | −0.04370 ± 0.03389 | 0.00002733 ± 0.00002849 |
+| Mutant-minus-parent bpb, second 32 lives, mean ± SE | −0.00967 ± 0.02017 | 0.00002464 ± 0.00002562 |
+| Mutation-effect sign agreement between halves | 78.125% | 100% |
+| Rotated-prefix minus true-prefix bpb, mean ± SE | −0.14707 ± 0.12447 | −0.00003774 ± 0.00014332 |
+
+Dynamics averages include all 128 parent/mutant worlds. At 768 phases,
+conservative total-mass drift ranged from −0.003503 to 0.003249 scalar units,
+consistent with a real-arithmetic invariant subject to `f32` rounding. Prefix
+comparisons score the second 128 bytes after rotating the first 128 bytes by
+61 positions, averaging eight founders in each of 32 matched windows.
+Neither law demonstrates a useful prefix benefit here. The conservative
+mutation effects are much smaller despite their consistent signs; neither sign
+agreement nor persistence of a global mass difference proves an accessible
+learning mechanism. The near-uniform untrained loss is a smoothing benefit,
+not evolved predictive efficacy or acquisition, and the spatial-variance collapse
+is a serious memory/localization tradeoff. This paired result isolates the law
+at two phases per bit; it does not measure the new full-cycle timing default.
+
+### Conservative-law evolution and remaining construction barrier
+
+Runs **6446** (`substrate_v3_p2_seed1`) and **6445**
+(`substrate_v3_p12_seed1`) used the same seed, 128 random founders, eight
+256-byte training lives, calibration source, mutation and selection settings
+as h2. Each had a native 660-second budget and a 15-minute queue limit.
+Both were submitted with `max-parallel-runs=1`; no decoder, fitted initializer
+or supplied learning computation was added.
+
+| Law / phases per bit | Generations | Initial calibration | Best calibration | Initial audit | Best audit |
+|---|---:|---:|---:|---:|---:|
+| Historical h2 / 2 | 3029 | 8.1396 | 8.0655 | 8.1631 | 8.1185 |
+| Conservative / 2 | 2890 | 7.9660 | 7.9401 | 7.9616 | 7.9330 |
+| Conservative / 12 | 845 | 7.9635 | 7.9395 | 7.9582 | **7.9320** |
+
+These audit scores cover the same previously inspected 65,536 bytes in 256
+fresh lives; they are not an untouched-test claim. Evolution contributed
+**0.02855 ± 0.00160** audit bpb at two phases and
+**0.02615 ± 0.00145** at twelve (paired SE across windows).
+The twelve-phase run's best was generation 836; the two-phase run improved at
+its terminal generation 2890. They stopped on the declared budget, not a
+demonstrated plateau. At the matched generation 845, calibration was 7.94110
+versus 7.93954. This is a narrow difference, not evidence that six times the
+per-bit work buys a large predictive gain.
+
+**Benchmark contamination disclosed:** a default release-test invocation
+inadvertently ran native GPU parity tests outside the queue during job 6445.
+Its elapsed throughput is therefore not a clean exclusive benchmark and is
+not used to claim a speedup. Frozen-state scores and generation-matched
+comparisons remain interpretable. The incident is recorded in
+`runs/substrate_v3_experiment/verification_overlap.json`; subsequent GPU
+verification was queued explicitly.
+
+Frozen causal attribution jobs **6451/6452** separate the repaired noise floor
+from learning. At twelve phases, on the same 32-window forecast-decomposition
+slice as h2, dispersion cost fell from **0.18632 to 0.00293 bpb**.
+Alignment gain was **0.00485 ± 0.00046**, but the stronger mechanism control
+shows why that is not discovered learning:
+
+- Replacing the entire evolved initial field with its single mean value gives
+  **7.93500 audit bpb**, only **0.00296** worse than the real 7.93205.
+  Shuffling its sites across 32 permutations costs **0.00310**.
+- In the second half of lives, true-input bpb is **7.93689780** for the
+  evolved field and **7.93689784** for the mean-only control. Their neutral-
+  prefix benefits are **0.00438406** and **0.00438161**; their rotated-prefix
+  effects are likewise effectively identical. The physical averaging
+  response explains the useful history effect without an evolved update rule.
+- The evolved autonomous field has **zero spatial variance after 768 phases**.
+  Its inherited mean is 0.44959. Most search gain is density calibration;
+  the measurable spatial advantage is transient, not demonstrated persistent
+  acquired knowledge. Mean-only and shuffled fields were post-hoc ablations,
+  never founders or parents.
+
+The two-phase control reaches the same conclusion: mean-only costs 0.00238
+bpb, shuffling costs 0.00244, and the second-half history effects match.
+All captured forecast sequences reproduce real CUDA scoring within `1e-8`
+bits and terminal state exactly. Source, executable, journals, per-window
+attribution and commands live in `runs/substrate_v3_experiment/`.
+Main TensorBoard exposes both `substrate_v3_p2_seed1/tb` and
+`substrate_v3_p12_seed1/tb`.
+
+A further training-only material probe (**6453**) tested whether merely
+starting with correlated stable material solves the remaining problem.
+Unbiased random Boolean slabs along a randomly chosen axis are exactly
+stationary before input, and retain mean spatial variance 0.1910 after eight
+local mutation events versus 0.2228 before mutation. But the 16 founders
+selected on 32 training windows score **8.0043** on 32 disjoint training
+windows, and their children lose **0.1726 ± 0.0697 bpb** on average.
+Independent soft founders selected the same way score 7.9582. The slab
+initializer is therefore **not integrated**: it supplies a spatial prior,
+not a predictor, but its stable structure did not provide a better predictive
+foothold in this measurement. This is not an impossibility proof.
+
+**Resolved:** restoration-induced loss of graded storage, excessive Boolean
+readout noise, and the default geometry's next-bit causal barrier.
+**Not resolved:** evolutionary construction of persistent, useful local
+computation. Generic soft mixing versus stable-but-unhelpful Boolean material
+is now the measured barrier. Neither a longer run nor a supplied circuit is
+presented as its solution; acquisition and cumulative-invention gates remain
+unmet.
+
+Verification: the new conservation/storage and causal-boundary regressions
+failed before correction and passed afterwards. The final release suite passed
+**323 tests** (51 ignored); the no-default-features build passed. Queued
+**6456**, with `BITLEARN_REQUIRE_CUDA=1`, passed all **7 substrate CLI** and
+**3 CUDA parity** tests, including shared/global execution, neutral input
+interventions and checkpoint recovery. The first queued verification, 6450,
+failed its explicit opt-in guard because that environment variable was omitted;
+it was corrected rather than bypassed. An independent read-only review found
+no actionable production defects. Both completed TensorBoard curves were
+visually verified in the main server; temporary probes were archived under
+ignored run artifacts, not installed as production features.
+
+### Historical restoration-law evidence (h1/h2, two phases per bit)
+
+The following measurements retain their original laws and timing:
+`restored-multiaffine-bbm-all-planes-v1` was `P(h(x))` (h1);
+`double-restored-multiaffine-bbm-all-planes-v2` was `P(h(h(x)))` (h2).
+They are not evidence from the current conservative law. Historically, h2 gave
+the local real-arithmetic bound `e_next ≤ 108e⁴ + ν`, with radius `1/8`
+invariant for cube-bounded additive disturbance `ν ≤ 1/16`. That restoration
+guarantee does **not** apply to `P(x)`; even for h2 it did not cover symbol flips,
+arbitrary asynchrony or external forcing through computational state.
+
+The second restoration pass was a measured physics choice, not an evolved
+mechanism or a proof of optimality. In a matched, training-only probe with
+128 random founders (4D, side 8, seed 1), the original `P(h(x))` retained
+1.024% mean occupancy after 96 autonomous phases; `P(h(h(x)))` retained
+34.296%. Mean loss over eight fresh 256-byte lives changed from 19.6672 to
+8.2614 bpb, and over one continuous 2048-byte life from 9.8619 to 8.1035.
+Single-site uniform resets remained expressed in 97.7% versus 98.4% of founders.
+These are untrained geometry/estimation measurements, not acquired learning.
+The original 11-minute evolutionary run reached 10.1633 calibration bpb and
+10.4301 on a disjoint 64 KiB audit, still worse than a uniform predictor.
+Its checkpoint physics identity remains distinct from the double-restoration
+law; old journals can be plotted without pretending they used the new physics.
+
+The matched 660-second double-restoration run completed 3029 generations
+(original: 2599), with identical seed, population, evidence and mutation settings.
+Calibration improved from 8.1396 to **8.0655**, reaching its best at generation
+483. On the same disjoint 64 KiB audit, it improved from 8.1631 to **8.1185**,
+versus the original law's 10.4301. This audit is already inspected development
+material, not a pristine test. Integrated throughput rose from 33.836 to
+39.424 billion block updates/s (**16.5%**), including exact Boolean-corner and
+power-of-two indexing specializations. Most predictive improvement came from
+the physics change: evolution added only **0.0446 audit bpb**.
+
+This is **not a discovered learner**: it still loses to uniform 8.0 bpb.
+The rotated-prefix minus true-prefix effect was 0.0126 ± 0.0247 bpb standard
+error over 16 windows, so useful history dependence is unresolved. Training
+stopped after the bounded comparison rather than extending a plateau.
+The original and revised runs are `substrate_seed1` and `substrate_h2_seed1`;
+both event streams are exposed under the main checkout's `runs/` directory.
+Their committed journals, frozen binaries, source manifests, audit scores and
+diagnostics remain in the worktree's ignored run artifacts.
+
+A post-hoc forecast decomposition on 32 × 256-byte audit windows identifies
+the remaining penalty. Every captured forecast sequence reproduces the real
+CUDA scorer within `1e-8` bits and its terminal field exactly. Averaging all
+within-window forecast permutations analytically gives the identity
+`actual = constant-at-window-mean + dispersion penalty − alignment gain`:
+**8.1148 = 7.9299 + 0.1863 − 0.0014 bpb**. Alignment gain is
+0.0014 ± 0.0071 bpb standard error, again unresolved. Mean prediction 0.4489
+is close to target-one frequency 0.4463, but forecast variance 0.00761 adds
+loss without demonstrated useful timing. The window-mean constant is a
+post-hoc diagnostic, not a deployable oracle or an evolved mechanism; changing
+the supplied decoder to remove that variance would not establish acquisition.
+Queued probe 6422 and `forecast_decomposition.json` preserve this evidence.
+
+Training-only GPU probe **6443** (`substrate_conservation_probe/boundary_results.json`)
+measured the frozen h2 champion over 3,072 predictions after a 1,024-bit warmup.
+Its observed output sites were **100% exactly Boolean**. Forecast variance was
+0.00744784, compared with 0.00770887 from the sum of individual site variances
+divided by `32²`; covariance contributed only −0.00026103. This supports a
+nearly independent Boolean-gas readout account of the fluctuations, not a
+useful predictor or a proof that all underlying dynamics are independent.
+
+Training-only mutation probe **6444** (`substrate_bottleneck_probe/results.json`)
+also used frozen h2 physics and explicit two-phase timing. Parent/child fitness
+correlation across matched uniform founders on independent window set B was
+0.02078 at mutation dose 8, versus 0.15565 at dose 1. At dose 8, champion
+children averaged **+0.04355 ± 0.01270 SE bpb** relative to the parent on B
+(SE across 32 children). The child selected as best on set A improved there by
+0.00964 bpb but was 0.000076 bpb worse on B. At dose 1, the A-selected child
+was 0.01875 bpb worse on B. A and B are disjoint sampled windows of already-used
+training data, not pristine holdouts. This supports weak heritable fitness and
+selection noise as additional bottlenecks; it does not show that simply reducing
+mutation dose resolves the plateau. Initialization, mutation and selection remain
+unchanged by the conservative-law correction.
+
+### Current search priors and timing costs
+
+Births continue to use local nearest-neighbor walks, mixing 75% reflected finite perturbations
+with 25% uniform scalar resets, plus optional in-world periodic segment copies.
+No field is fitted to the corpus, and no prebuilt circuit or task-solving
+organism initializes evolution. These mutation choices remain hypotheses.
+
+Four dimensions are a tested implementation default, **not a proven optimum**.
+More dimensions shorten geometric routes at fixed site count but add coordinate
+planes, synchronization, indexing and locality costs. One phase always updates
+`volume/4` blocks. `--phases-per-bit 0` is the default and resolves to a complete
+all-plane cycle: 2, 6 or 12 phases in 2D, 3D or 4D. Explicit
+`--phases-per-bit 2` remains a diagnostic control, not the 4D default. Twelve
+phases cost **six times the block updates per bit** of two phases; a matched
+wall budget therefore trades evolutionary throughput for causal reach.
+
+With the default 4D side-8 geometry, input site 0 and observation sites
+2048–2079, the earliest structural input-to-output lags under two-phase
+stepping are **`[5,4,3,3,2,4]` bits**, for input reveals beginning at phase
+indices `[0,2,4,6,8,10]` respectively. Each life resets at phase zero, so its
+first revealed bit has lower lag 5. Full-cycle stepping permits that bit to
+affect the next prediction and removes the six bit-dependent schedule classes.
+These are structural light-cone bounds: a path permits, but does not guarantee,
+a nonzero numerical response in a particular state or the mean decoder.
+
+Probe 6443 tested next-bit input interventions at all six old schedule classes:
+the measured NLL effect was exactly zero with two phases under both laws,
+but nonzero with twelve phases in all six cases (h2: 0.110–0.210 bits;
+`P`: 0.000284–0.000287 bits). This is measured causal bandwidth in the probed
+states, not useful target alignment or acquisition.
+
+The fused CUDA path retains one fitting world in shared memory for a whole
+life; larger worlds use global phase launches without a physics change.
+Throughput and useful causal effects must be measured under the same budget.
+
+### Evidence, recovery and diagnostic interpretation
+
+Each individual is evaluated on the same K sequential raw-byte windows before
+birth selection. All scores are bit NLL divided by actual scored **bytes**,
+including a short final corpus window. Every life resets to inherited state
+and schedule phase zero. Within a life, prediction precedes each bit reveal;
+no target, loss or correctness indicator enters physics.
+
+Reproduction uses tie-averaged linear rank with 5% uniform exploration and
+complete generational replacement. Development never selects parents. With an
+explicit development file, every candidate is scored on that complete fixed
+file for exported-champion selection. Without one, the export is the current
+cohort's training winner: historical minima over rotating text are invalid.
+Reported bpb is predictive loss, not model-description cost or a native charged
+score. A short calibration source is development evidence, not an untouched
+test merely because its filename differs.
+
+Checkpoint commit order is durable journal → atomic initial/latest snapshot →
+derived best export. Latest carries the complete evaluated population, identities,
+source copies' hashes, generation cursor, counters and journal prefix digest.
+Recovery rejects inconsistent committed data, truncates an uncommitted journal
+suffix, and replays deterministic generation-indexed RNG. Missing first latest
+can recover from durable initial; corrupt latest is not silently bypassed.
+Implementation and PTX identity are checked, so preserve the executable with runs.
+Old h1/h2 checkpoints require their frozen original binaries; the removed
+restoration API and new physics identity are a clean cutover, not a replay shim.
+Historical journals can still be plotted without loading them as current physics.
+
+The diagnostic compares the same scored suffix after actual input, all-neutral
+input, neutral prefix only, and byte-permuted prefix only. Initial state, targets
+and phase schedule are matched. Positive paired differences establish useful
+input/history dependence at that horizon, not a learned update algorithm.
+Constant prefixes can make permutation a no-op. The spatial viewer displays
+actual captured autonomous trajectories and paired perturbations, including
+fourth-coordinate slices; activity and signal spread alone earn no learning
+claim. Acquisition, generality and cumulative invention remain separate gates.
+
 ## Collective predictive contribution
 
 The collective experiment keeps predictive bpb rather than adding diversity

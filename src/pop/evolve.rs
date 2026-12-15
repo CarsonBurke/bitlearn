@@ -360,7 +360,7 @@ pub fn evolve(
             start_generation, loaded.sequence
         );
     }
-    let mut tb = match TbLogger::create(&tb_dir) {
+    let mut tb = match TbLogger::create(&tb_dir, start_generation as i64) {
         Ok(w) => {
             eprintln!("tensorboard logdir → {}", tb_dir.display());
             Some(w)
@@ -523,39 +523,59 @@ pub fn evolve(
         let _ = tb.add_scalar(
             "baseline/constant_train_bpb",
             baselines_train.constant_bpb,
-            0,
+            start_generation as i64,
         );
-        let _ = tb.add_scalar("baseline/unigram_train_bpb", baselines_train.unigram_bpb, 0);
-        let _ = tb.add_scalar("baseline/markov1_train_bpb", baselines_train.markov1_bpb, 0);
+        let _ = tb.add_scalar(
+            "baseline/unigram_train_bpb",
+            baselines_train.unigram_bpb,
+            start_generation as i64,
+        );
+        let _ = tb.add_scalar(
+            "baseline/markov1_train_bpb",
+            baselines_train.markov1_bpb,
+            start_generation as i64,
+        );
         let _ = tb.add_scalar(
             "baseline/pos_marginal_train_bpb",
             baselines_train.pos_marginal_bpb,
-            0,
+            start_generation as i64,
         );
-        let _ = tb.add_scalar("baseline/unigram_val_bpb", baselines_val.unigram_bpb, 0);
-        let _ = tb.add_scalar("baseline/markov1_val_bpb", baselines_val.markov1_bpb, 0);
+        let _ = tb.add_scalar(
+            "baseline/unigram_val_bpb",
+            baselines_val.unigram_bpb,
+            start_generation as i64,
+        );
+        let _ = tb.add_scalar(
+            "baseline/markov1_val_bpb",
+            baselines_val.markov1_bpb,
+            start_generation as i64,
+        );
         let _ = tb.add_scalar(
             "baseline/pos_marginal_val_bpb",
             baselines_val.pos_marginal_bpb,
-            0,
+            start_generation as i64,
         );
         let _ = tb.add_scalar(
             "baseline/cat_unigram_val_bpb",
             baselines_val.cat_unigram_bpb,
-            0,
+            start_generation as i64,
         );
         let _ = tb.add_scalar(
             "baseline/cat_markov1_val_bpb",
             baselines_val.cat_markov1_bpb,
-            0,
+            start_generation as i64,
         );
         let _ = tb.add_scalar(
             "baseline/cat_unigram_train_bpb",
             baselines_train.cat_unigram_bpb,
-            0,
+            start_generation as i64,
         );
-        let _ = tb.add_scalar("baseline/unigram_p1", baselines_train.unigram_p1, 0);
-        references.log(tb, 0);
+        let _ = tb.add_scalar(
+            "baseline/unigram_p1",
+            baselines_train.unigram_p1,
+            start_generation as i64,
+        );
+        references.log(tb, start_generation as i64);
         let _ = tb.flush();
     }
 

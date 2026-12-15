@@ -30,7 +30,7 @@ fn main() -> anyhow::Result<()> {
         .slice_bytes_in_range(0, pool_end, cfg.val_bytes);
     let baseline = baseline_report_windowed(&val, cfg.train_bytes, cfg.eps);
     let tb_dir = std::path::Path::new("runs/adaptive_chain/tb");
-    let mut tb = TbLogger::create(tb_dir)?;
+    let mut tb = TbLogger::create(tb_dir, 0)?;
 
     println!(
         "train pool {:.3} MB ({} codepoints), held out {:.3} MB ({} independent lives)",

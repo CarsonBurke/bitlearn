@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Boolean substrate · Causal program trace</title>
+<style>
+:root{font:14px system-ui,sans-serif;color:#e7edf6;background:#0b111b;color-scheme:dark;--muted:#a0aec1;--line:#2b384e;--green:#6fe4be;--blue:#85adff;--orange:#ffb57d}*{box-sizing:border-box}body{margin:0}header{padding:28px 32px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:20px;align-items:center}h1{font-size:25px;margin:5px 0 8px;letter-spacing:-.6px}h2{font-size:15px;margin:0 0 14px}h3{font-size:13px;margin:15px 0 8px}p{margin:6px 0;line-height:1.6}.eyebrow{text-transform:uppercase;letter-spacing:2px;color:var(--green);font-size:11px}.muted,.help,footer{color:var(--muted)}.badge{padding:10px 14px;border:1px solid var(--line);border-radius:8px;white-space:nowrap}.layout{display:grid;grid-template-columns:285px minmax(0,1fr);max-width:1900px;margin:auto}aside{border-right:1px solid var(--line);padding:22px;display:flex;flex-direction:column;gap:24px}main{padding:24px;min-width:0}section.panel{background:#101a29;border:1px solid var(--line);border-radius:10px;padding:19px;margin-bottom:18px}.field{margin:12px 0}label{display:block;margin-bottom:7px;color:#c8d4e4}input,select,button{font:inherit}select,button,input[type=number]{background:#18263a;color:#edf4ff;border:1px solid #40536e;border-radius:6px;padding:8px;max-width:100%}select{width:100%}button{cursor:pointer}button:hover{border-color:var(--green)}button:disabled{opacity:.4;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible,canvas:focus-visible{outline:2px solid var(--green);outline-offset:3px}input[type=range]{width:100%;accent-color:var(--green)}.buttons{display:flex;gap:7px}.buttons button{flex:1}.row{display:flex;justify-content:space-between;align-items:center;gap:10px}.help{font-size:12px}.mono,pre,code,td{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.legend{display:flex;flex-wrap:wrap;gap:18px;font-size:12px;margin:12px 0}.legend span:before{content:'●';margin-right:6px;color:var(--color)}canvas{display:block;width:100%;height:220px;cursor:crosshair}table{border-collapse:collapse;width:100%;font-size:12px}th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);white-space:nowrap}th{color:var(--muted);font-weight:500}tr.active{background:#25443e;color:#c5ffeb}.scroll{overflow:auto}.graph{height:420px;background:#0a111d;border-radius:7px;overflow:auto}.graph svg{display:block;min-width:100%;min-height:100%}.edge{stroke:#40556e;stroke-width:1;opacity:.2}.edge.selected{stroke:var(--orange);stroke-width:2;opacity:1}.gate{cursor:pointer}.gate rect{fill:#24344b;stroke:#617189;stroke-width:1}.gate.on rect{fill:#286757;stroke:#82d8bb}.gate.selected rect{stroke:#ffbf88;stroke-width:3}.gate text{fill:#f0f6ff;font:10px ui-monospace,monospace;pointer-events:none}.input-node{fill:#8ea6c3}.input-label{fill:#a0aec1;font:9px ui-monospace,monospace}.bit-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(50px,1fr));gap:5px}.bit{background:#17263a;border:1px solid #3b4d68;border-radius:5px;text-align:center;padding:5px 2px;font:12px ui-monospace,monospace}.bit small{display:block;color:var(--muted);font:10px system-ui,sans-serif;margin-bottom:3px}.bit.on{background:#194b41;border-color:#477e70}.bit.changed{border-color:var(--orange);box-shadow:inset 0 -2px var(--orange)}.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(250px,.7fr);gap:20px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;line-height:1.7;max-height:420px;overflow:auto}summary{cursor:pointer;padding:8px 0;color:#c7d7ec}.warning{border-left:3px solid var(--orange);padding-left:13px;color:#c7d0df;font-size:12px}.error{margin:20px;padding:15px;background:#4d2127;border:1px solid #f79494}footer{padding:15px 0;font-size:12px}#frameValue{color:var(--green)}#gateInputs{overflow-wrap:anywhere}#truthTable td,#truthTable th{padding:5px 8px}@media(max-width:900px){header{padding:20px;align-items:flex-start;flex-direction:column}.layout{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr;padding:20px}main{padding:15px}.split{grid-template-columns:1fr}.graph{height:350px}}@media(max-width:520px){aside{grid-template-columns:1fr}.badge{white-space:normal}h1{font-size:22px}section.panel{padding:13px}}
+#timeline{height:330px}
+</style>
+</head>
+<body>
+<header><div><div class="eyebrow">Digital Boolean program · frozen genome</div><h1>Causal program trace</h1><p class="muted">Real CUDA memory transitions. Exact feedback. Offline inspection.</p></div><div class="badge" id="layoutBadge">Validating trace</div></header>
+<div id="error" class="error" role="alert" hidden></div>
+<div class="layout" id="viewer" hidden>
+<aside aria-label="Playback and program controls">
+<div><h2>01 / Captured transitions</h2><label for="frame">Selected reveal <output id="frameValue"></output></label><input id="frame" type="range" min="0" max="0" step="1" value="0"><div class="buttons"><button id="previous" aria-label="Previous transition">Back</button><button id="play">Play</button><button id="next" aria-label="Next transition">Next</button></div><div class="field"><label for="speed">Playback speed</label><select id="speed"><option value="1">1 bit / second</option><option value="4" selected>4 bits / second</option><option value="12">12 bits / second</option></select></div><p class="help">Each frame scores the pre-reveal prediction, then records one simultaneous memory/prediction commit. No interpolation or simulation.</p></div>
+<div><h2>02 / Feedback condition</h2><label for="condition">Inspect frozen program under</label><select id="condition"><option value="0">Informative prefix</option><option value="1">Neutral prefix</option><option value="2">Opposite prefix</option></select><p class="help">All conditions have identical inherited state and targets. Only prefix feedback differs; the suffix reveals the same inputs. Neutral supplies only ONE, not the target, prediction or residual.</p><p id="prefixInfo" class="help"></p></div>
+<div><h2>03 / Gate inspector</h2><label for="gate">Select gate (or click diagram)</label><select id="gate"></select><p id="gateInputs" class="help mono"></p><table id="truthTable"><thead><tr><th>s₀</th><th>s₁</th><th>s₂</th><th>out</th></tr></thead><tbody></tbody></table><p id="gateOutput" class="help"></p><p class="help">Truth-table index = s₀ + 2s₁ + 4s₂. Highlighted row uses the recorded pre-commit wires.</p></div>
+</aside>
+<main>
+<section class="panel"><div class="row"><h2>Prediction, reveal &amp; state timeline</h2><span class="help" id="phase"></span></div><div class="legend"><span style="--color:var(--green)">Informative</span><span style="--color:var(--blue)">Neutral prefix</span><span style="--color:var(--orange)">Opposite prefix</span><span style="--color:#eef4ff">Target dots</span></div><canvas id="timeline" tabindex="0" aria-label="Prediction, signed feedback error and changed-memory timeline. Click to select a bit; arrow keys step, Space plays."></canvas><p class="help">Top: pre-reveal probability of one (0–1), with target bits. Middle: signed input − p (−1…1); absent feedback is a gap, not zero error. Bottom: fraction of memory bits changed by each reveal (0–1). Orange divider marks the shared suffix. Click to inspect.</p><div class="scroll"><table><thead><tr><th>Condition</th><th>q before → after</th><th>P(1)</th><th>Target</th><th>Reveal</th><th>Error (input − p)</th><th>Loss / bit</th><th>Memory Δ</th></tr></thead><tbody id="conditionRows"></tbody></table></div></section>
+<section class="panel"><h2>Gate topology · old memory + feedback → combinational DAG</h2><div class="graph" id="graph"><svg id="circuit" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Gate dependency diagram; use gate selector for keyboard inspection"></svg></div><p class="help">Every gate and all three incoming connections are shown. Columns are dependency depth, not microticks. Teal = gate output 1; selected gate and its inputs are orange. Scroll to inspect large programs. Source names M are old memory; feedback wires are labeled by port.</p></section>
+<section class="panel"><div class="split"><div><h2>Writable memory · before → after</h2><div class="bit-grid" id="memory"></div><p class="help">Orange underline marks changed memory. Each cell's tooltip identifies its next-state source. Every write commits together; routed reads never see another new bit.</p></div><div><h2>Exact feedback ports</h2><div class="bit-grid" id="ports"></div><p class="help" id="residual"></p><details><summary>Prediction &amp; memory output routing</summary><pre id="routing"></pre></details></div></div></section>
+<section class="panel"><h2>Paired suffix evidence</h2><pre id="causalSummary"></pre><p class="warning">Causal sensitivity is not discovered learning. These paired runs hold genome, targets and suffix input fixed, but a beneficial prefix effect alone does not identify acquisition or a learning algorithm. Constructive NAND/memory witnesses demonstrate representability, not evolutionary discovery. Synthetic probe bpb is not text-corpus performance.</p></section>
+<section class="panel"><h2>Constructed acquisition witness · real CUDA, not evolved</h2><p class="help">A separate four-gate signed-error counter: eight informative observations, eight transitions without feedback, then one opposite reveal. The two-bit prediction persists and changes incrementally rather than copying the most recent input. This circuit is never a founder.</p><div class="scroll"><table><thead><tr><th>Bit / phase</th><th>Positive experience q</th><th>Negative experience q</th><th>Unexposed q</th></tr></thead><tbody id="acquisitionRows"></tbody></table></div></section>
+<details><summary>Complete topology, inherited state &amp; truth tables</summary><pre id="genome"></pre></details><details><summary>Construction proof &amp; provenance</summary><pre id="metadata"></pre></details>
+<footer>No external resources · network blocked by Content Security Policy · captured state playback only. Gate values are host-side inspection cross-checked against CUDA output routing, not a browser simulation.</footer>
+</main></div>
+<script id="trace-data" type="application/json">__SUBSTRATE_TRACE_JSON__</script>
+<script>
+'use strict';
+(() => {
+  const $ = id => document.getElementById(id);
+  const require = (ok, message) => { if (!ok) throw new Error(message); };
+  let timer = null;
+  try {
+    const trace = JSON.parse($('trace-data').textContent);
+    require(trace.schema === 5 && trace.kind === 'substrate_trace', 'Expected a schema-5 Boolean feedback trace.');
+    const layout = trace.layout, genome = trace.genome, frames = trace.frames;
+    const integer = value => Number.isSafeInteger(value) && value >= 0;
+    require(layout && integer(layout.gates) && layout.gates > 0 && integer(layout.state_bits) && layout.state_bits > 0 && integer(layout.prediction_bits) && layout.prediction_bits >= 1 && layout.prediction_bits <= 31, 'Invalid program layout.');
+    const B = layout.prediction_bits, M = layout.state_bits, P = 2 * B + 6, I = M + P, G = layout.gates;
+    const binary = (values, length) => Array.isArray(values) && values.length === length && values.every(v => v === 0 || v === 1);
+    const validState = state => state && binary(state.bits, M) && integer(state.prediction) && state.prediction < 2 ** B;
+    require(genome && Array.isArray(genome.gates) && genome.gates.length === G && binary(genome.initial_state, M) && integer(genome.initial_prediction) && genome.initial_prediction < 2 ** B, 'Invalid inherited program.');
+    genome.gates.forEach((gate, i) => require(gate && Array.isArray(gate.sources) && gate.sources.length === 3 && gate.sources.every(s => integer(s) && s < I + i) && integer(gate.table) && gate.table < 256, `Invalid gate ${i}.`));
+    for (const [name, count] of [['next_state', M], ['outputs', B]]) require(Array.isArray(genome[name]) && genome[name].length === count && genome[name].every(s => integer(s) && s < I + G), `Invalid ${name} routing.`);
+    require(Array.isArray(frames) && frames.length > 0 && trace.metadata && trace.metadata.model === 'boolean-feedback-v1', 'Missing captured frames or incompatible model.');
+    const names = ['informative', 'neutral_prefix', 'opposite_prefix'];
+    frames.forEach((frame, index) => {
+      require(frame.bit === index && (frame.target === 0 || frame.target === 1) && Array.isArray(frame.conditions) && frame.conditions.length === 3, `Invalid frame ${index}.`);
+      frame.conditions.forEach((c, i) => require(c.name === names[i] && validState(c.before) && validState(c.after) && binary(c.ports, P) && binary(c.gate_values, G) && typeof c.valid === 'boolean' && (c.valid ? c.revealed_input === 0 || c.revealed_input === 1 : c.revealed_input === null) && Number.isFinite(c.probability) && c.probability > 0 && c.probability < 1 && Number.isSafeInteger(c.error_numerator) && Number.isFinite(c.loss_bits) && integer(c.changed_memory_bits) && c.changed_memory_bits <= M, `Invalid condition ${i} in frame ${index}.`));
+    });
+    const portNames = ['ZERO', 'ONE', 'VALID', 'INPUT', ...Array.from({length:B}, (_,i) => `Q${i}`), ...Array.from({length:B+2}, (_,i) => `E${i}`)];
+    const wireName = wire => wire < M ? `M${wire}` : wire < I ? portNames[wire-M] : `G${wire-I}`;
+    const colors = ['#6fe4be', '#85adff', '#ffb57d'];
+    let selected = 0, condition = 0, gateIndex = 0;
+    $('viewer').hidden = false;
+    $('layoutBadge').textContent = `${G} gates · ${M} memory bits · ${B}-bit prediction`;
+    $('frame').max = frames.length - 1;
+    $('prefixInfo').textContent = `Prefix: ${trace.metadata.prefix_bits} bits. Captured: ${frames.length} / ${trace.metadata.window_bits} bits in window 0.`;
+    $('genome').textContent = JSON.stringify(genome, null, 2);
+    $('metadata').textContent = JSON.stringify(trace.metadata, null, 2);
+    $('routing').textContent = ['PREDICTION (LSB first)', ...genome.outputs.map((s,i) => `q${i} ← ${wireName(s)} [wire ${s}]`), '', 'NEXT MEMORY', ...genome.next_state.map((s,i) => `M${i} ← ${wireName(s)} [wire ${s}]`)].join('\n');
+    const causal = trace.metadata.causal;
+    $('causalSummary').textContent = JSON.stringify({source:causal.source, windows:causal.windows, scored_bits_per_window:causal.score_end_bit-causal.score_start_bit, mean_informative_bpb:causal.mean_informative_bpb, neutral_minus_informative_bpb:causal.mean_neutral_minus_informative, opposite_minus_informative_bpb:causal.mean_opposite_minus_informative, fair_coin_bpb:8, interpretation:causal.interpretation}, null, 2);
+    const acquisition = trace.metadata.cuda_proof && trace.metadata.cuda_proof.acquisition;
+    require(acquisition && Array.isArray(acquisition.frames), 'Missing CUDA construction evidence.');
+    acquisition.frames.forEach(frame => {
+      const row = document.createElement('tr');
+      const cells = [`${frame.bit} / ${frame.phase}`, ...frame.conditions.map(c => `${c.before.prediction} → ${c.after.prediction}`)];
+      cells.forEach(value => { const td = document.createElement('td'); td.textContent = value; row.append(td); });
+      $('acquisitionRows').append(row);
+    });
+    const fragment = document.createDocumentFragment();
+    genome.gates.forEach((gate,i) => { const option = document.createElement('option'); option.value = i; option.textContent = `G${i} · table 0x${gate.table.toString(16).padStart(2,'0')}`; fragment.append(option); });
+    $('gate').append(fragment);
+    const cells = (parent, count, label) => Array.from({length:count}, (_,i) => { const node = document.createElement('div'), small = document.createElement('small'), value = document.createElement('span'); node.className = 'bit'; small.textContent = label(i); node.append(small,value); parent.append(node); return {node,value}; });
+    const memoryCells = cells($('memory'), M, i => `M${i}`), portCells = cells($('ports'), P, i => portNames[i]);
+    memoryCells.forEach((cell,i) => { cell.node.title = `Next M${i} reads ${wireName(genome.next_state[i])}, wire ${genome.next_state[i]}`; });
+    portCells.forEach((cell,i) => { cell.node.title = `Port offset ${i}; wire ${M+i}`; });
+    const NS = 'http://www.w3.org/2000/svg';
+    function svgNode(tag, attrs) { const node = document.createElementNS(NS,tag); for (const [key,value] of Object.entries(attrs)) node.setAttribute(key,value); return node; }
+    const depths = [], groups = [];
+    genome.gates.forEach((gate,i) => { const depth = 1 + Math.max(0,...gate.sources.map(s => s < I ? 0 : depths[s-I])); depths.push(depth); (groups[depth] ||= []).push(i); });
+    const graphHeight = Math.max(420, I * 13 + 20, ...groups.filter(Boolean).map(group => group.length * 29 + 30));
+    const maxDepth = groups.length-1, graphWidth = 120 + maxDepth*105;
+    const positions = Array(I+G);
+    for (let wire=0;wire<I;wire++) positions[wire] = {x:80,y:18+wire*13};
+    groups.forEach((group,depth) => group.forEach((i,row) => { positions[I+i] = {x:80+depth*105,y:25+row*29}; }));
+    const svg = $('circuit'); svg.setAttribute('viewBox',`0 0 ${graphWidth} ${graphHeight}`); svg.setAttribute('width',graphWidth); svg.setAttribute('height',graphHeight);
+    const edgeLayer = svgNode('g',{}), nodeLayer = svgNode('g',{}); svg.append(edgeLayer,nodeLayer);
+    for (let wire=0;wire<I;wire++) { const pos = positions[wire], text = svgNode('text',{x:pos.x-8,y:pos.y+3,'text-anchor':'end',class:'input-label'}); text.textContent = wireName(wire); nodeLayer.append(svgNode('circle',{cx:pos.x,cy:pos.y,r:2,class:'input-node'}),text); }
+    const gateNodes = [], edges = [];
+    genome.gates.forEach((gate,i) => {
+      const pos = positions[I+i];
+      gate.sources.forEach((source,slot) => { const from = positions[source]; const edge = svgNode('line',{x1:from.x,y1:from.y,x2:pos.x-23,y2:pos.y+(slot-1)*5,class:'edge'}); edgeLayer.append(edge); edges.push({node:edge,target:i}); });
+      const node = svgNode('g',{class:'gate', 'data-gate':i}), rect = svgNode('rect',{x:pos.x-23,y:pos.y-10,width:46,height:20,rx:4}), text = svgNode('text',{x:pos.x,y:pos.y+3,'text-anchor':'middle'}), title = svgNode('title',{});
+      text.textContent = `G${i}`; title.textContent = `G${i}: ${gate.sources.map(wireName).join(', ')}; table ${gate.table}`;
+      node.append(rect,text,title); node.addEventListener('click',() => { gateIndex=i; $('gate').value=i; render(); }); nodeLayer.append(node); gateNodes.push(node);
+    });
+    const truthRows = Array.from({length:8}, (_,index) => { const row = document.createElement('tr'); for (const value of [index&1,(index>>1)&1,(index>>2)&1,0]) {const td=document.createElement('td');td.textContent=value;row.append(td);} $('truthTable').tBodies[0].append(row); return row; });
+    function drawTimeline() {
+      const canvas = $('timeline'), width = Math.max(1,canvas.clientWidth), height=330, dpr=window.devicePixelRatio||1;
+      canvas.width = Math.round(width*dpr); canvas.height = Math.round(height*dpr);
+      const ctx = canvas.getContext('2d'); require(ctx, 'Canvas rendering unavailable.'); ctx.scale(dpr,dpr);
+      const left=30,right=width-10, span=Math.max(1,right-left), x=bit => left+bit/Math.max(1,frames.length-1)*span;
+      ctx.font='10px ui-monospace,monospace'; ctx.fillStyle='#a0aec1'; ctx.strokeStyle='#2b384e';
+      for (const [label,y] of [['p1',15],['p0',132],['e+1',160],['e0',197],['e−1',234],['Δ1',260],['Δ0',315]]) {ctx.fillText(label,0,y+3);ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(right,y);ctx.stroke();}
+      const prefix=trace.metadata.prefix_bits;
+      if(prefix<frames.length){ctx.strokeStyle='#ffb57d';ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(x(prefix),5);ctx.lineTo(x(prefix),320);ctx.stroke();ctx.setLineDash([]);}
+      for(let c=0;c<3;c++) {
+        ctx.strokeStyle=colors[c];ctx.lineWidth=1.5;
+        for(const memory of [false,true]) {ctx.beginPath();frames.forEach((frame,i)=>{const value=frame.conditions[c];const y=memory?315-value.changed_memory_bits/M*55:132-value.probability*117;if(i===0)ctx.moveTo(x(i),y);else ctx.lineTo(x(i),y);});ctx.stroke();}
+        ctx.beginPath();let connected=false;
+        frames.forEach((frame,i)=>{const value=frame.conditions[c];if(!value.valid){connected=false;return;}const y=197-value.error_numerator/(2**(B+1))*37;if(connected)ctx.lineTo(x(i),y);else ctx.moveTo(x(i),y);connected=true;});ctx.stroke();
+      }
+      ctx.fillStyle='#eef4ff';frames.forEach((frame,i)=>{ctx.beginPath();ctx.arc(x(i),132-frame.target*117,1.6,0,Math.PI*2);ctx.fill();});
+      ctx.strokeStyle='#ffffff';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x(selected),5);ctx.lineTo(x(selected),320);ctx.stroke();
+    }
+    function render() {
+      const frame=frames[selected], c=frame.conditions[condition], gate=genome.gates[gateIndex], wires=[...c.before.bits,...c.ports,...c.gate_values];
+      $('frame').value=selected; $('frameValue').textContent=`${selected+1} / ${frames.length}`;
+      $('previous').disabled=selected===0; $('next').disabled=selected===frames.length-1;
+      $('phase').textContent=`Bit ${frame.bit} · ${frame.scored?'shared suffix / scored':'intervened prefix / not scored'}`;
+      $('conditionRows').replaceChildren();
+      frame.conditions.forEach((value,i)=>{const row=document.createElement('tr');if(i===condition)row.className='active';const cells=[names[i],`${value.before.prediction} → ${value.after.prediction}`,value.probability.toPrecision(12),frame.target,value.valid?value.revealed_input:'invalid',value.valid?`${value.error_numerator} / ${2**(B+1)}`:'suppressed',value.loss_bits.toFixed(5),`${value.changed_memory_bits} / ${M}`];for(const cell of cells){const td=document.createElement('td');td.textContent=cell;row.append(td);}$('conditionRows').append(row);});
+      memoryCells.forEach((cell,i)=>{cell.value.textContent=`${c.before.bits[i]}→${c.after.bits[i]}`;cell.node.className=`bit${c.after.bits[i]?' on':''}${c.before.bits[i]!==c.after.bits[i]?' changed':''}`;});
+      portCells.forEach((cell,i)=>{cell.value.textContent=c.ports[i];cell.node.className=`bit${c.ports[i]?' on':''}`;});
+      $('residual').textContent=`Q0…Q${B-1}: prediction code, LSB first. E0…E${B+1}: signed ${B+2}-bit two's complement, LSB first. Residual = ${c.error_numerator} / ${2**(B+1)} = ${(c.error_numerator/2**(B+1)).toPrecision(10)}. ${c.valid?'Input − pre-reveal probability.':'Invalid feedback: all ports zero except ONE.'}`;
+      gateNodes.forEach((node,i)=>{node.setAttribute('class',`gate${c.gate_values[i]?' on':''}${i===gateIndex?' selected':''}`);});
+      edges.forEach(edge=>edge.node.setAttribute('class',`edge${edge.target===gateIndex?' selected':''}`));
+      const index=gate.sources.reduce((result,source,slot)=>result+wires[source]*2**slot,0);
+      $('gateInputs').textContent=gate.sources.map((source,slot)=>`s${slot} ← ${wireName(source)} [wire ${source}] = ${wires[source]}`).join('\n');
+      $('gateInputs').style.whiteSpace='pre-line';
+      truthRows.forEach((row,i)=>{row.lastChild.textContent=(gate.table>>i)&1;row.className=i===index?'active':'';});
+      $('gateOutput').textContent=`G${gateIndex} = ${c.gate_values[gateIndex]} · wire ${I+gateIndex} · table 0x${gate.table.toString(16).padStart(2,'0')} · depth ${depths[gateIndex]}`;
+      drawTimeline();
+    }
+    function stop(){if(timer!==null)clearInterval(timer);timer=null;$('play').textContent='Play';}
+    function play(){if(timer!==null){stop();return;}if(selected===frames.length-1)selected=0;$('play').textContent='Pause';render();timer=setInterval(()=>{if(selected>=frames.length-1){stop();return;}selected++;render();if(selected===frames.length-1)stop();},1000/Number($('speed').value));}
+    function step(delta){stop();selected=Math.max(0,Math.min(frames.length-1,selected+delta));render();}
+    $('previous').addEventListener('click',()=>step(-1));$('next').addEventListener('click',()=>step(1));$('play').addEventListener('click',play);
+    $('frame').addEventListener('input',()=>{stop();selected=Number($('frame').value);render();});
+    $('condition').addEventListener('change',()=>{condition=Number($('condition').value);render();});
+    $('gate').addEventListener('change',()=>{gateIndex=Number($('gate').value);render();});
+    $('speed').addEventListener('change',()=>{if(timer!==null){stop();play();}});
+    $('timeline').addEventListener('click',event=>{stop();const bounds=$('timeline').getBoundingClientRect();selected=Math.max(0,Math.min(frames.length-1,Math.round((event.clientX-bounds.left-30)/Math.max(1,bounds.width-40)*(frames.length-1))));render();});
+    $('timeline').addEventListener('keydown',event=>{if(event.key==='ArrowLeft'){event.preventDefault();step(-1);}else if(event.key==='ArrowRight'){event.preventDefault();step(1);}else if(event.key===' '){event.preventDefault();play();}});
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
+    window.addEventListener('resize',drawTimeline);
+    render();
+  } catch(error) {
+    if(timer!==null)clearInterval(timer);
+    $('error').hidden=false;$('error').textContent=`Cannot display trace: ${error.message || error}`;$('layoutBadge').textContent='Viewer error';
+    document.querySelectorAll('aside input,aside select,aside button').forEach(element=>{element.disabled=true;});
+  }
+})();
+</script>
+</body>
+</html>

@@ -71,7 +71,7 @@ fn main() -> anyhow::Result<()> {
         scored_bytes,
     );
     let tb_dir = std::path::Path::new("runs/cross_byte_chain/tb");
-    let mut tb = TbLogger::create(tb_dir)?;
+    let mut tb = TbLogger::create(tb_dir, 0)?;
     tb.add_scalar("reference/cross_byte_low5_val_bpb", held_out.bpb, 0)?;
     tb.add_scalar("reference/cross_byte_low5_val_score", held_out.score, 0)?;
     tb.add_scalar(

@@ -14,6 +14,16 @@ use super::Command;
 
 pub(super) fn run(command: Command) -> Result<()> {
     match command {
+        Command::Substrate(args) => bitlearn::substrate::runner::run(args)?,
+        Command::SubstrateResume {
+            run_dir,
+            additional_generations,
+        } => bitlearn::substrate::runner::resume(&run_dir, additional_generations)?,
+        Command::SubstrateEval { checkpoint, data } => {
+            bitlearn::substrate::runner::evaluate(&checkpoint, &data)?
+        }
+        Command::SubstrateDiagnose(args) => bitlearn::substrate::diagnostics::run(args)?,
+        Command::SubstrateTensorboard(args) => bitlearn::substrate::tensorboard::export(args)?,
         Command::Collective(args) => bitlearn::emergence::collective::run(args)?,
         Command::CollectiveResume {
             run_dir,

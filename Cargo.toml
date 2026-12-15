@@ -10,6 +10,8 @@ build = "build.rs"
 [features]
 default = ["cuda"]
 cuda = ["dep:cudarc"]
+mujoco = []
+rocm = []
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -41,3 +43,59 @@ opt-level = 3
 [[bench]]
 name = "eval_throughput"
 harness = false
+
+[[example]]
+name = "hc_field_evolve"
+required-features = ["mujoco"]
+
+[[example]]
+name = "hc_field32_evolve"
+required-features = ["mujoco"]
+
+[[example]]
+name = "hc_alg_evolve"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_alg_inspect"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_alg_ramp"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_soft_evolve"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_soft_inspect"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_machine_evolve"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_machine_inspect"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_unifield_evolve"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_unifield_inspect"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_ha32_evolve"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_ht32_evolve"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_ht24_evolve"
+required-features = ["mujoco", "rocm"]

@@ -1,5 +1,20 @@
 # bitlearn
 
+## Goal (Governing Research Objective)
+
+**Evolutionary discovery of novel learning systems from scratch**: evolve inherited programs that *acquire* predictive knowledge during their lifetime from raw experience, without installing a gradient optimizer, neural architecture, context estimator, or task-solving seed. Raw UTF-8 next-bit compression is the environment, not the whole objective; the long-term aim is to recover and causally understand evolved update mechanisms and test whether their principles transfer to conventional learners (1 bpb is the aspirational capability ceiling).
+
+Success requires three distinct forms of evidence (raw bpb alone is insufficient):
+1. **Acquisition:** observations update internal state to beat neutral/opposite experience on matched query suffixes (not a fixed innate predictor).
+2. **Generality:** the frozen mechanism transfers to untouched data and conditions.
+3. **Cumulative invention:** descendants preserve useful computation and extend it.
+
+**Active focus (`src/softcpu/`):** a minimal soft universal computer (registers, RAM, 12 generic ALU/memory ops, smooth computed addressing, relative jumps, I/O ports `IN`/`PRED`/`ERR`/`ONE`) with per-segment comparative selection from random founders. Immediate milestone: cross the simultaneous-assembly valley under per-life byte relabeling (or equivalent anti-memorization pressure) to evolve the first genuine within-life learner (non-zero informative-vs-neutral suffix gap generalizing to untouched windows), without supplying a learner or seed. See `PLAN.md` ("Governing research objective" and "Soft universal computer").
+
+---
+
+## Historical Native VM Reference
+
 Evolve soft-bit von Neumann programs that compress UTF-8 under a compute budget. Metric: **val bpb**. Design lock: `PLAN.md` / `README.md`.
 
 **Locks:** **raw UTF-8 bit I/O** (MSB-first, `n_bits = 8·n_bytes`; soft `K_IN`/`K_OUT` decode to `1..=168` *stream bits*) · single writable bulk · **position-independent addressing** (abs window 1024; rel index ±512 → `rel_offset`: unit to ±384, quadratic to ±16768; dangling = neutral) · **growth = in-frame tandem segmental duplication** (deletion is its inverse) · **fixed per-step op allowance** (`ops_per_step`, default **128** — a physics constant, not derived from the window; `0` = auto `hard_ops_budget / n_bits`, which equals 128 at the default budget and window; unspent share forfeited; `--hard-ops-budget 0` derives the budget as `ops_per_step · n_bits`, keeping rent invariant when the window scales) · **order-based selection** (`--selection rank` default: 95% top-`select_frac` exponential *rank* exploitation `exp(−r/(select_rank_temp·pool))` + 5% randomized systematic full-support exploration; `qd` = MAP-Elites behaviour archive, the opt-in answer to objective deception — see below) · **no elites** (`--elite 0`) · **asexual birth** (`crossover_p` and `replication_ops` default **0** — crossover transplants an expected L/3 of an unrelated program, measured overwhelmingly destructive; chemistry was 95–99% of birth mutation load, drowning the `birth_mutation_cells` knob — both remain as opt-in experiment knobs) · thin harness, free bulk.

@@ -19,6 +19,26 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Evolve Boolean gate programs with causal prediction feedback and writable bit memory (CUDA only).
+    Substrate(bitlearn::substrate::runner::RunArgs),
+    /// Resume the latest complete substrate generation.
+    SubstrateResume {
+        #[arg(long)]
+        run_dir: PathBuf,
+        #[arg(long)]
+        additional_generations: Option<u64>,
+    },
+    /// Evaluate a frozen substrate champion on an explicit, distinct raw-byte source.
+    SubstrateEval {
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+    },
+    /// Verify digital-program semantics and export CUDA traces and paired causal diagnostics.
+    SubstrateDiagnose(bitlearn::substrate::diagnostics::DiagnoseArgs),
+    /// Backfill a committed substrate journal into a dedicated TensorBoard run.
+    SubstrateTensorboard(bitlearn::substrate::tensorboard::ExportArgs),
     /// Run prediction-driven collective ecology with free births and a population quota (CUDA only).
     Collective(bitlearn::emergence::collective::RunArgs),
     /// Resume the complete ecology, optionally extending its round target.
