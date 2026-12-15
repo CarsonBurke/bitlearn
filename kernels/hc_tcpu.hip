@@ -1,12 +1,13 @@
-// Bare-metal AMD RDNA 4 (gfx1201) L3-Resident Full-SIMD Soft-Wired Unified-Gate B_24 Register Machine
-// (`TensorCPU v8` / `W32-L3`) + Online Welford Obs + Fixed-Tau EMA Rew + ART-v4 Exact MuJoCo Physics.
+// Bare-metal AMD RDNA 4 (gfx1201) L3-Resident Full-SIMD Compact Residual B_24 Register Machine
+// (`TensorCPU v16` / `W32-L3`) + Online EMA Obs/Rew + ART-v4 Exact MuJoCo Physics.
 //
-// Principled v8 hardware architecture:
-//   - Unified write rule across V, S, and M: `r <- sat(exp(-(l*gv)^2)*r + sum beta_i*term_i)`
-//   - DSP saturating arithmetic (`±4096.0`) + unified `-1e5` divergence penalty (identical CPU/GPU)
-//   - FP32 V[0..7] (`RV[0..1]` in 48 VGPRs, `V[2..7]` in L1/L2 `wp[9..44]`) & FP32 S[0..7]
-//   - FP16 M[0..3] (`wp[45..332]`) with deterministic hash-seeded unbiased stochastic rounding
-//   - Both raw `REW` and fixed-timescale (`tau=200`) EMA-centered `REW_C` scalar ports
+// Principled v16 minimal residual hardware architecture (4V / 4S / 4M, 16 u32/op = 64 B cache line):
+//   - Pure additive residual superposition (`r <- sat(r + w*T)`, exact identity at w=0)
+//     + separate multiplicative exponential damping (`exp(-(w*g)^2)`) + evolvable per-register keep
+//   - IEEE-754 format-max saturation (`±FLT_MAX` for V/S, `±65504.0` for FP16 M)
+//   - FP32 V[0] in 24 VGPRs, V[1..3] in L1/L2 `wp[9..26]`, FP32 S[0..3] in 4 VGPRs (ZERO SHI LDS!)
+//   - Blank-slate FP16 M[0..3] (`wp[27..314]`) with deterministic hash-seeded unbiased SR (`orig_pc`)
+//   - Both raw `REW` and fixed-timescale (`tau=100`) EMA-centered `REW_C` scalar ports
 //   - Z_t (`PL[24..47][lane]`) in full FP32 inside existing `PL[53][32]` LDS -> 0 extra LDS!
 
 typedef unsigned char uint8_t;
@@ -17,21 +18,19 @@ typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
 
 #define TCPU_W 24
 #define TCPU_K 4
-#define TCPU_NV 8
-#define TCPU_NS 8
+#define TCPU_NV 4
+#define TCPU_NS 4
 #define TCPU_VU4 6                                   // 24 FP32 floats = 6 uint4s = 96 B/register
 #define TCPU_MU4 72                                  // 24x24 FP16 = 72 uint4s = 1,152 B/matrix
 #define TCPU_WELFORD_BASE 0                          // Welford om[17], ov[17] at wp[0..8] (9 uint4s)
-#define TCPU_VHI_BASE 9                              // FP32 V[1..7] at wp[9..50] (42 uint4s = 672 B/life, L1/L2)
-#define TCPU_M_BASE 51                               // Compact live FP16 matrices M[0..k_live-1] at wp[51 + slot*72]
-#define TCPU_L3_U4_PER_LIFE (TCPU_M_BASE + TCPU_K * TCPU_MU4) // 339 uint4s = 5,424 B/life max
+#define TCPU_VHI_BASE 9                              // FP32 V[1..3] at wp[9..26] (18 uint4s = 288 B/life, L1/L2)
+#define TCPU_M_BASE 27                               // Compact live FP16 matrices M[0..k_live-1] at wp[27 + slot*72]
+#define TCPU_L3_U4_PER_LIFE (TCPU_M_BASE + TCPU_K * TCPU_MU4) // 315 uint4s = 5,040 B/life max
 #define TCPU_MAX_OPS 80
-#define TCPU_OP_U32 29
-#define TCPU_PROG_HDR_U32 1
-#define TCPU_INIT_SCALE 0.20412415f                  // 1 / sqrt(24)
+#define TCPU_OP_U32 16
+#define TCPU_PROG_HDR_U32 5
 #define TCPU_RMS_COUNT_INIT 1e-4f
 #define TCPU_RMS_EPS 1e-8f
-#define TCPU_RMS_CLIP 10.0f
 #define TCPU_REW_EMA_TAU 100.0f
 #define TCPU_F32_MAX 3.402823466e38f
 #define TCPU_F16_MAX 65504.0f
@@ -72,15 +71,9 @@ __device__ __forceinline__ float sat_f16_range(float x) {
     return (x == x) ? fminf(fmaxf(x, -TCPU_F16_MAX), TCPU_F16_MAX) : 0.0f;
 }
 
-__device__ __forceinline__ void soft_assign_weights(float a, float& lam, float& alpha) {
-    float neg_a2 = -(a * a);
-    if (!is_finite_f32(neg_a2)) {
-        lam = 0.0f;
-        alpha = 1.0f;
-    } else {
-        lam = expf(neg_a2);
-        alpha = -expm1f(neg_a2);
-    }
+__device__ __forceinline__ float exp_damp_f32(float x) {
+    float neg_x2 = -(x * x);
+    return is_finite_f32(neg_x2) ? expf(neg_x2) : 0.0f;
 }
 
 __device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
@@ -1065,48 +1058,35 @@ __device__ __forceinline__ void tcpu_welford_obs_pair_f32(
     *wp_slot = make_uint4(__float_as_uint(m0), __float_as_uint(v0), __float_as_uint(m1), __float_as_uint(v1));
 }
 
-__device__ __forceinline__ float tcpu_dot_s12(
-    const float S[4], float (*SHI)[32], int lane, float rew_raw, float rew_cen, float done_p, const uint32_t u[6]
+__device__ __forceinline__ float tcpu_dot_s8(
+    const float S[4], float rew_raw, float rew_cen, float done_p, const uint32_t u[4]
 ) {
     f16x2 a0 = unpack_f16x2(u[0]), a1 = unpack_f16x2(u[1]);
-    f16x2 a4 = unpack_f16x2(u[4]), a5 = unpack_f16x2(u[5]);
-    float acc = (float)a0.x * S[0] + (float)a0.y * S[1] + (float)a1.x * S[2] + (float)a1.y * S[3]
-              + (float)a4.x * rew_raw + (float)a4.y * rew_cen
-              + (float)a5.x * done_p + (float)a5.y;
-    if (u[2] != 0u) {
-        f16x2 a2 = unpack_f16x2(u[2]);
-        acc += (float)a2.x * SHI[0][lane] + (float)a2.y * SHI[1][lane];
-    }
-    if (u[3] != 0u) {
-        f16x2 a3 = unpack_f16x2(u[3]);
-        acc += (float)a3.x * SHI[2][lane] + (float)a3.y * SHI[3][lane];
-    }
-    return acc;
+    f16x2 a2 = unpack_f16x2(u[2]), a3 = unpack_f16x2(u[3]);
+    return (float)a0.x * S[0] + (float)a0.y * S[1] + (float)a1.x * S[2] + (float)a1.y * S[3]
+         + (float)a2.x * rew_raw + (float)a2.y * rew_cen
+         + (float)a3.x * done_p + (float)a3.y;
 }
 
-__device__ __forceinline__ float tcpu_unpack_lane8(const uint32_t u[4], int idx) {
-    f16x2 h = unpack_f16x2(u[idx >> 1]);
-    return (idx & 1) ? (float)h.y : (float)h.x;
-}
-
-__device__ __forceinline__ void tcpu_mix_v10_f32(
+__device__ __forceinline__ void tcpu_mix_v6_f32(
     const float RV0[24], const float RI[17], uint4* __restrict__ wp,
-    uint32_t (*PL)[32], int lane, const uint32_t u[5], uint32_t vmask, float out[24]
+    uint32_t (*PL)[32], int lane, const uint32_t u[3], uint32_t vmask, float out[24]
 ) {
     #pragma unroll
     for (int j = 0; j < 24; ++j) out[j] = 0.0f;
+    f16x2 c01 = unpack_f16x2(u[0]);
     if (vmask & 0x1u) {
-        f16x2 c01 = unpack_f16x2(u[0]);
         float k0 = (float)c01.x;
         #pragma unroll
         for (int j = 0; j < 24; ++j) out[j] = fmaf(k0, RV0[j], out[j]);
     }
-    // V[1..7] live in FP32 inside wp[TCPU_VHI_BASE + (d-1)*6 .. +5] (L1/L2 resident)
-    if (vmask & 0xFEu) {
+    if (vmask & 0xEu) {
+        f16x2 c23 = unpack_f16x2(u[1]);
+        float ks[3] = {(float)c01.y, (float)c23.x, (float)c23.y};
         #pragma nounroll
-        for (int d = 1; d < 8; ++d) {
+        for (int d = 1; d < 4; ++d) {
             if (!(vmask & (1u << d))) continue;
-            float kd = tcpu_unpack_lane8(u, d);
+            float kd = ks[d - 1];
             int vb = TCPU_VHI_BASE + (d - 1) * TCPU_VU4;
             #pragma unroll
             for (int b = 0; b < 6; ++b) {
@@ -1118,99 +1098,67 @@ __device__ __forceinline__ void tcpu_mix_v10_f32(
             }
         }
     }
-    if (vmask & 0x300u) {
-        f16x2 c89 = unpack_f16x2(u[4]);
-        if (vmask & 0x100u) {
-            float k8 = (float)c89.x;
+    if (vmask & 0x30u) {
+        f16x2 c45 = unpack_f16x2(u[2]);
+        if (vmask & 0x10u) {
+            float k4 = (float)c45.x;
             #pragma unroll
-            for (int j = 0; j < 17; ++j) out[j] = fmaf(k8, RI[j], out[j]);
-            out[23] += k8;
+            for (int j = 0; j < 17; ++j) out[j] = fmaf(k4, RI[j], out[j]);
+            out[23] += k4;
         }
-        if (vmask & 0x200u) {
-            float k9 = (float)c89.y;
+        if (vmask & 0x20u) {
+            float k5 = (float)c45.y;
             #pragma unroll
-            for (int j = 0; j < 24; ++j) out[j] = fmaf(k9, __uint_as_float(PL[24 + j][lane]), out[j]);
+            for (int j = 0; j < 24; ++j) out[j] = fmaf(k5, __uint_as_float(PL[24 + j][lane]), out[j]);
         }
     }
 }
 
-__device__ __forceinline__ void tcpu_mix_v10_to_lds(
+__device__ __forceinline__ void tcpu_mix_v6_to_lds(
     const float RV0[24], const float RI[17], uint4* __restrict__ wp,
-    uint32_t (*PL)[32], int lane, const uint32_t u[5], uint32_t vmask
+    uint32_t (*PL)[32], int lane, const uint32_t u[3], uint32_t vmask
 ) {
     float tmp[24];
-    tcpu_mix_v10_f32(RV0, RI, wp, PL, lane, u, vmask, tmp);
+    tcpu_mix_v6_f32(RV0, RI, wp, PL, lane, u, vmask, tmp);
     #pragma unroll
     for (int j = 0; j < 24; ++j) PL[j][lane] = __float_as_uint(tmp[j]);
 }
 
-__device__ __forceinline__ void tcpu_write_s8_f32(
-    float S[4], float (*SHI)[32], int lane, float term,
-    const uint32_t wu[4], float gv, uint32_t wmask
+__device__ __forceinline__ void tcpu_scatter_s4_f32(
+    float S[4], float term, const float w[4], uint32_t wmask
 ) {
-    if (gv == 0.0f) return;
-    float t_fin = sat_f32(term);
-    if (wmask & 0xFu) {
-        #pragma unroll
-        for (int d = 0; d < 4; ++d) {
-            if (!(wmask & (1u << d))) continue;
-            float wd = tcpu_unpack_lane8(wu, d);
-            float lam, alpha;
-            soft_assign_weights(wd * gv, lam, alpha);
-            if (alpha == 0.0f) continue;
-            float tgt = (wd < 0.0f) ? -t_fin : t_fin;
-            S[d] = sat_f32(fmaf(lam, S[d], alpha * tgt));
-        }
-    }
-    if (wmask & 0xF0u) {
-        #pragma unroll
-        for (int d = 0; d < 4; ++d) {
-            int reg = 4 + d;
-            if (!(wmask & (1u << reg))) continue;
-            float wd = tcpu_unpack_lane8(wu, reg);
-            float lam, alpha;
-            soft_assign_weights(wd * gv, lam, alpha);
-            if (alpha == 0.0f) continue;
-            float tgt = (wd < 0.0f) ? -t_fin : t_fin;
-            SHI[d][lane] = sat_f32(fmaf(lam, SHI[d][lane], alpha * tgt));
+    float tf = sat_f32(term);
+    #pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        if (wmask & (1u << d)) {
+            S[d] = sat_f32(fmaf(w[d], tf, S[d]));
         }
     }
 }
 
-__device__ __forceinline__ void tcpu_write_v8_f32(
-    float RV0[24], uint4* __restrict__ wp, const float term[24],
-    const uint32_t wu[4], float gv, uint32_t wmask
+__device__ __forceinline__ void tcpu_scatter_v4_f32(
+    float RV0[24], uint4* __restrict__ wp, const float term[24], const float w[4], uint32_t wmask
 ) {
-    if (gv == 0.0f) return;
     if (wmask & 0x1u) {
-        float wd = tcpu_unpack_lane8(wu, 0);
-        float lam, alpha;
-        soft_assign_weights(wd * gv, lam, alpha);
-        if (alpha != 0.0f) {
-            float sgn_a = (wd < 0.0f) ? -alpha : alpha;
-            #pragma unroll
-            for (int j = 0; j < 24; ++j) {
-                RV0[j] = sat_f32(fmaf(lam, RV0[j], sgn_a * sat_f32(term[j])));
-            }
+        float w0 = w[0];
+        #pragma unroll
+        for (int j = 0; j < 24; ++j) {
+            RV0[j] = sat_f32(fmaf(w0, sat_f32(term[j]), RV0[j]));
         }
     }
-    if (wmask & 0xFEu) {
+    if (wmask & 0xEu) {
         #pragma nounroll
-        for (int reg = 1; reg < 8; ++reg) {
+        for (int reg = 1; reg < 4; ++reg) {
             if (!(wmask & (1u << reg))) continue;
-            float wd = tcpu_unpack_lane8(wu, reg);
-            float lam, alpha;
-            soft_assign_weights(wd * gv, lam, alpha);
-            if (alpha == 0.0f) continue;
-            float sgn_a = (wd < 0.0f) ? -alpha : alpha;
+            float wd = w[reg];
             int vb = TCPU_VHI_BASE + (reg - 1) * TCPU_VU4;
             #pragma unroll
             for (int b = 0; b < 6; ++b) {
                 uint4 v = wp[(vb + b) * 32];
-                float v0 = sat_f32(fmaf(lam, __uint_as_float(v.x), sgn_a * sat_f32(term[b * 4 + 0])));
-                float v1 = sat_f32(fmaf(lam, __uint_as_float(v.y), sgn_a * sat_f32(term[b * 4 + 1])));
-                float v2 = sat_f32(fmaf(lam, __uint_as_float(v.z), sgn_a * sat_f32(term[b * 4 + 2])));
-                float v3 = sat_f32(fmaf(lam, __uint_as_float(v.w), sgn_a * sat_f32(term[b * 4 + 3])));
+                float v0 = sat_f32(fmaf(wd, sat_f32(term[b * 4 + 0]), __uint_as_float(v.x)));
+                float v1 = sat_f32(fmaf(wd, sat_f32(term[b * 4 + 1]), __uint_as_float(v.y)));
+                float v2 = sat_f32(fmaf(wd, sat_f32(term[b * 4 + 2]), __uint_as_float(v.z)));
+                float v3 = sat_f32(fmaf(wd, sat_f32(term[b * 4 + 3]), __uint_as_float(v.w)));
                 wp[(vb + b) * 32] = make_uint4(
                     __float_as_uint(v0), __float_as_uint(v1), __float_as_uint(v2), __float_as_uint(v3)
                 );
@@ -1219,28 +1167,42 @@ __device__ __forceinline__ void tcpu_write_v8_f32(
     }
 }
 
+__device__ __forceinline__ void tcpu_scale_vhi_f32(
+    uint4* __restrict__ wp, int reg, float scale
+) {
+    int vb = TCPU_VHI_BASE + (reg - 1) * TCPU_VU4;
+    #pragma unroll
+    for (int b = 0; b < 6; ++b) {
+        uint4 v = wp[(vb + b) * 32];
+        float v0 = __uint_as_float(v.x) * scale;
+        float v1 = __uint_as_float(v.y) * scale;
+        float v2 = __uint_as_float(v.z) * scale;
+        float v3 = __uint_as_float(v.w) * scale;
+        wp[(vb + b) * 32] = make_uint4(
+            __float_as_uint(v0), __float_as_uint(v1), __float_as_uint(v2), __float_as_uint(v3)
+        );
+    }
+}
+
 __device__ __forceinline__ void tcpu_clear_vs_f32(
-    float RV0[24], uint4* __restrict__ wp, float S[4], float (*SHI)[32], int lane, bool uses_vhi
+    float RV0[24], uint4* __restrict__ wp, float S[4], bool uses_vhi
 ) {
     #pragma unroll
     for (int j = 0; j < 24; ++j) RV0[j] = 0.0f;
     #pragma unroll
-    for (int d = 0; d < 4; ++d) {
-        S[d] = 0.0f;
-        SHI[d][lane] = 0.0f;
-    }
+    for (int d = 0; d < 4; ++d) S[d] = 0.0f;
     if (uses_vhi) {
         #pragma nounroll
-        for (int i = 0; i < 7 * TCPU_VU4; ++i) {
+        for (int i = 0; i < 3 * TCPU_VU4; ++i) {
             wp[(TCPU_VHI_BASE + i) * 32] = make_uint4(0u, 0u, 0u, 0u);
         }
     }
 }
 
 __device__ __forceinline__ void tcpu_init_w32_l3(
-    uint4* __restrict__ wp, float RV0[24], float S[4], float (*SHI)[32], int lane,
+    uint4* __restrict__ wp, float RV0[24], float S[4],
     float& obs_count, float& rew_mean, float& rew_var, float& rew_count,
-    uint64_t lseed, int k_live, uint32_t m_orig_pack, bool uses_vhi, bool zero_ram
+    int k_live, bool uses_vhi
 ) {
     const uint32_t f1 = 0x3F800000u;
     #pragma unroll
@@ -1249,7 +1211,7 @@ __device__ __forceinline__ void tcpu_init_w32_l3(
     }
     wp[(TCPU_WELFORD_BASE + 8) * 32] = make_uint4(0u, f1, 0u, 0u);
 
-    tcpu_clear_vs_f32(RV0, wp, S, SHI, lane, uses_vhi);
+    tcpu_clear_vs_f32(RV0, wp, S, uses_vhi);
 
     #pragma nounroll
     for (int k = 0; k < k_live; ++k) {
@@ -1292,7 +1254,7 @@ __device__ __forceinline__ void tcpu_axpy_u4_yt(uint4 u, float sr, float yt[24],
 }
 
 __device__ __forceinline__ uint4 tcpu_mwrite_u4(
-    uint4 d, uint4 o, float lam, float alpha, float r_self, float sr, float sw_mix,
+    uint4 d, uint4 o, float dg, float sr, float sc_mix,
     const float lv[24], int c0, bool do_out, bool do_mix, uint32_t r13
 ) {
     uint32_t du[4] = {d.x, d.y, d.z, d.w};
@@ -1300,27 +1262,25 @@ __device__ __forceinline__ uint4 tcpu_mwrite_u4(
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         f16x2 dm = unpack_f16x2(du[k]);
-        float d0 = (float)dm.x, d1 = (float)dm.y;
-        float t0 = r_self * d0, t1 = r_self * d1;
+        float v0 = dg * (float)dm.x;
+        float v1 = dg * (float)dm.y;
         int col0 = c0 + 2 * k;
         if (do_out) {
-            t0 = fmaf(sr, lv[col0 + 0], t0);
-            t1 = fmaf(sr, lv[col0 + 1], t1);
+            v0 = fmaf(sr, lv[col0 + 0], v0);
+            v1 = fmaf(sr, lv[col0 + 1], v1);
         }
         if (do_mix) {
             f16x2 om = unpack_f16x2(ou[k]);
-            t0 = fmaf(sw_mix, (float)om.x, t0);
-            t1 = fmaf(sw_mix, (float)om.y, t1);
+            v0 = fmaf(sc_mix, (float)om.x, v0);
+            v1 = fmaf(sc_mix, (float)om.y, v1);
         }
-        float v0 = fmaf(lam, d0, alpha * sat_f16_range(t0));
-        float v1 = fmaf(lam, d1, alpha * sat_f16_range(t1));
         du[k] = sr_pack_f16x2(v0, v1, r13);
     }
     return make_uint4(du[0], du[1], du[2], du[3]);
 }
 
 // ============================================================================
-// Templated Full-SIMD L3-Resident TensorCPU v8 (`W32-L3` Persistent Workqueue)
+// Templated Full-SIMD L3-Resident TensorCPU v16 (`W32-L3` Persistent Workqueue)
 // ============================================================================
 template<bool FAST_EVOLVE>
 __device__ __forceinline__ void hc_tcpu_run_wave(
@@ -1333,7 +1293,6 @@ __device__ __forceinline__ void hc_tcpu_run_wave(
     uint4* __restrict__ wp,
     float* __restrict__ out_ep_returns,
     uint32_t (*PL)[32],
-    float (*SHI)[32],
     int global_wave, int lane,
     int B_lives, int lives_per_org, int episodes, int ep_len, int pgs_iters, int mode
 ) {
@@ -1347,25 +1306,36 @@ __device__ __forceinline__ void hc_tcpu_run_wave(
     const int n_ops = g_nops[org_id];
     const uint32_t meta = prog_hdr[0];
     const int k_live = (int)(meta & 0xFu);
-    const uint32_t m_orig_pack = (meta >> 4) & 0xFFFFu;
     const bool uses_z = ((meta >> 20) & 1u) != 0u;
     const bool uses_vhi = FAST_EVOLVE ? (((meta >> 21) & 1u) != 0u) : true;
     const uint64_t lseed = life_seeds[safe_lid];
     const int base_reset = life_reset_stride[safe_lid];
 
-    // FP32 V[0] in 24 VGPRs; FP32 V[1..7] in wp[9..50]; FP32 S[0..3] in 4 VGPRs; S[4..7] in SHI LDS
+    // Precompute per-register persistence keeps ONCE per life (ZERO per-step expf!)
+    f16x2 vd01 = unpack_f16x2(prog_hdr[1]), vd23 = unpack_f16x2(prog_hdr[2]);
+    f16x2 sd01 = unpack_f16x2(prog_hdr[3]), sd23 = unpack_f16x2(prog_hdr[4]);
+    const float vk[4] = {
+        exp_damp_f32((float)vd01.x), exp_damp_f32((float)vd01.y),
+        exp_damp_f32((float)vd23.x), exp_damp_f32((float)vd23.y)
+    };
+    const float sk[4] = {
+        exp_damp_f32((float)sd01.x), exp_damp_f32((float)sd01.y),
+        exp_damp_f32((float)sd23.x), exp_damp_f32((float)sd23.y)
+    };
+
+    // FP32 V[0] in 24 VGPRs; FP32 V[1..3] in wp[9..26]; FP32 S[0..3] in 4 VGPRs (ZERO SHI LDS!)
     float RV0[24];
     float S[4];
     float obs_count, rew_mean, rew_var, rew_count;
 
-    tcpu_init_w32_l3(wp, RV0, S, SHI, lane, obs_count, rew_mean, rew_var, rew_count, lseed, k_live, m_orig_pack, uses_vhi, (!FAST_EVOLVE && mode == 3));
+    tcpu_init_w32_l3(wp, RV0, S, obs_count, rew_mean, rew_var, rew_count, k_live, uses_vhi);
 
     float prev_rew = 0.0f;
     bool diverged = false;
 
     for (int ep = 0; ep < episodes; ++ep) {
         if (!FAST_EVOLVE && mode == 7 && ep > 0) {
-            tcpu_init_w32_l3(wp, RV0, S, SHI, lane, obs_count, rew_mean, rew_var, rew_count, lseed, k_live, m_orig_pack, uses_vhi, false);
+            tcpu_init_w32_l3(wp, RV0, S, obs_count, rew_mean, rew_var, rew_count, k_live, uses_vhi);
             prev_rew = 0.0f;
             diverged = false;
         }
@@ -1419,7 +1389,7 @@ __device__ __forceinline__ void hc_tcpu_run_wave(
                 tcpu_fill_step_z_f32(PL, lane, lseed, step_idx);
             }
 
-            // 2) Dual reward ports: raw REW + fixed-timescale EMA-centered REW_C (tau = 200 steps)
+            // 2) Dual reward ports: raw REW + fixed-timescale EMA-centered REW_C
             const bool has_rew = (step > 0) || (ep > 0 && (FAST_EVOLVE || mode != 7));
             float rew_raw = 0.0f;
             float rew_cen = 0.0f;
@@ -1438,175 +1408,175 @@ __device__ __forceinline__ void hc_tcpu_run_wave(
             }
             const float done_p = (ep > 0 && step == 0) ? 1.0f : 0.0f;
 
-            // 3) Execute 3-Axiom Soft-Assign TensorCPU v11 Program (6 universal opcodes, FP32 V/S, SR FP16 M)
+            // 3) Execute 9-Op Compact Residual TensorCPU v16 Program (16 u32/op, FP32 V/S, SR FP16 M)
             #pragma nounroll
             for (int pc = 0; pc < n_ops; ++pc) {
                 const uint32_t* ins = prog + pc * TCPU_OP_U32;
                 uint32_t hdr = ins[0];
+                uint32_t masks = ins[15];
+                uint32_t w_mask = (masks >> 24) & 0xFu;
+                if (w_mask == 0u) continue;
                 int op    = (int)(hdr & 0xFFu);
                 int m_idx = (int)((hdr >> 8) & 0xFFu);
                 int m_src = (int)((hdr >> 16) & 0xFFu);
                 uint32_t orig_pc = (hdr >> 24) & 0xFFu;
-                uint32_t mask0 = ins[27];
-                uint32_t gh_mask = ins[28];
-                uint32_t g_mask = gh_mask & 0xFFFu;
-                uint32_t h_mask = (gh_mask >> 12) & 0xFFFu;
-                uint32_t p_mask = mask0 & 0x3FFu;
-                uint32_t q_mask = (mask0 >> 10) & 0x3FFu;
-                uint32_t w_mask = (mask0 >> 20) & 0xFFu;
-                if (g_mask == 0u || w_mask == 0u) continue;
-                if (op == 7 && !(w_mask & 1u)) continue;
-
-                float gv = tcpu_dot_s12(S, SHI, lane, rew_raw, rew_cen, done_p, ins + 13);
-                if (gv == 0.0f) continue;
+                uint32_t p_mask = masks & 0xFFu;
+                uint32_t q_mask = (masks >> 8) & 0xFFu;
+                uint32_t g_mask = (masks >> 16) & 0xFFu;
+                f16x2 w01 = unpack_f16x2(ins[13]), w23 = unpack_f16x2(ins[14]);
+                float w[4] = {(float)w01.x, (float)w01.y, (float)w23.x, (float)w23.y};
 
                 if (op == 1) { // OP_S_BILIN
-                    float pv = tcpu_dot_s12(S, SHI, lane, rew_raw, rew_cen, done_p, ins + 1);
-                    float qv_s = tcpu_dot_s12(S, SHI, lane, rew_raw, rew_cen, done_p, ins + 7);
-                    tcpu_write_s8_f32(S, SHI, lane, pv * qv_s, ins + 19, gv, w_mask);
-                } else if (op == 2) { // OP_V_LIN
-                    float term[24];
+                    if (p_mask == 0u || q_mask == 0u) continue;
+                    float pv = tcpu_dot_s8(S, rew_raw, rew_cen, done_p, ins + 1);
+                    float qv_s = tcpu_dot_s8(S, rew_raw, rew_cen, done_p, ins + 5);
+                    tcpu_scatter_s4_f32(S, pv * qv_s, w, w_mask);
+                } else if (op == 2) { // OP_S_DAMP
+                    if (g_mask == 0u) continue;
+                    float gv = tcpu_dot_s8(S, rew_raw, rew_cen, done_p, ins + 9);
+                    if (gv == 0.0f) continue;
                     #pragma unroll
-                    for (int j = 0; j < 24; ++j) term[j] = 0.0f;
-                    float sv = tcpu_dot_s12(S, SHI, lane, rew_raw, rew_cen, done_p, ins + 7);
-                    if (sv != 0.0f && p_mask != 0u) {
-                        tcpu_mix_v10_f32(RV0, RI, wp, PL, lane, ins + 1, p_mask, term);
-                        #pragma unroll
-                        for (int j = 0; j < 24; ++j) term[j] *= sv;
+                    for (int d = 0; d < 4; ++d) {
+                        if (w_mask & (1u << d)) S[d] *= exp_damp_f32(w[d] * gv);
                     }
-                    tcpu_write_v8_f32(RV0, wp, term, ins + 19, gv, w_mask);
-                } else if (op == 3) { // OP_V_NL: monotone algebraic tanh / scale-invariant c1 + (c0 - c1)/sqrt(1 + y^2)
+                } else if (op == 3) { // OP_V_LIN
+                    if (g_mask == 0u || p_mask == 0u) continue;
+                    float gv = tcpu_dot_s8(S, rew_raw, rew_cen, done_p, ins + 9);
+                    if (gv == 0.0f) continue;
+                    float x[24];
+                    tcpu_mix_v6_f32(RV0, RI, wp, PL, lane, ins + 1, p_mask, x);
+                    float ws[4] = {
+                        sat_f32(w[0] * gv), sat_f32(w[1] * gv), sat_f32(w[2] * gv), sat_f32(w[3] * gv)
+                    };
+                    tcpu_scatter_v4_f32(RV0, wp, x, ws, w_mask);
+                } else if (op == 4) { // OP_V_NL: x * (c1 + (c0 - c1)/sqrt(1 + y^2))
+                    if (p_mask == 0u) continue;
+                    f16x2 c01 = unpack_f16x2(ins[8]);
+                    float c0 = (float)c01.x, c1 = (float)c01.y;
+                    if (c0 == 0.0f && c1 == 0.0f) continue;
+                    tcpu_mix_v6_to_lds(RV0, RI, wp, PL, lane, ins + 5, q_mask);
                     float term[24];
+                    tcpu_mix_v6_f32(RV0, RI, wp, PL, lane, ins + 1, p_mask, term);
+                    float dc = c0 - c1;
                     #pragma unroll
-                    for (int j = 0; j < 24; ++j) term[j] = 0.0f;
-                    if (p_mask != 0u) {
-                        f16x2 c01 = unpack_f16x2(ins[12]);
-                        float c0 = (float)c01.x, c1 = (float)c01.y;
-                        if (c0 != 0.0f || c1 != 0.0f) {
-                            tcpu_mix_v10_to_lds(RV0, RI, wp, PL, lane, ins + 7, q_mask);
-                            tcpu_mix_v10_f32(RV0, RI, wp, PL, lane, ins + 1, p_mask, term);
-                            float dc = c0 - c1;
-                            #pragma unroll
-                            for (int j = 0; j < 24; ++j) {
-                                float yj = __uint_as_float(PL[j][lane]);
-                                float ay = fabsf(yj);
-                                float inv_r = (ay > 1.0e16f) ? 0.0f : rsqrtf(fmaf(yj, yj, 1.0f));
-                                term[j] *= fmaf(dc, inv_r, c1);
-                            }
+                    for (int j = 0; j < 24; ++j) {
+                        float yj = __uint_as_float(PL[j][lane]);
+                        float ay = fabsf(yj);
+                        float inv_r = (ay > 1.0e16f) ? 0.0f : rsqrtf(fmaf(yj, yj, 1.0f));
+                        term[j] *= fmaf(dc, inv_r, c1);
+                    }
+                    tcpu_scatter_v4_f32(RV0, wp, term, w, w_mask);
+                } else if (op == 5) { // OP_V_DAMP
+                    if (g_mask == 0u) continue;
+                    float gv = tcpu_dot_s8(S, rew_raw, rew_cen, done_p, ins + 9);
+                    if (gv == 0.0f) continue;
+                    if (w_mask & 0x1u) {
+                        float dg = exp_damp_f32(w[0] * gv);
+                        #pragma unroll
+                        for (int j = 0; j < 24; ++j) RV0[j] *= dg;
+                    }
+                    if (w_mask & 0xEu) {
+                        #pragma nounroll
+                        for (int d = 1; d < 4; ++d) {
+                            if (w_mask & (1u << d)) tcpu_scale_vhi_f32(wp, d, exp_damp_f32(w[d] * gv));
                         }
                     }
-                    tcpu_write_v8_f32(RV0, wp, term, ins + 19, gv, w_mask);
-                } else if (op == 4) { // OP_V_NORM: pure scale-free unit-RMS projection (zero magic floor!)
+                } else if (op == 6) { // OP_V_NORM: pure scale-free unit-RMS projection
+                    if (p_mask == 0u) continue;
                     float term[24];
+                    tcpu_mix_v6_f32(RV0, RI, wp, PL, lane, ins + 1, p_mask, term);
+                    float mx = 0.0f;
                     #pragma unroll
-                    for (int j = 0; j < 24; ++j) term[j] = 0.0f;
-                    float sv = tcpu_dot_s12(S, SHI, lane, rew_raw, rew_cen, done_p, ins + 7);
-                    if (sv != 0.0f && p_mask != 0u) {
-                        tcpu_mix_v10_f32(RV0, RI, wp, PL, lane, ins + 1, p_mask, term);
-                        float mx = 0.0f;
+                    for (int j = 0; j < 24; ++j) {
+                        term[j] = sat_f32(term[j]);
+                        mx = fmaxf(mx, fabsf(term[j]));
+                    }
+                    if (mx > 1.0e16f) {
+                        float ss = 0.0f;
                         #pragma unroll
-                        for (int j = 0; j < 24; ++j) mx = fmaxf(mx, fabsf(term[j]));
-                        if (mx > 1.0e16f) {
-                            float inv_m = __fdividef(1.0f, mx);
-                            float ss = 0.0f;
-                            #pragma unroll
-                            for (int j = 0; j < 24; ++j) {
-                                float s = term[j] * inv_m;
-                                ss = fmaf(s, s, ss);
-                            }
-                            float scale = sv * rsqrtf(ss * (1.0f / 24.0f));
-                            #pragma unroll
-                            for (int j = 0; j < 24; ++j) term[j] = scale * (term[j] * inv_m);
-                        } else if (mx > 0.0f) {
-                            float ss = 0.0f;
-                            #pragma unroll
-                            for (int j = 0; j < 24; ++j) ss = fmaf(term[j], term[j], ss);
-                            float scale = sv * rsqrtf(ss * (1.0f / 24.0f) + 1.0e-12f);
-                            #pragma unroll
-                            for (int j = 0; j < 24; ++j) term[j] *= scale;
+                        for (int j = 0; j < 24; ++j) {
+                            float s = term[j] * 1.0e-25f;
+                            ss = fmaf(s, s, ss);
                         }
-                    }
-                    tcpu_write_v8_f32(RV0, wp, term, ins + 19, gv, w_mask);
-                } else if (op == 5) { // OP_V_DOT
-                    float dt_v = 0.0f;
-                    if (p_mask != 0u && q_mask != 0u) {
-                        tcpu_mix_v10_to_lds(RV0, RI, wp, PL, lane, ins + 7, q_mask);
-                        float x[24];
-                        tcpu_mix_v10_f32(RV0, RI, wp, PL, lane, ins + 1, p_mask, x);
-                        float acc = 0.0f;
+                        float scale = rsqrtf(ss * (1.0f / 24.0f));
                         #pragma unroll
-                        for (int j = 0; j < 24; ++j) acc = fmaf(x[j], __uint_as_float(PL[j][lane]), acc);
-                        dt_v = acc * (1.0f / 24.0f);
+                        for (int j = 0; j < 24; ++j) term[j] = scale * (term[j] * 1.0e-25f);
+                        tcpu_scatter_v4_f32(RV0, wp, term, w, w_mask);
+                    } else if (mx > 0.0f) {
+                        float ss = 0.0f;
+                        #pragma unroll
+                        for (int j = 0; j < 24; ++j) ss = fmaf(term[j], term[j], ss);
+                        float scale = rsqrtf(ss * (1.0f / 24.0f) + 1.0e-12f);
+                        #pragma unroll
+                        for (int j = 0; j < 24; ++j) term[j] *= scale;
+                        tcpu_scatter_v4_f32(RV0, wp, term, w, w_mask);
                     }
-                    tcpu_write_s8_f32(S, SHI, lane, dt_v, ins + 19, gv, w_mask);
-                } else if (op == 6) { // OP_M_READ (single-pass fused M & M^T load!)
-                    float yt[24];
+                } else if (op == 7) { // OP_V_DOT
+                    if (p_mask == 0u || q_mask == 0u) continue;
+                    tcpu_mix_v6_to_lds(RV0, RI, wp, PL, lane, ins + 5, q_mask);
+                    float x[24];
+                    tcpu_mix_v6_f32(RV0, RI, wp, PL, lane, ins + 1, p_mask, x);
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 24; ++j) acc = fmaf(x[j], __uint_as_float(PL[j][lane]), acc);
+                    tcpu_scatter_s4_f32(S, acc * (1.0f / 24.0f), w, w_mask);
+                } else if (op == 8) { // OP_M_READ: single-pass fused (qa*M + qb*M^T) * x
+                    if (p_mask == 0u || q_mask == 0u) continue;
+                    f16x2 ab = unpack_f16x2(ins[5]);
+                    float qa = (float)ab.x, qb = (float)ab.y;
+                    bool do_f = (qa != 0.0f);
+                    bool do_t = (qb != 0.0f);
+                    if (!do_f && !do_t) continue;
+                    tcpu_mix_v6_to_lds(RV0, RI, wp, PL, lane, ins + 1, p_mask);
+                    const int mbase = TCPU_M_BASE + m_idx * TCPU_MU4;
+                    float yt[24], yf[24];
                     #pragma unroll
                     for (int j = 0; j < 24; ++j) yt[j] = 0.0f;
-                    if (p_mask != 0u) {
-                        f16x2 ab = unpack_f16x2(ins[7]);
-                        float qa = (float)ab.x, qb = (float)ab.y;
-                        bool do_f = (qa != 0.0f);
-                        bool do_t = (qb != 0.0f);
-                        if (do_f || do_t) {
-                            tcpu_mix_v10_to_lds(RV0, RI, wp, PL, lane, ins + 1, p_mask);
-                            const int mbase = TCPU_M_BASE + m_idx * TCPU_MU4;
-                            float yf[24];
-                            #pragma nounroll
-                            for (int r = 0; r < 24; ++r) {
-                                int b = mbase + r * 3;
-                                uint4 m0 = wp[(b + 0) * 32];
-                                uint4 m1 = wp[(b + 1) * 32];
-                                uint4 m2 = wp[(b + 2) * 32];
-                                if (do_f) {
-                                    float acc = tcpu_dot_u4_lds(m0, PL, lane, 0)
-                                              + tcpu_dot_u4_lds(m1, PL, lane, 8)
-                                              + tcpu_dot_u4_lds(m2, PL, lane, 16);
-                                    yf[r] = qa * acc;
-                                }
-                                if (do_t) {
-                                    float sr = qb * __uint_as_float(PL[r][lane]);
-                                    tcpu_axpy_u4_yt(m0, sr, yt, 0);
-                                    tcpu_axpy_u4_yt(m1, sr, yt, 8);
-                                    tcpu_axpy_u4_yt(m2, sr, yt, 16);
-                                }
-                            }
-                            if (do_f) {
-                                #pragma unroll
-                                for (int j = 0; j < 24; ++j) yt[j] += yf[j];
-                            }
+                    #pragma nounroll
+                    for (int r = 0; r < 24; ++r) {
+                        int b = mbase + r * 3;
+                        uint4 m0 = wp[(b + 0) * 32];
+                        uint4 m1 = wp[(b + 1) * 32];
+                        uint4 m2 = wp[(b + 2) * 32];
+                        if (do_f) {
+                            float acc = tcpu_dot_u4_lds(m0, PL, lane, 0)
+                                      + tcpu_dot_u4_lds(m1, PL, lane, 8)
+                                      + tcpu_dot_u4_lds(m2, PL, lane, 16);
+                            yf[r] = qa * acc;
+                        }
+                        if (do_t) {
+                            float sr = qb * __uint_as_float(PL[r][lane]);
+                            tcpu_axpy_u4_yt(m0, sr, yt, 0);
+                            tcpu_axpy_u4_yt(m1, sr, yt, 8);
+                            tcpu_axpy_u4_yt(m2, sr, yt, 16);
                         }
                     }
-                    tcpu_write_v8_f32(RV0, wp, yt, ins + 19, gv, w_mask);
-                } else if (op == 7) { // OP_M_WRITE: M <- sr((1-a)*M + a*(r_self*M + dot_s(h)*(w2*(u (x) v) + w3*M_src)))
+                    if (do_f) {
+                        #pragma unroll
+                        for (int j = 0; j < 24; ++j) yt[j] += yf[j];
+                    }
+                    tcpu_scatter_v4_f32(RV0, wp, yt, w, w_mask);
+                } else if (op == 9) { // OP_M_WRITE: M <- sr(dg*M + (w0*gv)*(u (x) v) + (w3*gv)*M_src)
                     if (write_ram) {
-                        f16x2 w01 = unpack_f16x2(ins[19]), w23 = unpack_f16x2(ins[20]);
-                        float lam, alpha;
-                        soft_assign_weights((float)w01.x * gv, lam, alpha);
-                        if (alpha == 0.0f) continue;
-                        float r_self, _unused_a;
-                        soft_assign_weights((float)w01.y, r_self, _unused_a);
-                        const float w2 = (float)w23.x, w3 = (float)w23.y;
-                        float sv = (h_mask != 0u && ((w_mask & 12u) != 0u))
-                            ? tcpu_dot_s12(S, SHI, lane, rew_raw, rew_cen, done_p, ins + 21)
-                            : 0.0f;
-                        bool do_out = (sv != 0.0f) && ((w_mask & 4u) != 0u) && (p_mask != 0u) && (q_mask != 0u);
-                        bool do_mix = (sv != 0.0f) && ((w_mask & 8u) != 0u);
-                        if (r_self == 1.0f && !do_out && !do_mix) continue;
-                        const float sw_out = do_out ? (sv * w2) : 0.0f;
-                        const float sw_mix = do_mix ? (sv * w3) : 0.0f;
+                        float gv = (g_mask != 0u) ? tcpu_dot_s8(S, rew_raw, rew_cen, done_p, ins + 9) : 0.0f;
+                        float dg = exp_damp_f32(w[1]) * exp_damp_f32(w[2] * gv);
+                        bool do_out = (gv != 0.0f) && ((w_mask & 1u) != 0u) && (p_mask != 0u) && (q_mask != 0u);
+                        bool do_mix = (gv != 0.0f) && ((w_mask & 8u) != 0u);
+                        if (dg == 1.0f && !do_out && !do_mix) continue;
+                        const float sc_out = do_out ? sat_f32(w[0] * gv) : 0.0f;
+                        const float sc_mix = do_mix ? sat_f32(w[3] * gv) : 0.0f;
                         const uint32_t r13 = tcpu_sr_r13(lseed, step_idx, orig_pc);
                         const int mb = TCPU_M_BASE + m_idx * TCPU_MU4;
                         float lv[24];
                         if (do_out) {
-                            tcpu_mix_v10_to_lds(RV0, RI, wp, PL, lane, ins + 1, p_mask);
-                            tcpu_mix_v10_f32(RV0, RI, wp, PL, lane, ins + 7, q_mask, lv);
+                            tcpu_mix_v6_to_lds(RV0, RI, wp, PL, lane, ins + 1, p_mask);
+                            tcpu_mix_v6_f32(RV0, RI, wp, PL, lane, ins + 5, q_mask, lv);
                         }
                         const bool same_mat = (m_src == m_idx);
                         const int ob = TCPU_M_BASE + m_src * TCPU_MU4;
                         #pragma nounroll
                         for (int r = 0; r < 24; ++r) {
-                            float sr = do_out ? (sw_out * __uint_as_float(PL[r][lane])) : 0.0f;
+                            float sr = do_out ? sat_f32(sc_out * __uint_as_float(PL[r][lane])) : 0.0f;
                             int b = mb + r * 3;
                             int o = ob + r * 3;
                             #pragma unroll
@@ -1614,7 +1584,7 @@ __device__ __forceinline__ void hc_tcpu_run_wave(
                                 uint4 d = wp[(b + blk) * 32];
                                 uint4 os = (!do_mix || same_mat) ? d : wp[(o + blk) * 32];
                                 wp[(b + blk) * 32] = tcpu_mwrite_u4(
-                                    d, os, lam, alpha, r_self, sr, sw_mix, lv, blk * 8, do_out, do_mix, r13
+                                    d, os, dg, sr, sc_mix, lv, blk * 8, do_out, do_mix, r13
                                 );
                             }
                         }
@@ -1625,9 +1595,9 @@ __device__ __forceinline__ void hc_tcpu_run_wave(
             // 4) Read act[0..5] from FP32 RV0[17..22] + HalfCheetah-v4 ClipAction [-1, 1]
             float raw0 = RV0[17], raw1 = RV0[18], raw2 = RV0[19];
             float raw3 = RV0[20], raw4 = RV0[21], raw5 = RV0[22];
-            if (!is_finite_f32(raw0 + raw1 + raw2 + raw3 + raw4 + raw5
-                               + S[0] + S[1] + S[2] + S[3]
-                               + SHI[0][lane] + SHI[1][lane] + SHI[2][lane] + SHI[3][lane])) {
+            if (!is_finite_f32(raw0) || !is_finite_f32(raw1) || !is_finite_f32(raw2)
+                || !is_finite_f32(raw3) || !is_finite_f32(raw4) || !is_finite_f32(raw5)
+                || !is_finite_f32(S[0]) || !is_finite_f32(S[1]) || !is_finite_f32(S[2]) || !is_finite_f32(S[3])) {
                 diverged = true;
                 ep_ret = TCPU_DIV_PENALTY;
                 break;
@@ -1637,7 +1607,22 @@ __device__ __forceinline__ void hc_tcpu_run_wave(
                 clampf(raw3, -1.0f, 1.0f), clampf(raw4, -1.0f, 1.0f), clampf(raw5, -1.0f, 1.0f)
             };
             if (clear_vs) {
-                tcpu_clear_vs_f32(RV0, wp, S, SHI, lane, uses_vhi);
+                tcpu_clear_vs_f32(RV0, wp, S, uses_vhi);
+            } else {
+                #pragma unroll
+                for (int d = 0; d < 4; ++d) {
+                    if (sk[d] != 1.0f) S[d] *= sk[d];
+                }
+                if (vk[0] != 1.0f) {
+                    #pragma unroll
+                    for (int j = 0; j < 24; ++j) RV0[j] *= vk[0];
+                }
+                if (uses_vhi) {
+                    #pragma unroll
+                    for (int d = 1; d < 4; ++d) {
+                        if (vk[d] != 1.0f) tcpu_scale_vhi_f32(wp, d, vk[d]);
+                    }
+                }
             }
 
             // 5) ART-v4 Exact MuJoCo 5-Substep Physics (2D Bottom-Up CRBA + LDL^T + VGPR Delassus!)
@@ -1678,8 +1663,7 @@ extern "C" __global__ __launch_bounds__(32, 4) void hc_tcpu_evolve_kernel(
     int total_waves,
     int B_lives, int lives_per_org, int episodes, int ep_len, int pgs_iters
 ) {
-    __shared__ uint32_t PL[53][32]; // 6,784 B LDS
-    __shared__ float SHI[4][32];    //   512 B LDS -> total 7,300 B (8 waves/CU!)
+    __shared__ uint32_t PL[53][32]; // 6,784 B LDS (ZERO SHI -> 8+ waves/CU!)
     __shared__ int s_qidx;
     const int lane = threadIdx.x;
     const int slot = blockIdx.x;
@@ -1693,7 +1677,7 @@ extern "C" __global__ __launch_bounds__(32, 4) void hc_tcpu_evolve_kernel(
         int global_wave = g_wave_order[qidx];
         hc_tcpu_run_wave<true>(
             g_prog, g_nops, life_seeds, reset_qpos, reset_qvel, life_reset_stride,
-            wp, out_ep_returns, PL, SHI, global_wave, lane,
+            wp, out_ep_returns, PL, global_wave, lane,
             B_lives, lives_per_org, episodes, ep_len, pgs_iters, 0
         );
     }
@@ -1712,14 +1696,13 @@ extern "C" __global__ __launch_bounds__(32, 4) void hc_tcpu_ablation_kernel(
     int B_lives, int lives_per_org, int episodes, int ep_len, int pgs_iters, int ablation_mode
 ) {
     __shared__ uint32_t PL[53][32];
-    __shared__ float SHI[4][32];
     const int lane = threadIdx.x;
     const int wg   = blockIdx.x;
     const int global_wave = chunk_wave_offset + wg;
     uint4* __restrict__ wp = g_mem_l3 + (size_t)wg * (size_t)(TCPU_L3_U4_PER_LIFE * 32) + lane;
     hc_tcpu_run_wave<false>(
         g_prog, g_nops, life_seeds, reset_qpos, reset_qvel, life_reset_stride,
-        wp, out_ep_returns, PL, SHI, global_wave, lane,
+        wp, out_ep_returns, PL, global_wave, lane,
         B_lives, lives_per_org, episodes, ep_len, pgs_iters, ablation_mode
     );
 }
