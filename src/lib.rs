@@ -31,6 +31,12 @@ pub mod hc_ringram;
 #[cfg(all(feature = "mujoco", feature = "rocm"))]
 pub mod hc_tcpu;
 #[cfg(all(feature = "mujoco", feature = "rocm"))]
+pub mod hc_ha32;
+#[cfg(all(feature = "mujoco", feature = "rocm"))]
+pub mod hc_ht32;
+#[cfg(all(feature = "mujoco", feature = "rocm"))]
+pub mod hc_ht24;
+#[cfg(all(feature = "mujoco", feature = "rocm"))]
 pub mod hc_softvm;
 #[cfg(all(feature = "mujoco", feature = "rocm"))]
 pub mod hc_unifield;

@@ -87,3 +87,15 @@ required-features = ["mujoco", "rocm"]
 [[example]]
 name = "hc_unifield_inspect"
 required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_ha32_evolve"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_ht32_evolve"
+required-features = ["mujoco", "rocm"]
+
+[[example]]
+name = "hc_ht24_evolve"
+required-features = ["mujoco", "rocm"]
